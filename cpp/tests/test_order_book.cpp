@@ -1,13 +1,17 @@
 // Unit tests for the ITCH order map and full-depth order book: FIFO queues, partial and
 // full executes, replace semantics, rejections that leave the book unchanged, probe
 // chain handling in the open-addressing map, and a seeded randomized run checked after
-// every operation by validate() and at the end against an independent std::map model.
+// every operation by validate() and at the end against an independent std::map model,
+// plus a deep-book run (hundreds of levels per side, refs across the whole 64-bit range)
+// and adversarial ref sets for the map (one home slot, high-bit-only, consecutive).
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -114,6 +118,81 @@ TEST_CASE("OrderMap doubles at size + 1 > slots / 2 and keeps every ref", "[orde
   for (std::uint64_t r = 0; r < 8; ++r) CHECK(m.find(r * 1000 + 1) == r);
   CHECK(m.find(99999) == 8);
   for (std::uint64_t r = 9; r < 5000; ++r) CHECK(m.find(r * 7919 + 3) == r);
+}
+
+TEST_CASE("OrderMap survives adversarial ref sets: one home slot, high bits only, consecutive",
+          "[order_map]") {
+  SECTION("4,096 refs on one home slot of a 2^16-slot map, erased in random order") {
+    constexpr std::size_t kSlots = 1u << 16;
+    constexpr std::size_t kN = 4096;
+    OrderMap m(kSlots);
+    REQUIRE(m.slots() == kSlots);
+    const std::vector<std::uint64_t> refs = colliding_refs(kSlots, 12345, kN);
+    for (std::size_t i = 0; i < kN; ++i) {
+      REQUIRE(m.insert(refs[i], static_cast<std::uint32_t>(i)));
+      REQUIRE(m.size() == i + 1);
+    }
+    REQUIRE(m.slots() == kSlots);  // 4,096 <= 2^15: no growth
+    std::vector<std::size_t> order(kN);
+    for (std::size_t i = 0; i < kN; ++i) order[i] = i;
+    std::mt19937_64 rng(4096);
+    std::shuffle(order.begin(), order.end(), rng);
+    std::vector<bool> erased(kN, false);
+    for (std::size_t step = 0; step < kN; ++step) {
+      REQUIRE(m.erase(refs[order[step]]));
+      erased[order[step]] = true;
+      REQUIRE(m.size() == kN - step - 1);
+      if ((step + 1) % 64 == 0 || step + 1 == kN) {
+        for (std::size_t i = 0; i < kN; ++i) {
+          REQUIRE(m.find(refs[i]) == (erased[i] ? OrderMap::kNone : static_cast<std::uint32_t>(i)));
+        }
+      }
+    }
+    CHECK(m.size() == 0);
+  }
+
+  SECTION("refs k << 32 differ only in their high bits, through growth") {
+    constexpr std::uint64_t kN = 50000;
+    OrderMap m(16);
+    for (std::uint64_t k = 1; k <= kN; ++k) {
+      REQUIRE(m.insert(k << 32, static_cast<std::uint32_t>(k)));
+      REQUIRE(m.size() == k);
+    }
+    CHECK(m.slots() >= 2 * m.size());
+    for (std::uint64_t k = 1; k <= kN; ++k) {
+      REQUIRE(m.find(k << 32) == k);
+      REQUIRE(m.find((k << 32) | 1) == OrderMap::kNone);
+    }
+    CHECK(m.find(0) == OrderMap::kNone);
+    CHECK(m.find((kN + 1) << 32) == OrderMap::kNone);
+    for (std::uint64_t k = 1; k <= kN; ++k) REQUIRE(m.erase(k << 32));
+    CHECK(m.size() == 0);
+  }
+
+  SECTION("consecutive refs 1..200,000: erase the odd ones, re-insert them with new indices") {
+    constexpr std::uint64_t kN = 200000;
+    constexpr std::uint32_t kShift = 1000000;
+    OrderMap m(16);
+    for (std::uint64_t r = 1; r <= kN; ++r) {
+      REQUIRE(m.insert(r, static_cast<std::uint32_t>(r)));
+    }
+    REQUIRE(m.size() == kN);
+    for (std::uint64_t r = 1; r <= kN; r += 2) REQUIRE(m.erase(r));
+    CHECK(m.size() == kN / 2);
+    for (std::uint64_t r = 1; r <= kN; ++r) {
+      REQUIRE(m.find(r) == (r % 2 == 0 ? static_cast<std::uint32_t>(r) : OrderMap::kNone));
+    }
+    for (std::uint64_t r = 1; r <= kN; r += 2) {
+      REQUIRE(m.insert(r, static_cast<std::uint32_t>(r) + kShift));
+    }
+    CHECK(m.size() == kN);
+    for (std::uint64_t r = 1; r <= kN; ++r) {
+      REQUIRE(m.find(r) == (r % 2 == 0 ? static_cast<std::uint32_t>(r)
+                                       : static_cast<std::uint32_t>(r) + kShift));
+    }
+    CHECK(m.find(0) == OrderMap::kNone);
+    CHECK(m.find(kN + 1) == OrderMap::kNone);
+  }
 }
 
 TEST_CASE("OrderBook keeps FIFO order inside a level", "[order_book]") {
@@ -513,4 +592,154 @@ TEST_CASE("OrderBook matches a simple model over a randomized operation stream",
   CHECK(b.peak_live_orders() == peak_live);
   CHECK(b.peak_levels() == peak_levels);
   CHECK(peak_live > 100);  // the run actually exercised a populated book
+}
+
+TEST_CASE("OrderBook matches the model on a deep book with refs across the 64-bit range",
+          "[order_book][randomized][deep]") {
+  std::mt19937_64 rng(20261114);
+  OrderBook b;
+  Model m;
+  constexpr std::uint16_t kLocates = 2;
+  constexpr int kOps = 40000;
+  constexpr std::uint64_t kMaxRef = std::numeric_limits<std::uint64_t>::max();
+  std::uint32_t mid = 100000;  // moves slowly, so the touch drifts through old levels
+  std::uint64_t next_ref = std::uint64_t{1} << 63;
+  std::size_t peak_live = 0, peak_levels = 0, near_max_adds = 0;
+
+  // Live refs for O(1) random choice (swap-remove), kept in step with the model.
+  std::vector<std::uint64_t> live;
+  std::unordered_map<std::uint64_t, std::size_t> where;
+  auto track = [&](std::uint64_t ref) {
+    where[ref] = live.size();
+    live.push_back(ref);
+  };
+  auto untrack = [&](std::uint64_t ref) {
+    std::size_t i = where.at(ref);
+    live[i] = live.back();
+    where[live[i]] = i;
+    live.pop_back();
+    where.erase(ref);
+  };
+
+  // A new ref: random gaps of 1..2^32 with rare jumps up to 2^40, and rarely one within
+  // 1,000 of 2^64 - 1. next_ref stays far below 2^64 (40,000 ops * at most 2^40).
+  auto fresh_ref = [&]() -> std::uint64_t {
+    if (rng() % 400 == 0) {
+      ++near_max_adds;
+      return kMaxRef - rng() % 1000;
+    }
+    std::uint64_t gap = (rng() % 300 == 0) ? 1 + rng() % (std::uint64_t{1} << 40)
+                                           : 1 + rng() % (std::uint64_t{1} << 32);
+    REQUIRE(next_ref < kMaxRef - 2000 - gap);
+    next_ref += gap;
+    return next_ref;
+  };
+  // Usually a live ref; sometimes a dead or never-used one.
+  auto target = [&]() -> std::uint64_t {
+    if (!live.empty() && rng() % 10 != 0) return live[rng() % live.size()];
+    constexpr std::uint64_t kStart = std::uint64_t{1} << 63;
+    return (rng() & 1) ? kStart + rng() % (next_ref - kStart + 1) : kMaxRef - rng() % 1000;
+  };
+  // Most prices within 20 ticks of the touch, some anywhere in -2..2000 (negative crosses).
+  auto price_for = [&](Side side) -> std::uint32_t {
+    std::int64_t offset = (rng() % 100 < 85) ? static_cast<std::int64_t>(rng() % 21)
+                                             : static_cast<std::int64_t>(rng() % 2003) - 2;
+    return static_cast<std::uint32_t>(side == Side::Buy ? mid - offset : mid + offset);
+  };
+  auto shares_for = [&] {
+    return static_cast<std::uint32_t>(rng() % 40 == 0 ? 0 : 1 + rng() % 500);
+  };
+
+  for (int op = 0; op < kOps; ++op) {
+    if (rng() % 40 == 0) mid = static_cast<std::uint32_t>(mid + 1 - rng() % 3);
+    std::uint64_t roll = rng() % 100;
+    if (roll < 42) {  // add
+      std::uint64_t ref = (rng() % 50 == 0 && !live.empty()) ? live[rng() % live.size()]
+                                                             : fresh_ref();
+      auto loc = static_cast<std::uint16_t>(1 + rng() % kLocates);
+      Side side = (rng() & 1) ? Side::Buy : Side::Sell;
+      auto shares = shares_for();
+      auto price = price_for(side);
+      Result expected = m.add(ref, loc, side, shares, price);
+      CHECK(b.add(ref, loc, side, shares, price) == expected);
+      if (expected == Result::Ok) track(ref);
+    } else if (roll < 62) {  // execute or cancel
+      std::uint64_t ref = target();
+      auto it = m.orders.find(ref);
+      std::uint32_t shares = shares_for();
+      if (it != m.orders.end()) {
+        std::uint64_t pick = rng() % 10;
+        if (pick < 3) {
+          shares = it->second.shares;  // full
+        } else if (pick == 3) {
+          shares = it->second.shares + 1 + static_cast<std::uint32_t>(rng() % 20);  // overfill
+        } else if (shares != 0) {
+          shares = 1 + static_cast<std::uint32_t>(rng() % it->second.shares);  // partial
+        }
+      }
+      OrderBook::Fill f = (rng() & 1) ? b.execute(ref, shares) : b.cancel(ref, shares);
+      auto e = m.reduce(ref, shares);
+      CHECK(f.result == e.first);
+      CHECK(f.shares == e.second);
+      if (e.first != Result::UnknownRef && !m.orders.count(ref)) untrack(ref);
+    } else if (roll < 82) {  // remove
+      std::uint64_t ref = target();
+      auto it = m.orders.find(ref);
+      auto f = b.remove(ref);
+      if (it == m.orders.end()) {
+        CHECK(f.result == Result::UnknownRef);
+      } else {
+        CHECK(f.result == Result::Ok);
+        CHECK(f.shares == it->second.shares);
+        CHECK(f.locate == it->second.locate);
+        CHECK(f.side == it->second.side);
+        CHECK(f.price == it->second.price);
+        m.orders.erase(it);
+        untrack(ref);
+      }
+    } else {  // replace: mostly a fresh ref, sometimes a live one (collision) or its own
+      std::uint64_t ref = target();
+      std::uint64_t kind = rng() % 20;
+      std::uint64_t new_ref = kind == 0   ? ref
+                              : kind == 1 ? (live.empty() ? ref : live[rng() % live.size()])
+                                          : fresh_ref();
+      auto shares = shares_for();
+      auto it = m.orders.find(ref);
+      auto price = price_for(it == m.orders.end() ? Side::Buy : it->second.side);
+      auto f = b.replace(ref, new_ref, shares, price);
+      if (it == m.orders.end()) {
+        CHECK(f.result == Result::UnknownRef);
+      } else if (shares == 0) {
+        CHECK(f.result == Result::Invalid);
+      } else if (new_ref != ref && m.orders.count(new_ref)) {
+        CHECK(f.result == Result::DuplicateRef);
+      } else {
+        CHECK(f.result == Result::Ok);
+        CHECK(f.locate == it->second.locate);
+        CHECK(f.side == it->second.side);
+        CHECK(f.price == price);
+        CHECK(f.shares == shares);
+        Model::Ord o = it->second;
+        m.orders.erase(it);
+        m.add(new_ref, o.locate, o.side, shares, price);
+        if (new_ref != ref) {
+          untrack(ref);
+          track(new_ref);
+        }
+      }
+    }
+    std::string problem = b.validate();
+    REQUIRE(problem == "");
+    REQUIRE(b.live_orders() == m.orders.size());
+    REQUIRE(live.size() == m.orders.size());
+    peak_live = std::max(peak_live, m.orders.size());
+    peak_levels = std::max(peak_levels, b.levels());
+    if (op % 2000 == 1999) compare_to_model(b, m, kLocates);
+  }
+  compare_to_model(b, m, kLocates);
+  CHECK(b.peak_live_orders() == peak_live);
+  CHECK(b.peak_levels() == peak_levels);
+  CHECK(peak_live > 2000);
+  CHECK(peak_levels > 800);  // ~250 levels per side across 2 locates x 2 sides
+  CHECK(near_max_adds > 20);
 }
