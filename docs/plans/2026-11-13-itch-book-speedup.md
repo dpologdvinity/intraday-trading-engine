@@ -144,7 +144,15 @@ Gate pair count (`N_GATE`): set by the A/A test in Task 4 (10 or 20). Minimum wi
 
 Filled in by Tasks 1, 4 and 11 (hashes, counters and timings only).
 
-- Baseline digests (Task 1): _pending_
+- Baseline digests (Task 1): base commit `4158c6e38d75b0f487f0d5fad10ef956e5ae740e`
+  (`git archive` snapshot of `cpp/` built once in `cpp/build-base`), `hftcore_bench_itch`
+  SHA-256 `3fcb627ce4fea7f0e3c85f370e05ecf8f5c00b581e26f7d85375d6647067dace`.
+  - 50M prefix, in RAM:
+    `DIGEST frames=50000000 checkpoints=5 every=10000000 fnv1a64=aded838d21e4a24d`
+    (`cpp/build` at the same commit gives the same line).
+  - Full day, mmap:
+    `DIGEST frames=368366634 checkpoints=37 every=10000000 fnv1a64=d8f7171558e11bfb`
+    (maximum RSS 424 MiB by `/usr/bin/time -v`, below the 1 GiB limit).
 - A/A result and `N_GATE` (Task 4): _pending_
 - Attribution table and re-ranking (Task 4; Task 4 also opens the project-history
   row): _pending_
