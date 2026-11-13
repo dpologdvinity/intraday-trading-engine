@@ -6,6 +6,10 @@ extend-exclude = [
   "benchmarks/results/**/*.json",
 ]
 
+[default]
+# Hex digests and hash prefixes (12+ lowercase hex digits, e.g. bench DIGEST values).
+extend-ignore-re = ["\\b[0-9a-f]{12,}\\b"]
+
 [default.extend-words]
 # Ticker symbol BA (Boeing) and VLUE (iShares MSCI USA Value ETF).
 "ba" = "ba"
