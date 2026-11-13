@@ -20,6 +20,24 @@
 //
 // The checksum folds every decoded field (header, numbers, characters and the symbol,
 // subtype, reason, MPID and attribution texts); no decoded field is left unread.
+//
+//   hftcore_bench_itch FILE [--passes LIST] [--repeat N] [--prefix-messages N] [--in-ram]
+//                           [--digest] [--digest-every N] [--cg-start N --cg-count M]
+//   hftcore_bench_itch --mem-probe
+//
+// --passes picks a subset of a,b,c (or none); passes always run in the order a, b, c.
+// --prefix-messages N uses only the first N frames (the end-of-session marker counts as a
+// frame). --in-ram copies that span into anonymous memory first, so no pass touches the
+// file mapping or the pager. Every walk over the mapping (frame count, prefix cut, digest)
+// uses the same windowed pager as the passes, so the resident file pages stay at about
+// one window. Besides the human-readable lines, the bench prints machine lines: BENCH
+// (the input), RESULT (one per run of a timed pass, and per type for pass (c)), SELFCHECK
+// and, with --digest, DIGEST: an untimed FNV-1a hash of every counter, stock and FIFO
+// queue, read through the builder's public API at every --digest-every frames (default
+// 10,000,000) and at the end. --cg-start N --cg-count M wrap the M frames after the first N
+// of pass (b) in Cachegrind's instrumentation markers. --mem-probe times a pointer chase over
+// buffer sizes from 32 KiB to 512 MiB with 4 KiB and with 2 MiB pages.
+// Exit status: 0 when every self-check holds, 1 when one fails, 2 for usage or input errors.
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -29,13 +47,18 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <numeric>
+#include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -43,6 +66,13 @@
 
 #if defined(__x86_64__)
 #include <x86intrin.h>
+#endif
+
+#if __has_include(<valgrind/cachegrind.h>)
+#include <valgrind/cachegrind.h>
+#define HFT_BENCH_CACHEGRIND 1
+#else
+#define HFT_BENCH_CACHEGRIND 0
 #endif
 
 #include "hftcore/itch.hpp"
@@ -61,6 +91,24 @@ constexpr std::size_t kLead = std::size_t{1} << 20;  // pass (c) refills when th
 [[noreturn]] void fail(const char* what, const char* detail = "") {
   std::fprintf(stderr, "bench_itch: %s%s%s\n", what, *detail ? ": " : "", detail);
   std::exit(2);
+}
+
+// --- clock calibration kernel -------------------------------------------------------------
+
+volatile std::uint64_t calib_sink = 0;
+
+// Dependent multiply chain: tracks the core clock (P/E core, frequency), not memory.
+double calib_ns() {
+  std::uint64_t x = 1;
+  constexpr std::uint64_t kIters = std::uint64_t{1} << 24;
+  const auto t0 = Clock::now();
+  for (std::uint64_t i = 0; i < kIters; ++i) {
+    x = x * 0x9e3779b97f4a7c15ULL + (x >> 29);
+    __asm__ __volatile__("" : "+r"(x));  // keeps the chain from being folded
+  }
+  const double ns = std::chrono::duration<double, std::nano>(Clock::now() - t0).count();
+  calib_sink = x;  // a file-scope volatile, so the chain is not removed
+  return ns / static_cast<double>(kIters);
 }
 
 // --- timer ------------------------------------------------------------------
@@ -138,10 +186,13 @@ class Histogram {
   void record(std::uint64_t v) {
     ++counts_[index(v)];
     ++n_;
+    sum_ += v;
     max_ = std::max(max_, v);
   }
   std::uint64_t count() const { return n_; }
   std::uint64_t max() const { return max_; }
+  // Exact mean of the recorded values (a running sum, not bucket midpoints).
+  double mean() const { return n_ ? static_cast<double>(sum_) / static_cast<double>(n_) : 0.0; }
 
   // Value (ticks) at percentile p in [0, 100]: nearest rank, bucket midpoint, <= max.
   double percentile(double p) const {
@@ -174,7 +225,7 @@ class Histogram {
   }
 
   std::array<std::uint64_t, (64 - kSubBits + 1) * kSub> counts_{};
-  std::uint64_t n_ = 0, max_ = 0;
+  std::uint64_t n_ = 0, sum_ = 0, max_ = 0;
 };
 
 // --- parse-only visitor ---------------------------------------------------------
@@ -227,16 +278,34 @@ struct Mapping {
   std::size_t size = 0;
 };
 
-Mapping map_file(const char* path) {
-  const int fd = ::open(path, O_RDONLY);
+// Maps the file read-only; the descriptor stays open for the --in-ram copy (pread).
+Mapping map_file(const char* path, int& fd) {
+  fd = ::open(path, O_RDONLY);
   if (fd < 0) fail("cannot open", path);
   struct stat st {};
   if (::fstat(fd, &st) != 0 || st.st_size <= 0) fail("empty or unreadable file", path);
   void* p = ::mmap(nullptr, static_cast<std::size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
-  ::close(fd);
   if (p == MAP_FAILED) fail("mmap failed", path);
   ::madvise(p, static_cast<std::size_t>(st.st_size), MADV_SEQUENTIAL);
   return {static_cast<const std::uint8_t*>(p), static_cast<std::size_t>(st.st_size)};
+}
+
+// Copies the first `bytes` of the file into a private anonymous mapping (4 KiB pages)
+// with pread in 64 MiB pieces, so every page is touched before any pass runs. The file
+// mapping is not read, so it stays non-resident.
+Mapping copy_to_ram(int fd, std::size_t bytes, const char* path) {
+  void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) fail("cannot allocate the --in-ram buffer");
+  ::madvise(p, bytes, MADV_NOHUGEPAGE);
+  auto* dst = static_cast<std::uint8_t*>(p);
+  constexpr std::size_t kPiece = std::size_t{64} << 20;
+  for (std::size_t off = 0; off < bytes;) {
+    const ssize_t got =
+        ::pread(fd, dst + off, std::min(kPiece, bytes - off), static_cast<off_t>(off));
+    if (got <= 0) fail("read failed", path);
+    off += static_cast<std::size_t>(got);
+  }
+  return {dst, bytes};
 }
 
 struct Faults {
@@ -257,13 +326,16 @@ Faults faults_now() {
 
 // Pre-faults the mapping ahead of the parser (one byte per page) and releases what the
 // parser has finished with, so the working set stays at about one window and no page-in
-// happens inside a timed span. Page-in faults are tallied separately.
+// happens inside a timed span. Page-in faults are tallied separately. An inactive pager
+// (input copied into RAM) does nothing at all: MADV_DONTNEED on anonymous memory would
+// zero the input.
 class Pager {
  public:
-  explicit Pager(const Mapping& m) : m_(m) {}
+  Pager(const Mapping& m, bool active) : m_(m), active_(active) {}
 
   // Makes [pos, pos + bytes) resident (clamped to the file).
   void prepare(std::size_t pos, std::size_t bytes) {
+    if (!active_) return;
     const std::size_t hi = std::min(m_.size, pos + bytes);
     const std::size_t lo = std::max(touched_, pos) & ~(kPage - 1);
     if (hi <= lo) return;
@@ -279,20 +351,89 @@ class Pager {
   }
   // Drops the page mappings below pos (the page cache keeps the data).
   void release_before(std::size_t pos) {
+    if (!active_) return;
     const std::size_t hi = pos & ~(kPage - 1);
     if (hi > released_) {
       ::madvise(const_cast<std::uint8_t*>(m_.data) + released_, hi - released_, MADV_DONTNEED);
       released_ = hi;
     }
   }
-  std::size_t touched() const { return touched_; }
+  // End of the resident prefix; all of it for an inactive pager (nothing to page in).
+  std::size_t touched() const { return active_ ? touched_ : m_.size; }
   const Faults& paged() const { return paged_; }
 
  private:
   const Mapping& m_;
+  bool active_;
   std::size_t touched_ = 0, released_ = 0;
   Faults paged_;
 };
+
+// Position in a walk over whole frames (2-byte length prefix, then the body).
+struct Walk {
+  std::size_t pos = 0;
+  std::uint64_t frames = 0;    // frames passed, the end-of-session marker included
+  std::uint64_t messages = 0;  // frames with a body (length > 0)
+  bool ended = false;          // the end-of-session marker was passed
+
+  // Steps over complete frames that end by hi until `target` frames have been passed,
+  // the end-of-session marker has been passed, or the next frame does not end by hi.
+  void step(const std::uint8_t* data, std::size_t hi, std::uint64_t target) {
+    while (frames < target && !ended && hi - pos >= 2) {
+      const std::size_t length = itch::load_be16(data + pos);
+      if (length == 0) {
+        pos += 2;
+        ++frames;
+        ended = true;
+        break;
+      }
+      if (hi - pos - 2 < length) break;
+      pos += 2 + length;
+      ++frames;
+      ++messages;
+    }
+  }
+};
+
+// Advances w window by window until `target` frames have been passed (or no complete
+// frame is left), paging the input in ahead and releasing it behind. on_piece(from, to)
+// sees each stretch of whole frames while it is still resident.
+template <class OnPiece>
+void advance(const Mapping& m, Pager& pager, Walk& w, std::uint64_t target, OnPiece&& on_piece) {
+  while (w.frames < target && !w.ended) {
+    pager.prepare(w.pos, kWindow);
+    const std::size_t from = w.pos;
+    w.step(m.data, std::min(m.size, from + kWindow), target);
+    if (w.pos == from) break;  // only an incomplete frame (or nothing) is left
+    on_piece(from, w.pos);
+    pager.release_before(w.pos);
+  }
+}
+
+// Walks the first `target` frames of m (all complete frames for UINT64_MAX).
+Walk walk_frames(const Mapping& m, bool paged, std::uint64_t target) {
+  Pager pager(m, paged);
+  Walk w;
+  advance(m, pager, w, target, [](std::size_t, std::size_t) {});
+  pager.release_before(m.size);
+  return w;
+}
+
+// AnonHugePages of the process in KiB (0 when /proc does not report it).
+unsigned long long anon_huge_kib() {
+  std::FILE* f = std::fopen("/proc/self/smaps_rollup", "r");
+  if (!f) return 0;
+  char line[256];
+  unsigned long long kib = 0;
+  while (std::fgets(line, sizeof line, f)) {
+    if (std::strncmp(line, "AnonHugePages:", 14) == 0) {
+      kib = std::strtoull(line + 14, nullptr, 10);
+      break;
+    }
+  }
+  std::fclose(f);
+  return kib;
+}
 
 // Resident anonymous memory (the books, not the mapped file) in MiB from /proc.
 double rss_anon_mib() {
@@ -330,17 +471,21 @@ struct PassResult {
   Faults paged;             // faults while paging the input in (untimed)
 };
 
-// Parses the mapping window by window. Only parse_binary_file is inside a timed span.
-template <class Visitor>
-PassResult run_pass(const Mapping& m, Visitor& visitor, itch::ReadStats& stats,
-                    double& peak_anon) {
+// Parses the input window by window. Only parse_binary_file is inside a timed span.
+// `cuts` are ascending frame boundaries: no window crosses one, and on_cut(i) runs
+// (untimed) when the parser reaches cuts[i].
+template <class Visitor, class OnCut>
+PassResult run_pass(const Mapping& m, bool paged, Visitor& visitor, itch::ReadStats& stats,
+                    double& peak_anon, std::span<const std::size_t> cuts, OnCut&& on_cut) {
   PassResult r;
-  Pager pager(m);
+  Pager pager(m, paged);
   const auto wall0 = Clock::now();
-  std::size_t pos = 0;
+  std::size_t pos = 0, next_cut = 0;
   while (pos < m.size) {
+    while (next_cut < cuts.size() && cuts[next_cut] <= pos) on_cut(next_cut++);
     pager.prepare(pos, kWindow);  // untimed page-in
-    const std::size_t len = std::min(kWindow, m.size - pos);
+    std::size_t len = std::min(kWindow, m.size - pos);
+    if (next_cut < cuts.size()) len = std::min(len, cuts[next_cut] - pos);
     const Faults f0 = faults_now();
     const auto t0 = Clock::now();
     const std::size_t used = itch::parse_binary_file({m.data + pos, len}, visitor, stats);
@@ -351,6 +496,7 @@ PassResult run_pass(const Mapping& m, Visitor& visitor, itch::ReadStats& stats,
     pager.release_before(pos);
     peak_anon = std::max(peak_anon, rss_anon_mib());  // outside the timed span
   }
+  while (next_cut < cuts.size()) on_cut(next_cut++);
   pager.release_before(m.size);
   r.left = m.size - pos;
   r.paged = pager.paged();
@@ -405,10 +551,34 @@ void print_latency(const char* name, const Histogram& h, double ns_per_tick) {
     std::printf("  %-8s n=0\n", name);
     return;
   }
-  std::printf("  %-8s n=%-11llu p50=%8.1f ns  p99=%8.1f ns  p99.9=%9.1f ns  max=%11.1f ns\n", name,
-              static_cast<ull>(h.count()), h.percentile(50) * ns_per_tick,
-              h.percentile(99) * ns_per_tick, h.percentile(99.9) * ns_per_tick,
-              static_cast<double>(h.max()) * ns_per_tick);
+  std::printf("  %-8s n=%-11llu mean=%8.1f ns  p50=%8.1f ns  p99=%8.1f ns  p99.9=%9.1f ns  "
+              "max=%11.1f ns\n",
+              name, static_cast<ull>(h.count()), h.mean() * ns_per_tick,
+              h.percentile(50) * ns_per_tick, h.percentile(99) * ns_per_tick,
+              h.percentile(99.9) * ns_per_tick, static_cast<double>(h.max()) * ns_per_tick);
+}
+
+// Machine line for one run of pass (a) or (b): ns_per_msg is the CPU-bound rate.
+void print_result(char pass, std::size_t run, std::uint64_t messages, const PassResult& r,
+                  double calib, const char* input) {
+  std::printf("RESULT pass=%c run=%zu messages=%llu ns_per_msg=%.3f cpu_s=%.6f wall_s=%.6f "
+              "major_faults=%ld minor_faults=%ld calib_ns=%.4f anon_huge_kib=%llu input=%s\n",
+              pass, run, static_cast<ull>(messages),
+              r.cpu_seconds * 1e9 / static_cast<double>(messages), r.cpu_seconds, r.wall_seconds,
+              r.timed.major, r.timed.minor, calib, anon_huge_kib(), input);
+}
+
+// Machine line for one row of pass (c).
+void print_latency_result(const char* type, const Histogram& h, double ns_per_tick,
+                          double overhead_ns, double calib, unsigned long long huge,
+                          const char* input) {
+  std::printf("RESULT pass=c run=1 type=%s n=%llu mean_ns=%.1f p50_ns=%.1f p99_ns=%.1f "
+              "p999_ns=%.1f max_ns=%.1f overhead_ns=%.1f calib_ns=%.4f anon_huge_kib=%llu "
+              "input=%s\n",
+              type, static_cast<ull>(h.count()), h.mean() * ns_per_tick,
+              h.percentile(50) * ns_per_tick, h.percentile(99) * ns_per_tick,
+              h.percentile(99.9) * ns_per_tick, static_cast<double>(h.max()) * ns_per_tick,
+              overhead_ns, calib, huge, input);
 }
 
 bool same_read(const itch::ReadStats& a, const itch::ReadStats& b) {
@@ -426,190 +596,574 @@ bool same_stats(const ItchStats& a, const ItchStats& b) {
          a.peak_levels == b.peak_levels;
 }
 
+// --- digest (frozen: later tasks compare against the hashes it gives) ----------------------
+
+// 64-bit FNV-1a, one byte at a time; integers are appended little-endian at their width.
+class Fnv1a {
+ public:
+  void byte(std::uint8_t b) {
+    h_ ^= b;
+    h_ *= 0x100000001b3ULL;
+  }
+  template <class T>
+  void le(T v) {
+    static_assert(std::is_unsigned_v<T>);
+    for (std::size_t i = 0; i < sizeof(T); ++i) byte(static_cast<std::uint8_t>(v >> (8 * i)));
+  }
+  void u8(std::uint8_t v) { le(v); }
+  void u16(std::uint16_t v) { le(v); }
+  void u32(std::uint32_t v) { le(v); }
+  void u64(std::uint64_t v) { le(v); }
+  std::uint64_t value() const { return h_; }
+
+ private:
+  std::uint64_t h_ = 0xcbf29ce484222325ULL;
+};
+
+// Appends one checkpoint: frames fed, every counter, every stock, every level and FIFO
+// queue. Only the builder's public API is read, so internal layouts cannot change it.
+void hash_checkpoint(Fnv1a& f, const ItchBookBuilder& b, std::uint64_t frames) {
+  f.u64(frames);
+  const ItchStats s = b.stats();
+  f.u64(s.read.messages);
+  for (const std::uint64_t n : s.read.by_type) f.u64(n);
+  f.u64(s.read.unknown_types);
+  f.u64(s.read.malformed);
+  f.u64(s.read.trailing_bytes);
+  f.u64(s.read.end_of_session ? 1 : 0);
+  for (const std::uint64_t n :
+       {s.truncated_bytes, s.unknown_refs, s.duplicate_refs, s.overfills, s.invalid, s.crossed,
+        s.filtered, std::uint64_t{s.live_orders}, std::uint64_t{s.peak_live_orders},
+        std::uint64_t{s.levels}, std::uint64_t{s.peak_levels}}) {
+    f.u64(n);
+  }
+  for (std::uint32_t loc = 0; loc <= 0xffff; ++loc) {
+    const StockInfo& st = b.stock(static_cast<std::uint16_t>(loc));
+    f.u8(static_cast<std::uint8_t>(st.symbol.size()));
+    for (const char c : st.symbol) f.u8(static_cast<std::uint8_t>(c));
+    f.u8(static_cast<std::uint8_t>(st.trading_state));
+    f.u64(st.trades);
+    f.u64(st.volume);
+    f.u32(st.last_price);
+    f.u8(st.open_cross ? 1 : 0);
+    f.u32(st.open_cross.value_or(0));
+    f.u8(st.close_cross ? 1 : 0);
+    f.u32(st.close_cross.value_or(0));
+  }
+  const OrderBook& book = b.book();
+  const std::vector<std::uint16_t> locates = book.locates();
+  f.u64(locates.size());
+  for (const std::uint16_t loc : locates) {
+    f.u16(loc);
+    for (const Side side : {Side::Buy, Side::Sell}) {
+      const std::vector<LevelView> levels = book.depth(loc, side, SIZE_MAX);
+      f.u64(levels.size());
+      for (const LevelView& lv : levels) {
+        f.u32(lv.price);
+        f.u64(lv.shares);
+        f.u32(lv.orders);
+        const auto queue = book.queue(loc, side, lv.price);
+        f.u64(queue.size());
+        for (const auto& [ref, shares] : queue) {
+          f.u64(ref);
+          f.u32(shares);
+        }
+      }
+    }
+  }
+}
+
+struct DigestResult {
+  std::uint64_t frames = 0, checkpoints = 0, hash = 0;
+};
+
+// Untimed: feeds the span to a fresh builder in pieces that end at the frame boundary
+// after every multiple of `every` frames (strictly inside the span) and at the span end,
+// hashing a checkpoint after each. On mmap input every window is paged in before it is
+// fed and released right after it (the builder copies any carried tail), so at most
+// about one window of the file is resident, at checkpoints as well.
+DigestResult run_digest(const Mapping& m, bool paged, std::uint64_t total_frames,
+                        std::uint64_t every) {
+  auto builder = std::make_unique<ItchBookBuilder>();
+  Pager pager(m, paged);
+  Walk w;
+  Fnv1a fnv;
+  DigestResult d;
+  const auto feed = [&](std::size_t from, std::size_t to) {
+    builder->feed(std::span<const std::uint8_t>(m.data + from, to - from));
+  };
+  while (total_frames - w.frames > every) {
+    const std::uint64_t target = w.frames + every;
+    advance(m, pager, w, target, feed);
+    if (w.frames != target) fail("the digest walk ended early (the file changed?)");
+    hash_checkpoint(fnv, *builder, w.frames);
+    ++d.checkpoints;
+  }
+  advance(m, pager, w, total_frames, feed);
+  if (w.frames != total_frames) fail("the digest walk ended early (the file changed?)");
+  // Bytes after the last whole frame: trailing bytes after the marker, or an incomplete frame.
+  for (std::size_t pos = w.pos; pos < m.size;) {
+    pager.prepare(pos, kWindow);
+    const std::size_t len = std::min(kWindow, m.size - pos);
+    feed(pos, pos + len);
+    pos += len;
+    pager.release_before(pos);
+  }
+  pager.release_before(m.size);
+  builder->finish();
+  hash_checkpoint(fnv, *builder, w.frames);
+  ++d.checkpoints;
+  d.frames = w.frames;
+  d.hash = fnv.value();
+  return d;
+}
+
+// --- memory probe ----------------------------------------------------------------------------
+
+const void* volatile probe_sink = nullptr;  // the pointer itself is volatile
+
+// Dependent pointer chase over a random single cycle (Sattolo's algorithm, fixed seed) with
+// one pointer per 64-byte line. Returns ns per load; huge_kib gets AnonHugePages while
+// the buffer is mapped.
+double probe(std::size_t bytes, bool huge, unsigned long long& huge_kib) {
+  constexpr std::size_t kLine = 64, kHuge = std::size_t{2} << 20;
+  const std::size_t rounded = huge ? (bytes + kHuge - 1) / kHuge * kHuge : bytes;
+  const std::size_t map_bytes = huge ? rounded + kHuge : bytes;  // room to align to 2 MiB
+  void* raw =
+      ::mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (raw == MAP_FAILED) fail("cannot allocate the probe buffer");
+  auto* buf = static_cast<std::uint8_t*>(raw);
+  if (huge) {
+    const auto addr = reinterpret_cast<std::uintptr_t>(raw);
+    buf += (kHuge - addr % kHuge) % kHuge;
+    ::madvise(buf, rounded, MADV_HUGEPAGE);
+  } else {
+    ::madvise(buf, bytes, MADV_NOHUGEPAGE);
+  }
+  const std::size_t lines = bytes / kLine;
+  std::vector<std::uint32_t> next(lines);
+  std::iota(next.begin(), next.end(), 0u);
+  std::mt19937_64 rng(20261113);
+  for (std::size_t i = lines - 1; i > 0; --i) std::swap(next[i], next[rng() % i]);  // Sattolo
+  for (std::size_t i = 0; i < lines; ++i) {  // touches every line once
+    const void* to = buf + std::size_t{next[i]} * kLine;
+    std::memcpy(buf + i * kLine, &to, sizeof to);
+  }
+  const std::uint64_t loads = std::max<std::uint64_t>(std::uint64_t{1} << 24, 4 * lines);
+  const void* p = buf;
+  const auto t0 = Clock::now();
+  for (std::uint64_t i = 0; i < loads; ++i) std::memcpy(&p, p, sizeof p);
+  const double ns = std::chrono::duration<double, std::nano>(Clock::now() - t0).count();
+  probe_sink = p;
+  huge_kib = anon_huge_kib();
+  ::munmap(raw, map_bytes);
+  return ns / static_cast<double>(loads);
+}
+
+void mem_probe() {
+  constexpr std::size_t kKiB = 1024, kMiB = kKiB * kKiB;
+  for (const bool huge : {false, true}) {
+    for (const std::size_t bytes : {32 * kKiB, 256 * kKiB, 1 * kMiB, 8 * kMiB, 32 * kMiB,
+                                    128 * kMiB, 512 * kMiB}) {
+      unsigned long long huge_kib = 0;
+      const double ns = probe(bytes, huge, huge_kib);
+      std::printf("MEMPROBE bytes=%zu pages=%s ns_per_load=%.2f anon_huge_kib=%llu\n", bytes,
+                  huge ? "2m" : "4k", ns, huge_kib);
+      std::fflush(stdout);
+    }
+  }
+}
+
+// --- command line ----------------------------------------------------------------------------
+
+// Decimal unsigned integer; rejects signs, junk and overflow.
+bool parse_u64(const char* s, std::uint64_t& out) {
+  if (*s < '0' || *s > '9') return false;
+  errno = 0;
+  char* end = nullptr;
+  const unsigned long long v = std::strtoull(s, &end, 10);
+  if (errno != 0 || *end != '\0') return false;
+  out = v;
+  return true;
+}
+
+struct Passes {
+  bool a = false, b = false, c = false;
+  // The passes in the order they run, e.g. "a,b,c", or "none".
+  std::string list() const {
+    std::string s;
+    for (const auto& [on, name] : {std::pair{a, "a"}, std::pair{b, "b"}, std::pair{c, "c"}}) {
+      if (!on) continue;
+      if (!s.empty()) s += ',';
+      s += name;
+    }
+    return s.empty() ? "none" : s;
+  }
+};
+
+// Comma-separated subset of a,b,c, or "none". Order and repeats do not matter.
+bool parse_passes(const std::string& arg, Passes& p) {
+  p = {};
+  if (arg == "none") return true;
+  std::size_t start = 0;
+  while (true) {
+    const std::size_t comma = arg.find(',', start);
+    const std::string name = arg.substr(start, comma == std::string::npos ? comma : comma - start);
+    if (name == "a") {
+      p.a = true;
+    } else if (name == "b") {
+      p.b = true;
+    } else if (name == "c") {
+      p.c = true;
+    } else {
+      return false;
+    }
+    if (comma == std::string::npos) return true;
+    start = comma + 1;
+  }
+}
+
+struct Options {
+  const char* path = nullptr;
+  Passes passes{true, true, true};
+  std::uint64_t repeat = 3;
+  std::optional<std::uint64_t> prefix;
+  bool in_ram = false, digest = false, mem_probe = false;
+  std::uint64_t digest_every = 10'000'000;
+  std::optional<std::uint64_t> cg_start, cg_count;
+};
+
+[[noreturn]] void usage(const char* argv0) {
+  std::fprintf(stderr,
+               "usage: taskset -c N %s FILE [--passes LIST] [--repeat N] [--prefix-messages N]\n"
+               "           [--in-ram] [--digest] [--digest-every N] [--cg-start N --cg-count M]\n"
+               "       %s --mem-probe\n"
+               "  FILE: decompressed ITCH BinaryFILE. LIST: a subset of a,b,c, or none.\n"
+               "  --repeat N >= 1 runs of passes (a) and (b); --prefix-messages N >= 1 frames.\n"
+               "  --cg-start/--cg-count only with --passes b --repeat 1.\n"
+               "  Pin to ONE core (taskset -c N): cycle-counter timings need a single CPU.\n",
+               argv0, argv0);
+  std::exit(2);
+}
+
+Options parse_options(int argc, char** argv) {
+  Options o;
+  bool ok = true;
+  const auto number = [&](int& i, std::uint64_t& out, std::uint64_t min) {
+    ok = ok && i + 1 < argc && parse_u64(argv[++i], out) && out >= min;
+  };
+  for (int i = 1; i < argc && ok; ++i) {
+    const std::string arg = argv[i];
+    std::uint64_t v = 0;
+    if (arg == "--passes" && i + 1 < argc) {
+      ok = parse_passes(argv[++i], o.passes);
+    } else if (arg == "--repeat") {
+      number(i, o.repeat, 1);
+    } else if (arg == "--prefix-messages") {
+      number(i, v, 1);
+      o.prefix = v;
+    } else if (arg == "--digest-every") {
+      number(i, o.digest_every, 1);
+    } else if (arg == "--cg-start") {
+      number(i, v, 0);
+      o.cg_start = v;
+    } else if (arg == "--cg-count") {
+      number(i, v, 1);
+      o.cg_count = v;
+    } else if (arg == "--in-ram") {
+      o.in_ram = true;
+    } else if (arg == "--digest") {
+      o.digest = true;
+    } else if (arg == "--mem-probe") {
+      o.mem_probe = true;
+    } else if (arg[0] != '-' && !o.path) {
+      o.path = argv[i];
+    } else {
+      ok = false;
+    }
+  }
+  ok = ok && (o.mem_probe ? argc == 2 : o.path != nullptr);
+  ok = ok && o.repeat <= static_cast<std::uint64_t>(std::numeric_limits<long>::max());
+  if (o.cg_start.has_value() != o.cg_count.has_value()) ok = false;
+  if (o.cg_start && (o.passes.list() != "b" || o.repeat != 1)) ok = false;
+  if (!ok) usage(argv[0]);
+  if (o.cg_start && !HFT_BENCH_CACHEGRIND) fail("built without valgrind/cachegrind.h");
+  return o;
+}
+
+void cachegrind_marker(std::size_t which) {
+#if HFT_BENCH_CACHEGRIND
+  if (which == 0) {
+    CACHEGRIND_START_INSTRUMENTATION;
+  } else {
+    CACHEGRIND_STOP_INSTRUMENTATION;
+  }
+#else
+  (void)which;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  const char* path = nullptr;
-  long repeat = 3;
-  bool ok_args = true;
-  for (int i = 1; i < argc && ok_args; ++i) {
-    if (std::strcmp(argv[i], "--repeat") == 0 && i + 1 < argc) {
-      char* end = nullptr;
-      repeat = std::strtol(argv[++i], &end, 10);
-      ok_args = *argv[i] != '\0' && *end == '\0' && repeat >= 1;
-    } else if (argv[i][0] != '-' && !path) {
-      path = argv[i];
-    } else {
-      ok_args = false;
-    }
+  const Options opt = parse_options(argc, argv);
+  if (opt.mem_probe) {
+    mem_probe();
+    return 0;
   }
-  if (!ok_args || !path) {
-    std::fprintf(stderr,
-                 "usage: taskset -c N %s FILE [--repeat N]\n"
-                 "  FILE: decompressed ITCH BinaryFILE; N >= 1 repeats of passes (a) and (b).\n"
-                 "  Pin to ONE core (taskset -c N): cycle-counter timings need a single CPU.\n",
-                 argv[0]);
-    return 2;
-  }
+  const char* path = opt.path;
+  const Passes& passes = opt.passes;
+  const long repeat = static_cast<long>(opt.repeat);
 
-  const Mapping map = map_file(path);
+  int fd = -1;
+  const Mapping map = map_file(path, fd);
   std::printf("file: %.1f MiB mapped read-only (MAP_PRIVATE, MADV_SEQUENTIAL), consumed in %zu MiB "
               "windows, each pre-faulted before and released after its timed span\n",
               static_cast<double>(map.size) / (1024.0 * 1024.0), kWindow >> 20);
+
+  // The span: the whole file, or the first --prefix-messages frames. Found before any
+  // timing by walking the length prefixes (windowed, released behind).
+  const Walk span = walk_frames(map, true, opt.prefix.value_or(UINT64_MAX));
+  if (opt.prefix && span.frames < *opt.prefix) {
+    std::fprintf(stderr, "bench_itch: %s has only %llu complete frames\n", path,
+                 static_cast<ull>(span.frames));
+    return 2;
+  }
+  if (span.messages == 0) fail("no complete ITCH frame in", path);
+  const std::size_t span_bytes = opt.prefix ? span.pos : map.size;
+
+  Mapping input{map.data, span_bytes};
+  if (opt.in_ram) {
+    if (span_bytes > (std::size_t{4} << 30)) {
+      std::fprintf(stderr, "bench_itch: --in-ram span of %zu bytes exceeds 4 GiB\n", span_bytes);
+      return 2;
+    }
+    input = copy_to_ram(fd, span_bytes, path);
+    std::printf("input: %.1f MiB copied into RAM (anonymous mapping, MADV_NOHUGEPAGE, every page "
+                "touched); the passes never page or release it\n",
+                static_cast<double>(span_bytes) / (1024.0 * 1024.0));
+  }
+  ::close(fd);
+  const bool paged = !opt.in_ram;  // the pager runs only over the file mapping
+  const char* input_name = opt.in_ram ? "ram" : "mmap";
+
+  // Cachegrind markers around frames [N, N + M) of pass (b).
+  std::vector<std::size_t> cuts;
+  if (opt.cg_start) {
+    for (const std::uint64_t frames : {*opt.cg_start, *opt.cg_start + *opt.cg_count}) {
+      const Walk w = walk_frames(input, paged, frames);
+      if (w.frames < frames) {
+        std::fprintf(stderr, "bench_itch: --cg-start + --cg-count exceeds the %llu frames used\n",
+                     static_cast<ull>(span.frames));
+        return 2;
+      }
+      cuts.push_back(w.pos);
+    }
+  }
+
+  std::printf("BENCH input=%s span_bytes=%zu frames=%llu prefix_messages=%s passes=%s repeat=%ld\n",
+              input_name, span_bytes, static_cast<ull>(span.frames),
+              opt.prefix ? std::to_string(*opt.prefix).c_str() : "all", passes.list().c_str(),
+              repeat);
   double peak_anon = rss_anon_mib();
+  const auto no_cut = [](std::size_t) {};
 
   // (a) parse only
-  std::printf("\n(a) parse only (checksum of every decoded field)\n");
-  std::vector<PassResult> parse_runs;
   std::uint64_t checksum = 0;
   itch::ReadStats parse_stats;
-  for (long k = 0; k < repeat; ++k) {
-    ChecksumVisitor visitor;
-    itch::ReadStats stats;
-    const PassResult r = run_pass(map, visitor, stats, peak_anon);
-    if (stats.messages == 0) {
-      std::fprintf(stderr, "bench_itch: no complete ITCH frame in %s\n", path);
-      return 1;
+  if (passes.a) {
+    std::printf("\n(a) parse only (checksum of every decoded field)\n");
+    std::vector<PassResult> parse_runs;
+    for (long k = 0; k < repeat; ++k) {
+      ChecksumVisitor visitor;
+      itch::ReadStats stats;
+      const double calib = calib_ns();
+      const PassResult r = run_pass(input, paged, visitor, stats, peak_anon, {}, no_cut);
+      parse_runs.push_back(r);
+      print_run(static_cast<std::size_t>(k + 1), stats.messages, r);
+      print_result('a', static_cast<std::size_t>(k + 1), stats.messages, r, calib, input_name);
+      checksum = visitor.sum;
+      parse_stats = stats;
     }
-    parse_runs.push_back(r);
-    print_run(static_cast<std::size_t>(k + 1), stats.messages, r);
-    checksum = visitor.sum;
-    parse_stats = stats;
+    print_median(parse_stats.messages, parse_runs);
+    std::printf("  checksum=%016llx\n", static_cast<ull>(checksum));
   }
-  print_median(parse_stats.messages, parse_runs);
-  std::printf("  checksum=%016llx\n", static_cast<ull>(checksum));
 
   // (b) parse plus the full order book
-  std::printf("\n(b) parse plus full order book\n");
-  std::vector<PassResult> book_runs;
   ItchStats book_stats;
-  for (long k = 0; k < repeat; ++k) {
-    auto builder = std::make_unique<ItchBookBuilder>();
-    const PassResult r = run_pass(map, *builder, builder->read_stats(), peak_anon);
-    book_stats = builder->stats();
-    book_stats.truncated_bytes = r.left;
-    book_runs.push_back(r);
-    print_run(static_cast<std::size_t>(k + 1), book_stats.read.messages, r);
+  if (passes.b) {
+    std::printf("\n(b) parse plus full order book\n");
+    std::vector<PassResult> book_runs;
+    for (long k = 0; k < repeat; ++k) {
+      auto builder = std::make_unique<ItchBookBuilder>();
+      const double calib = calib_ns();
+      const PassResult r = run_pass(input, paged, *builder, builder->read_stats(), peak_anon,
+                                    cuts, cachegrind_marker);
+      book_stats = builder->stats();
+      book_stats.truncated_bytes = r.left;
+      book_runs.push_back(r);
+      print_run(static_cast<std::size_t>(k + 1), book_stats.read.messages, r);
+      print_result('b', static_cast<std::size_t>(k + 1), book_stats.read.messages, r, calib,
+                   input_name);  // the builder is still alive: its huge pages count
+    }
+    print_median(book_stats.read.messages, book_runs);
   }
-  print_median(book_stats.read.messages, book_runs);
 
   // (c) per-message latency of dispatch() into the builder
-  const double ticks_per_ns = calibrate_ticks_per_ns();
-  const std::uint64_t overhead = calibrate_overhead_ticks();
-  const double ns_per_tick = 1.0 / ticks_per_ns;
-  std::printf("\n(c) per-message latency: one dispatch() call into the builder\n");
-  std::printf("  timer: %s, %.4f ticks/ns (%.3f GHz), overhead %llu ticks = %.1f ns "
-              "(median of 1,000,000 empty regions, subtracted, clamped at 0)\n",
-              kTsc ? "rdtscp after lfence" : "steady_clock", ticks_per_ns, ticks_per_ns,
-              static_cast<ull>(overhead), static_cast<double>(overhead) * ns_per_tick);
-  std::printf("  histogram: log-linear, %zu buckets per power of two; percentiles are bucket "
-              "midpoints, within 0.8%% of the recorded value (max is exact)\n",
-              Histogram::kSub);
+  ItchStats latency_stats;
+  std::string verdict;
+  if (passes.c) {
+    const double ticks_per_ns = calibrate_ticks_per_ns();
+    const std::uint64_t overhead = calibrate_overhead_ticks();
+    const double ns_per_tick = 1.0 / ticks_per_ns;
+    std::printf("\n(c) per-message latency: one dispatch() call into the builder\n");
+    std::printf("  timer: %s, %.4f ticks/ns (%.3f GHz), overhead %llu ticks = %.1f ns "
+                "(median of 1,000,000 empty regions, subtracted, clamped at 0)\n",
+                kTsc ? "rdtscp after lfence" : "steady_clock", ticks_per_ns, ticks_per_ns,
+                static_cast<ull>(overhead), static_cast<double>(overhead) * ns_per_tick);
+    std::printf("  histogram: log-linear, %zu buckets per power of two; percentiles are bucket "
+                "midpoints, within 0.8%% of the recorded value (max is exact); the mean is "
+                "exact\n",
+                Histogram::kSub);
 
-  auto latency = std::make_unique<Latency>();
-  std::array<Histogram*, 256> route{};
-  for (std::size_t i = 0; i < Latency::kTypes.size(); ++i) {
-    route[static_cast<unsigned char>(Latency::kTypes[i])] = &latency->by_type[i];
-  }
-  auto builder = std::make_unique<ItchBookBuilder>();
-  itch::ReadStats& rs = builder->read_stats();
-  Pager pager(map);
-  const Faults pass_faults0 = faults_now();
-  volatile std::uint8_t body_sink = 0;
-  unsigned cpu_begin = 0, cpu_end = 0, last_cpu = ~0u;
-  std::uint64_t cpu_changes = 0;
-  std::size_t pos = 0;
-  while (pos + 2 <= map.size && !rs.end_of_session) {
-    if (pos + kLead > pager.touched() && pager.touched() < map.size) {
-      pager.prepare(pos, kWindow);  // page-in between messages, never inside a timed region
-      pager.release_before(pos);
-      peak_anon = std::max(peak_anon, rss_anon_mib());
+    auto latency = std::make_unique<Latency>();
+    std::array<Histogram*, 256> route{};
+    for (std::size_t i = 0; i < Latency::kTypes.size(); ++i) {
+      route[static_cast<unsigned char>(Latency::kTypes[i])] = &latency->by_type[i];
     }
-    const std::size_t length = itch::load_be16(map.data + pos);
-    if (length == 0) {
-      rs.end_of_session = true;
-      pos += 2;
-      rs.trailing_bytes += map.size - pos;
-      pos = map.size;
-      break;
+    auto builder = std::make_unique<ItchBookBuilder>();
+    itch::ReadStats& rs = builder->read_stats();
+    Pager pager(input, paged);
+    const double calib = calib_ns();
+    const Faults pass_faults0 = faults_now();
+    volatile std::uint8_t body_sink = 0;
+    unsigned cpu_begin = 0, cpu_end = 0, last_cpu = ~0u;
+    std::uint64_t cpu_changes = 0;
+    std::size_t pos = 0;
+    while (pos + 2 <= input.size && !rs.end_of_session) {
+      if (pos + kLead > pager.touched() && pager.touched() < input.size) {
+        pager.prepare(pos, kWindow);  // page-in between messages, never inside a timed region
+        pager.release_before(pos);
+        peak_anon = std::max(peak_anon, rss_anon_mib());
+      }
+      const std::size_t length = itch::load_be16(input.data + pos);
+      if (length == 0) {
+        rs.end_of_session = true;
+        pos += 2;
+        rs.trailing_bytes += input.size - pos;
+        pos = input.size;
+        break;
+      }
+      if (input.size - pos - 2 < length) break;  // incomplete frame at the end of the input
+      const std::uint8_t* body = input.data + pos + 2;
+      body_sink = body[length - 1];  // the whole body is resident before the clock starts
+      ++rs.messages;
+      ++rs.by_type[body[0]];
+      const std::uint64_t t0 = tick_begin(cpu_begin);
+      const itch::FrameResult result = itch::dispatch(body, length, *builder);
+      const std::uint64_t t1 = tick_end(cpu_end);
+      switch (result) {
+        case itch::FrameResult::Ok:
+          break;
+        case itch::FrameResult::Unknown:
+          ++rs.unknown_types;
+          break;
+        case itch::FrameResult::Malformed:
+          ++rs.malformed;
+          break;
+      }
+      if (cpu_begin != last_cpu || cpu_end != cpu_begin) ++cpu_changes;
+      last_cpu = cpu_end;
+      const std::uint64_t raw = t1 - t0;
+      const std::uint64_t ticks = raw > overhead ? raw - overhead : 0;
+      latency->all.record(ticks);
+      if (Histogram* h = route[body[0]]) h->record(ticks);
+      pos += 2 + length;
+      if ((rs.messages & 0xfffff) == 0) peak_anon = std::max(peak_anon, rss_anon_mib());
     }
-    if (map.size - pos - 2 < length) break;  // incomplete frame at the end of the file
-    const std::uint8_t* body = map.data + pos + 2;
-    body_sink = body[length - 1];  // the whole body is resident before the clock starts
-    ++rs.messages;
-    ++rs.by_type[body[0]];
-    const std::uint64_t t0 = tick_begin(cpu_begin);
-    const itch::FrameResult result = itch::dispatch(body, length, *builder);
-    const std::uint64_t t1 = tick_end(cpu_end);
-    switch (result) {
-      case itch::FrameResult::Ok:
-        break;
-      case itch::FrameResult::Unknown:
-        ++rs.unknown_types;
-        break;
-      case itch::FrameResult::Malformed:
-        ++rs.malformed;
-        break;
+    (void)body_sink;
+    pager.release_before(input.size);
+    peak_anon = std::max(peak_anon, rss_anon_mib());
+    const unsigned long long huge = anon_huge_kib();  // the builder is still alive
+    const Faults pass_faults = faults_now() - pass_faults0;
+    latency_stats = builder->stats();
+    latency_stats.truncated_bytes = pos < input.size ? input.size - pos : 0;
+    print_latency("all", latency->all, ns_per_tick);
+    for (std::size_t i = 0; i < Latency::kTypes.size(); ++i) {
+      const char name[2] = {Latency::kTypes[i], 0};
+      print_latency(name, latency->by_type[i], ns_per_tick);
     }
-    if (cpu_begin != last_cpu || cpu_end != cpu_begin) ++cpu_changes;
-    last_cpu = cpu_end;
-    const std::uint64_t raw = t1 - t0;
-    const std::uint64_t ticks = raw > overhead ? raw - overhead : 0;
-    latency->all.record(ticks);
-    if (Histogram* h = route[body[0]]) h->record(ticks);
-    pos += 2 + length;
-    if ((rs.messages & 0xfffff) == 0) peak_anon = std::max(peak_anon, rss_anon_mib());
+    // The first change is the first reading; more means the process moved between CPUs.
+    std::printf("  CPU-id changes seen by rdtscp: %llu (1 = pinned to one core; more means the "
+                "timings mix cores)\n",
+                static_cast<ull>(cpu_changes));
+    std::printf("  page faults, whole pass: major=%ld minor=%ld; of which input page-in (outside "
+                "timed regions): major=%ld minor=%ld. Remaining faults are the book's and "
+                "histograms' own memory growth; remaining MAJOR faults would mean input pages "
+                "were evicted after page-in\n",
+                pass_faults.major, pass_faults.minor, pager.paged().major, pager.paged().minor);
+    verdict = builder->book().validate();
+    std::printf("  book validate after pass (c): %s\n", verdict.empty() ? "ok" : verdict.c_str());
+    const double overhead_ns = static_cast<double>(overhead) * ns_per_tick;
+    print_latency_result("all", latency->all, ns_per_tick, overhead_ns, calib, huge, input_name);
+    for (std::size_t i = 0; i < Latency::kTypes.size(); ++i) {
+      const char name[2] = {Latency::kTypes[i], 0};
+      print_latency_result(name, latency->by_type[i], ns_per_tick, overhead_ns, calib, huge,
+                           input_name);
+    }
   }
-  (void)body_sink;
-  pager.release_before(map.size);
-  peak_anon = std::max(peak_anon, rss_anon_mib());
-  const Faults pass_faults = faults_now() - pass_faults0;
-  ItchStats latency_stats = builder->stats();
-  latency_stats.truncated_bytes = pos < map.size ? map.size - pos : 0;
-  print_latency("all", latency->all, ns_per_tick);
-  for (std::size_t i = 0; i < Latency::kTypes.size(); ++i) {
-    const char name[2] = {Latency::kTypes[i], 0};
-    print_latency(name, latency->by_type[i], ns_per_tick);
-  }
-  // The first change is the first reading; more means the process moved between CPUs.
-  std::printf("  CPU-id changes seen by rdtscp: %llu (1 = pinned to one core; more means the "
-              "timings mix cores)\n",
-              static_cast<ull>(cpu_changes));
-  std::printf("  page faults, whole pass: major=%ld minor=%ld; of which input page-in (outside "
-              "timed regions): major=%ld minor=%ld. Remaining faults are the book's and "
-              "histograms' own memory growth; remaining MAJOR faults would mean input pages were "
-              "evicted after page-in\n",
-              pass_faults.major, pass_faults.minor, pager.paged().major, pager.paged().minor);
-  const std::string verdict = builder->book().validate();
-  std::printf("  book validate after pass (c): %s\n", verdict.empty() ? "ok" : verdict.c_str());
 
   // Cross-checks: every counter of the hand-driven walk of pass (c) must equal pass (b),
   // and pass (a)'s frame counters must equal pass (b)'s.
   const bool consistent = same_stats(latency_stats, book_stats);
-  std::printf("  pass (c) counters match pass (b): %s\n", consistent ? "yes" : "NO");
   const bool parse_consistent = same_read(parse_stats, book_stats.read);
-  std::printf("  pass (a) frame counters match pass (b): %s\n", parse_consistent ? "yes" : "NO");
+  if (passes.c && passes.b) {
+    std::printf("  pass (c) counters match pass (b): %s\n", consistent ? "yes" : "NO");
+  }
+  if (passes.a && passes.b) {
+    std::printf("  pass (a) frame counters match pass (b): %s\n", parse_consistent ? "yes" : "NO");
+  }
 
   // Totals from the full-book run (pass (b)).
   const ItchStats& s = book_stats;
-  std::printf("\nbook after the file (pass (b))\n");
-  std::printf("  messages=%llu  unknown types=%llu  malformed=%llu  trailing bytes=%llu  "
-              "truncated bytes=%llu  end-of-session marker=%s\n",
-              static_cast<ull>(s.read.messages), static_cast<ull>(s.read.unknown_types),
-              static_cast<ull>(s.read.malformed), static_cast<ull>(s.read.trailing_bytes),
-              static_cast<ull>(s.truncated_bytes), s.read.end_of_session ? "yes" : "no");
-  std::printf("  unknown refs=%llu  duplicate refs=%llu  overfills=%llu  invalid=%llu  "
-              "crossed=%llu  filtered=%llu\n",
-              static_cast<ull>(s.unknown_refs), static_cast<ull>(s.duplicate_refs),
-              static_cast<ull>(s.overfills), static_cast<ull>(s.invalid),
-              static_cast<ull>(s.crossed), static_cast<ull>(s.filtered));
-  std::printf("  live orders at the end=%zu  peak live orders=%zu  levels at the end=%zu  "
-              "peak levels=%zu\n",
-              s.live_orders, s.peak_live_orders, s.levels, s.peak_levels);
-  std::printf("  peak RSS=%.0f MiB (ru_maxrss; input windows are released after use, so this is "
-              "about one window plus the books)  peak anonymous RSS=%.0f MiB (sampled outside "
+  if (passes.b) {
+    std::printf("\nbook after the file (pass (b))\n");
+    std::printf("  messages=%llu  unknown types=%llu  malformed=%llu  trailing bytes=%llu  "
+                "truncated bytes=%llu  end-of-session marker=%s\n",
+                static_cast<ull>(s.read.messages), static_cast<ull>(s.read.unknown_types),
+                static_cast<ull>(s.read.malformed), static_cast<ull>(s.read.trailing_bytes),
+                static_cast<ull>(s.truncated_bytes), s.read.end_of_session ? "yes" : "no");
+    std::printf("  unknown refs=%llu  duplicate refs=%llu  overfills=%llu  invalid=%llu  "
+                "crossed=%llu  filtered=%llu\n",
+                static_cast<ull>(s.unknown_refs), static_cast<ull>(s.duplicate_refs),
+                static_cast<ull>(s.overfills), static_cast<ull>(s.invalid),
+                static_cast<ull>(s.crossed), static_cast<ull>(s.filtered));
+    std::printf("  live orders at the end=%zu  peak live orders=%zu  levels at the end=%zu  "
+                "peak levels=%zu\n",
+                s.live_orders, s.peak_live_orders, s.levels, s.peak_levels);
+  }
+  std::printf("  peak RSS=%.0f MiB (ru_maxrss; %s)  peak anonymous RSS=%.0f MiB (sampled outside "
               "timed spans; the books and buffers)\n",
-              peak_rss_mib(), peak_anon);
-  std::printf("  parse-only checksum=%016llx\n", static_cast<ull>(checksum));
-  return consistent && parse_consistent && verdict.empty() ? 0 : 1;
+              peak_rss_mib(),
+              opt.in_ram ? "the input copy in RAM plus the books"
+                         : "input windows are released after use, so this is about one window "
+                           "plus the books",
+              peak_anon);
+  if (passes.a) std::printf("  parse-only checksum=%016llx\n", static_cast<ull>(checksum));
+
+  // Untimed digest of every counter, stock and queue at checkpoints (frozen format).
+  if (opt.digest) {
+    const DigestResult d = run_digest(input, paged, span.frames, opt.digest_every);
+    std::printf("DIGEST frames=%llu checkpoints=%llu every=%llu fnv1a64=%016llx\n",
+                static_cast<ull>(d.frames), static_cast<ull>(d.checkpoints),
+                static_cast<ull>(opt.digest_every), static_cast<ull>(d.hash));
+  }
+
+  const auto check = [](bool ran, bool ok) { return !ran ? "n/a" : ok ? "yes" : "no"; };
+  std::printf("SELFCHECK c_matches_b=%s a_matches_b=%s d_matches_b=n/a validate=%s\n",
+              check(passes.c && passes.b, consistent), check(passes.a && passes.b, parse_consistent),
+              !passes.c ? "n/a" : verdict.empty() ? "ok" : "failed");
+  const bool ok = (!(passes.c && passes.b) || consistent) &&
+                  (!(passes.a && passes.b) || parse_consistent) && verdict.empty();
+  return ok ? 0 : 1;
 }

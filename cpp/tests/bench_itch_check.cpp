@@ -1,0 +1,311 @@
+// End-to-end check of the hftcore_bench_itch CLI (registered with ctest only when both
+// tests and benchmarks are built). Writes a small synthetic BinaryFILE (three stocks with
+// adds, partial and full executions, cancels, deletes and replaces, leaving live orders
+// on several levels per side), runs the bench binary (given as argv[1]) and checks the
+// machine-readable lines: BENCH, RESULT, SELFCHECK and DIGEST, the --in-ram copy (its
+// digest must equal the mmap digest), --prefix-messages, --passes and the exit codes.
+// No real exchange data is used.
+#include <sys/wait.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+struct Bytes {
+  std::vector<std::uint8_t> v;
+  Bytes& ch(char c) {
+    v.push_back(static_cast<std::uint8_t>(c));
+    return *this;
+  }
+  Bytes& be(std::uint64_t x, int n) {
+    for (int i = n - 1; i >= 0; --i) v.push_back(static_cast<std::uint8_t>(x >> (8 * i)));
+    return *this;
+  }
+  Bytes& text(std::string_view s, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) ch(i < s.size() ? s[i] : ' ');
+    return *this;
+  }
+};
+
+// Collects frames (2-byte length prefix, then the body) and counts them.
+struct File {
+  std::vector<std::uint8_t> bytes;
+  std::size_t messages = 0;
+  void add(const Bytes& b) {
+    bytes.push_back(static_cast<std::uint8_t>(b.v.size() >> 8));
+    bytes.push_back(static_cast<std::uint8_t>(b.v.size()));
+    bytes.insert(bytes.end(), b.v.begin(), b.v.end());
+    ++messages;
+  }
+};
+
+Bytes header(char type, std::uint16_t locate) {
+  Bytes b;
+  b.ch(type).be(locate, 2).be(0, 2).be(1, 6);
+  return b;
+}
+
+Bytes directory(std::uint16_t locate, std::string_view symbol) {
+  Bytes b = header('R', locate);
+  b.text(symbol, 8).ch('Q').ch('N').be(100, 4).ch('N').ch('C').text("", 2).ch('P').ch('N').ch('N');
+  b.ch('1').ch('N').be(0, 4).ch('N');
+  return b;
+}
+
+Bytes add(std::uint16_t locate, std::uint64_t ref, char side, std::uint32_t shares,
+          std::string_view symbol, std::uint32_t price) {
+  Bytes b = header('A', locate);
+  b.be(ref, 8).ch(side).be(shares, 4).text(symbol, 8).be(price, 4);
+  return b;
+}
+
+Bytes execute(std::uint16_t locate, std::uint64_t ref, std::uint32_t shares) {
+  Bytes b = header('E', locate);
+  b.be(ref, 8).be(shares, 4).be(ref + 1000, 8);
+  return b;
+}
+
+Bytes execute_at(std::uint16_t locate, std::uint64_t ref, std::uint32_t shares,
+                 std::uint32_t price) {
+  Bytes b = header('C', locate);
+  b.be(ref, 8).be(shares, 4).be(ref + 2000, 8).ch('Y').be(price, 4);
+  return b;
+}
+
+Bytes cancel(std::uint16_t locate, std::uint64_t ref, std::uint32_t shares) {
+  Bytes b = header('X', locate);
+  b.be(ref, 8).be(shares, 4);
+  return b;
+}
+
+Bytes remove(std::uint16_t locate, std::uint64_t ref) {
+  Bytes b = header('D', locate);
+  b.be(ref, 8);
+  return b;
+}
+
+Bytes replace(std::uint16_t locate, std::uint64_t ref, std::uint64_t new_ref,
+              std::uint32_t shares, std::uint32_t price) {
+  Bytes b = header('U', locate);
+  b.be(ref, 8).be(new_ref, 8).be(shares, 4).be(price, 4);
+  return b;
+}
+
+// Three stocks, four rounds: per stock and round three bid and three ask levels with two
+// orders each, then partial and full executions, cancels, deletes and replaces. Orders
+// remain on several levels per side at the end. The file spans several 4 KiB pages, so a
+// page released (zeroed) in the in-RAM buffer would change the digest. The end-of-session
+// marker is appended.
+File synthetic() {
+  File f;
+  const std::string_view symbols[] = {"AAPL", "MSFT", "NVDA"};
+  for (std::uint16_t i = 0; i < 3; ++i) f.add(directory(static_cast<std::uint16_t>(i + 1), symbols[i]));
+  for (std::uint32_t round = 0; round < 4; ++round) {
+    for (std::uint16_t i = 0; i < 3; ++i) {
+      const auto loc = static_cast<std::uint16_t>(i + 1);
+      const std::uint32_t mid = 1000000u * (i + 1) + 1000 * round;
+      const std::uint64_t base = 1000u * round + 100u * (i + 1);  // refs base+0 .. base+11
+      for (std::uint32_t k = 0; k < 6; ++k) {
+        const std::uint32_t step = 100 * (k / 2 + 1);
+        f.add(add(loc, base + k, 'B', 100 + 10 * k, symbols[i], mid - step));
+        f.add(add(loc, base + 6 + k, 'S', 200 + 10 * k, symbols[i], mid + step));
+      }
+    }
+    for (std::uint16_t i = 0; i < 3; ++i) {
+      const auto loc = static_cast<std::uint16_t>(i + 1);
+      const std::uint32_t mid = 1000000u * (i + 1) + 1000 * round;
+      const std::uint64_t base = 1000u * round + 100u * (i + 1);
+      f.add(execute(loc, base + 0, 40));                         // partial execution
+      f.add(execute(loc, base + 1, 110));                        // full execution
+      f.add(execute_at(loc, base + 6, 50, mid + 90));            // partial, with a price
+      f.add(cancel(loc, base + 7, 10));                          // partial cancel
+      f.add(remove(loc, base + 2));                              // delete
+      f.add(replace(loc, base + 8, base + 50, 300, mid + 400));  // replace to a new ask level
+      f.add(add(loc, base + 60, 'B', 70, symbols[i], mid - 250));
+    }
+  }
+  f.bytes.push_back(0);  // end-of-session marker
+  f.bytes.push_back(0);
+  return f;
+}
+
+struct Run {
+  int status = -1;
+  std::string out;
+};
+
+// Runs a shell command; stdout and stderr together, and the exit status.
+Run run(const std::string& command) {
+  Run r;
+  std::FILE* pipe = popen((command + " 2>&1").c_str(), "r");
+  if (!pipe) return r;
+  char buf[4096];
+  std::size_t got;
+  while ((got = std::fread(buf, 1, sizeof buf, pipe)) > 0) r.out.append(buf, got);
+  const int status = pclose(pipe);
+  r.status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  return r;
+}
+
+int failures = 0;
+
+void fail(const std::string& what, const Run& r) {
+  std::fprintf(stderr, "FAILED: %s\n--- output (exit %d) ---\n%s\n---\n", what.c_str(), r.status,
+               r.out.c_str());
+  ++failures;
+}
+
+void expect_status(const Run& r, int status, const std::string& what) {
+  if (r.status != status) fail(what + ": exit " + std::to_string(status), r);
+}
+
+void expect(const Run& r, const std::string& text, const std::string& what) {
+  if (r.out.find(text) == std::string::npos) fail(what + ": missing '" + text + "'", r);
+}
+
+void expect_not(const Run& r, const std::string& text, const std::string& what) {
+  if (r.out.find(text) != std::string::npos) fail(what + ": unexpected '" + text + "'", r);
+}
+
+// The whole "DIGEST ..." line, or "" if there is none.
+std::string digest_line(const std::string& out) {
+  const std::size_t at = out.rfind("\nDIGEST ");
+  if (at == std::string::npos) return "";
+  const std::size_t end = out.find('\n', at + 1);
+  return out.substr(at + 1, end == std::string::npos ? std::string::npos : end - at - 1);
+}
+
+// Checks one full run of passes a, b and c with two repeats and the digest.
+void check_full_run(const Run& r, const std::string& input, std::size_t messages,
+                    std::size_t frames, std::size_t span, std::size_t checkpoints) {
+  const std::string what = "--passes a,b,c on " + input;
+  const std::string n = std::to_string(messages);
+  expect_status(r, 0, what);
+  expect(r, "BENCH input=" + input + " span_bytes=" + std::to_string(span) +
+                " frames=" + std::to_string(frames) + " prefix_messages=all passes=a,b,c repeat=2\n",
+         what);
+  for (const char* pass : {"a", "b"}) {
+    for (const char* k : {"1", "2"}) {
+      expect(r, std::string("RESULT pass=") + pass + " run=" + k + " messages=" + n + " ", what);
+    }
+  }
+  expect_not(r, "RESULT pass=a run=3", what);
+  expect(r, "RESULT pass=c run=1 type=all n=" + n + " ", what);
+  for (const char* type : {"A", "D", "U", "E", "X"}) {
+    expect(r, std::string("RESULT pass=c run=1 type=") + type + " n=", what);
+  }
+  expect(r, " input=" + input + "\n", what);
+  expect(r, "SELFCHECK c_matches_b=yes a_matches_b=yes d_matches_b=n/a validate=ok\n", what);
+  expect(r, "DIGEST frames=" + std::to_string(frames) + " checkpoints=" +
+                std::to_string(checkpoints) + " every=7 fnv1a64=",
+         what);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc != 3) {
+    std::fprintf(stderr, "usage: %s BENCH_BINARY TEMP_FILE\n", argv[0]);
+    return 2;
+  }
+  const std::string bench = argv[1], file = argv[2];
+  const File f = synthetic();
+  std::FILE* out = std::fopen(file.c_str(), "wb");
+  if (!out || std::fwrite(f.bytes.data(), 1, f.bytes.size(), out) != f.bytes.size()) {
+    std::fprintf(stderr, "cannot write %s\n", file.c_str());
+    return 2;
+  }
+  std::fclose(out);
+  const std::size_t messages = f.messages, frames = messages + 1;  // + end-of-session marker
+  const std::size_t checkpoints = (frames + 6) / 7;
+  const std::string cmd = bench + " " + file;
+
+  const Run mapped = run(cmd + " --passes a,b,c --repeat 2 --digest --digest-every 7");
+  check_full_run(mapped, "mmap", messages, frames, f.bytes.size(), checkpoints);
+  const Run in_ram = run(cmd + " --passes a,b,c --repeat 2 --digest --digest-every 7 --in-ram");
+  check_full_run(in_ram, "ram", messages, frames, f.bytes.size(), checkpoints);
+  const std::string digest = digest_line(mapped.out);
+  if (digest.empty() || digest != digest_line(in_ram.out)) {
+    fail("the in-RAM digest differs from the mmap digest", in_ram);
+  }
+
+  // The default invocation still runs passes (a), (b) and (c).
+  const Run plain = run(cmd + " --repeat 1");
+  expect_status(plain, 0, "default passes");
+  for (const char* text : {"(a) parse only", "(b) parse plus full order book",
+                           "(c) per-message latency", "passes=a,b,c repeat=1",
+                           "SELFCHECK c_matches_b=yes a_matches_b=yes"}) {
+    expect(plain, text, "default passes");
+  }
+  expect_not(plain, "DIGEST", "default passes");
+
+  // A prefix inside the file: BENCH counts it, and the book (so the digest) differs.
+  const std::size_t prefix = 100;
+  const Run cut = run(cmd + " --prefix-messages " + std::to_string(prefix) +
+                      " --passes a,b --repeat 1 --digest --digest-every 7");
+  expect_status(cut, 0, "--prefix-messages inside the file");
+  expect(cut, " frames=" + std::to_string(prefix) + " prefix_messages=" + std::to_string(prefix) +
+                  " ",
+         "--prefix-messages inside the file");
+  expect(cut, "RESULT pass=b run=1 messages=" + std::to_string(prefix) + " ",
+         "--prefix-messages inside the file");
+  const std::string cut_digest = digest_line(cut.out);
+  if (cut_digest.empty() || cut_digest == digest) {
+    fail("the prefix digest should exist and differ from the whole-file digest", cut);
+  }
+  // The same prefix copied into RAM gives the same digest.
+  const Run cut_ram = run(cmd + " --prefix-messages " + std::to_string(prefix) +
+                          " --passes none --digest --digest-every 7 --in-ram");
+  if (digest_line(cut_ram.out) != cut_digest) fail("in-RAM prefix digest differs", cut_ram);
+
+  // Every frame including the end-of-session marker is a valid prefix; one more is not.
+  const Run whole = run(cmd + " --prefix-messages " + std::to_string(frames) +
+                        " --passes none --digest --digest-every 7");
+  expect_status(whole, 0, "--prefix-messages = all frames");
+  if (digest_line(whole.out) != digest) fail("the all-frames prefix digest differs", whole);
+  const Run too_long = run(cmd + " --prefix-messages " + std::to_string(frames + 1));
+  expect_status(too_long, 2, "--prefix-messages beyond the file");
+  expect(too_long, "has only " + std::to_string(frames) + " complete frames",
+         "--prefix-messages beyond the file");
+
+  // Pass lists.
+  expect_status(run(cmd + " --passes x"), 2, "--passes x");
+  expect_status(run(cmd + " --passes a,x"), 2, "--passes a,x");
+  const Run none = run(cmd + " --passes none --digest");
+  expect_status(none, 0, "--passes none --digest");
+  expect(none, "passes=none", "--passes none --digest");
+  expect(none, "DIGEST frames=" + std::to_string(frames) + " checkpoints=1 every=10000000 ",
+         "--passes none --digest");
+  expect(none, "SELFCHECK c_matches_b=n/a a_matches_b=n/a d_matches_b=n/a validate=n/a",
+         "--passes none --digest");
+  expect_not(none, "RESULT", "--passes none --digest");
+  const Run reordered = run(cmd + " --passes c,a --repeat 1");
+  expect_status(reordered, 0, "--passes c,a");
+  expect(reordered, "passes=a,c ", "--passes c,a");
+  expect(reordered, "SELFCHECK c_matches_b=n/a a_matches_b=n/a", "--passes c,a");
+
+  // Cachegrind markers: only with --passes b --repeat 1.
+  const Run cg = run(cmd + " --passes b --repeat 1 --cg-start 10 --cg-count 20");
+  if (cg.out.find("built without valgrind/cachegrind.h") == std::string::npos) {
+    expect_status(cg, 0, "--cg-start/--cg-count");
+    expect(cg, "RESULT pass=b run=1 messages=" + std::to_string(messages) + " ", "--cg-start");
+  } else {
+    expect_status(cg, 2, "--cg-start without cachegrind.h");
+  }
+  expect_status(run(cmd + " --passes a,b --repeat 1 --cg-start 1 --cg-count 2"), 2,
+                "--cg-start with pass a");
+  expect_status(run(cmd + " --passes b --repeat 1 --cg-start 1"), 2, "--cg-start alone");
+
+  // Usage errors.
+  expect_status(run(cmd + " --prefix-messages 0"), 2, "--prefix-messages 0");
+  expect_status(run(cmd + " --digest-every 0 --digest"), 2, "--digest-every 0");
+  expect_status(run(bench), 2, "no file");
+
+  std::remove(file.c_str());
+  return failures ? 1 : 0;
+}

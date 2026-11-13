@@ -81,7 +81,8 @@ if(HFTCORE_BUILD_TESTS)
   catch_discover_tests(hftcore_tests)
 endif()
 
-# End-to-end check of the replay CLI on a tiny synthetic file (needs both targets).
+# End-to-end checks of the replay and bench CLIs on tiny synthetic files (need both
+# targets).
 if(HFTCORE_BUILD_TESTS AND HFTCORE_BUILD_BENCH)
   add_executable(hftcore_itch_replay_check tests/itch_replay_check.cpp)
   target_compile_options(hftcore_itch_replay_check PRIVATE ${HFTCORE_WARNINGS})
@@ -89,4 +90,10 @@ if(HFTCORE_BUILD_TESTS AND HFTCORE_BUILD_BENCH)
   add_test(NAME itch_replay_cli
            COMMAND hftcore_itch_replay_check $<TARGET_FILE:hftcore_itch_replay>
                    ${CMAKE_CURRENT_BINARY_DIR}/itch_replay_check.bin)
+  add_executable(hftcore_bench_itch_check tests/bench_itch_check.cpp)
+  target_compile_options(hftcore_bench_itch_check PRIVATE ${HFTCORE_WARNINGS})
+  add_dependencies(hftcore_bench_itch_check hftcore_bench_itch)
+  add_test(NAME bench_itch_check
+           COMMAND hftcore_bench_itch_check $<TARGET_FILE:hftcore_bench_itch>
+                   ${CMAKE_CURRENT_BINARY_DIR}/bench_itch_check.bin)
 endif()
