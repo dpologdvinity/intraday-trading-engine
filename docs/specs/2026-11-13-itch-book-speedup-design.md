@@ -21,9 +21,9 @@ are:
 | (a) parse only, mean of 3 | 21.6 ns/msg | 18.5 ns/msg | <= 25 ns: met |
 | (b) parse plus full book, mean of 3 | 441.5 ns/msg | 375.7 ns/msg | <= 120 ns: **not met** |
 | (b) median of 3 | 444.4 ns/msg | 320.7 ns/msg | |
-| (b) all six per-run values | 296.7-509.9 ns/msg | | |
+| (b) per-run values | 444.4, 422.3, 457.8 | 296.7, 509.9, 320.7 | |
 | (c) one-message latency p50, all messages | 445.7 ns | 315.6 ns | |
-| Peak RSS (`hftcore_itch_replay`, `/usr/bin/time -v`) | 173,616 kB | | < 1 GiB: met |
+| Peak RSS (`hftcore_itch_replay`, `/usr/bin/time -v`, one run) | 173,616 kB | | < 1 GiB: met |
 
 Goal of this track: find where the full-book time goes, reduce it with changes that
 pass a pre-registered A/B gate, keep the C++ book bit-identical to the Python
@@ -71,8 +71,10 @@ been measured yet; Task 4 of the plan profiles it.
 - **No cross-translation-unit inlining.** `itch_book.cpp` calls `OrderBook::add`,
   `execute`, `cancel`, `remove`, `replace` and `crossed` in `order_book.cpp`, and
   `cpp/CMakeLists.txt` enables no link-time optimization.
-- **Parsing is small.** Pass (a) is 18-22 ns of the 297-510 ns per message, so the
-  book side is at least 94% of pass (b).
+- **Parsing is small.** On the means, parsing is 21.6 of 441.5 ns (run 1) and 18.5 of
+  375.7 ns (run 2), so the book side is about 95% of pass (b). Even the largest pass (a)
+  value (22.4 ns) against the smallest pass (b) value (296.7 ns) leaves the book at least
+  92%.
 
 Tooling on this machine (checked 2026-11-13; nothing was timed):
 
@@ -136,6 +138,8 @@ Tooling on this machine (checked 2026-11-13; nothing was timed):
   the comparison is recorded as failed, and it is repeated under a new label and seed.
   Seeds are 1, 2, 3, ... in invocation order over the whole track and never reused.
 - Nothing else of this track runs on CPUs 0-3 during a gate (no builds, no tests).
+  Logical CPUs 2 and 3 are SMT siblings of one core (`lscpu -e`: both core 1), so CPU 3
+  must stay idle too; `itch_ab.py` accepts only CPUs 0-3.
 
 ### A/A test (first measurement)
 
@@ -155,7 +159,8 @@ A candidate is kept only if all five conditions hold:
    one-sided sign test at p <= 0.011 (P(X >= 9 | n = 10, 1/2) = 11/1024 = 0.0107).
    When 20 pairs apply, the same threshold requires **at least 16 of 20** pairs
    (P(X >= 16 | n = 20, 1/2) = 6,196/1,048,576 = 0.0059; 15 of 20 gives 0.0207, which
-   fails).
+   fails). The approved plan gave only the 9-of-10 rule; 16 of 20 is the extension to 20
+   pairs at the same significance level (the smallest win count with p <= 0.011).
 3. The result holds on fresh runs after any tuning. Runs used to choose a parameter
    (for example a prefetch distance) are labeled tuning runs and never decide. The
    decision is one new A/B with a new seed on the frozen code.
@@ -212,7 +217,7 @@ median paired speedups.
 | 5 | Single-probe map API | `find_slot`, `erase_at` and `insert_if_absent` remove the second probe of `add` (2 to 1) and one of `replace` (4 to 3). | -1 to -5% | >= 3%, sign test |
 | 6 | Hot per-locate header | `check_crossed` after every accepted add or replace reads both sides' best levels (two vectors' back entries). A small per-locate header caching the best bid and ask makes it one read. | -1 to -5% | >= 3%, sign test |
 | 7 | Opt-in presizing | Reserving the map, pool and level storage up front removes growth and rehash during the morning ramp. Opt-in, so default memory is unchanged. Task 4's growth counters may bound it below the gate, in which case it is "not attempted". | < 1% | >= 3%, sign test |
-| 8 | Header-inlined hot path or LTO | Inlining the book calls into the feed handler removes call overhead and lets the compiler keep values in registers. LTO first; header inlining only if LTO fails its gate. `-ffp-contract=off` must survive (no fused multiply-add in any binary; engine parity tests pass). | -2 to -10% | >= 3%, sign test |
+| 8 | Header-inlined hot path or LTO | Inlining the book calls into the feed handler removes call overhead and lets the compiler keep values in registers. LTO first; header inlining only if LTO fails its gate. `-ffp-contract=off` must survive: no fused multiply-add in an x86-64-v3 LTO check build (with a positive control that finds them when contraction is allowed), and the engine parity tests pass. | -2 to -10% | >= 3%, sign test |
 | 9 | Windowed direct ref index, or smaller `Order`/`Slot` (triggered) | If most lookups are for recent refs, a direct array over the newest 2^22 refs (with the map as fallback for older ones) replaces most hash probes; or smaller entries fit more of the map and pool in cache. | -5 to -20% | windowed index >= 5%; smaller entries >= 3%; sign test |
 
 Pre-registered trigger for candidate 9, evaluated at the start of its task on the code
@@ -253,8 +258,9 @@ Rejected before measuring, and recorded as rejected:
   the means of passes (a) and (b), pass (c) percentiles and mean overall and for `A`,
   `D`, `U`, `E` and `X`, and pass (c2) (the same with the prefetch hooks issued outside
   the timed region) if prefetch was kept.
-- An in-RAM 50M-prefix A/B of the baseline against the final binary, with the gate's
-  pair count.
+- An in-RAM 50M-prefix A/B of the baseline against the final binary with the gate's
+  pair count. This deviates from the approved plan, which said 10 pairs: it is the same
+  when the gates use 10 pairs and stricter when the A/A test moved them to 20.
 - `hftcore_itch_replay` under `/usr/bin/time -v`: maximum RSS below 1 GiB; a replay with
   `--validate-every 10000000` with every validation passing.
 - Parity at 5M and 50M messages, and the full-day digest equal to the baseline.
@@ -279,8 +285,9 @@ November 13 section:
 - environment and limitations (WSL2 on a shared laptop, P-core/E-core placement not
   visible, one day, one machine).
 
-Plus a dated row in `docs/project-history.md`, the new flags in `cpp/README.md`, and
-this spec's status line updated to the outcome.
+Plus a dated experiment row in `docs/project-history.md` (opened as "in progress" when
+the profile is recorded, completed with the result), the new flags in `cpp/README.md`,
+and this spec's status line updated to the outcome.
 
 ## Constraints
 
@@ -307,7 +314,7 @@ this spec's status line updated to the outcome.
 | Level nodes referenced after the node pool grows | Indices, never pointers, across growth; the deep-book randomized test with `validate()` after every operation |
 | A locality hash degrading adversarial ref patterns | The adversarial-ref map tests (Task 2); probe-length counters before and after |
 | The digest missing a difference | It hashes every level and FIFO queue at 10M-message checkpoints and the end, plus all counters and stocks; parity at 5M and 50M and the seeded parity tests run as well |
-| LTO dropping `-ffp-contract=off` | No `vfmadd` in any disassembly; the engine parity tests pass on the LTO build |
+| LTO dropping `-ffp-contract=off` | The shipped build targets baseline x86-64, which has no FMA instructions, so the check uses an extra LTO build for x86-64-v3: no `vfmadd`-family instruction in its binaries, with a positive control (the same sources compiled for x86-64-v3 with `-ffp-contract=fast` do contain them); the engine parity tests pass on the LTO module |
 | GCC 15 (CI) rejecting code GCC 13 accepts | Every code task builds in the `gcc:15` container before it is done |
 | The goal is still missed | Reported as missed, with the attribution saying what remains |
 

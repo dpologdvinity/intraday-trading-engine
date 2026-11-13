@@ -50,10 +50,12 @@ Binding for every task.
   repo-relative paths).
 - **CPUs.** Builds and tests: `taskset -c 0-3`, `-j 4`. Measurements: `taskset -c 2`, one
   process at a time, and nothing else from this track on CPUs 0-3 while a measurement
-  runs (no builds, no tests). Never CPUs 4-5: the paper bots run there; never touch
+  runs (no builds, no tests). Logical CPUs 2 and 3 are SMT siblings of one core
+  (`lscpu -e`: both core 1), so work on CPU 3 would share CPU 2's core. Never CPUs 4-5: the paper bots run there; never touch
   them (`pgrep -af "[h]ft trade"` only to note that they run).
-- **Memory.** Every process below 8 GiB RSS. `--in-ram` is only used for the 50M prefix
-  (about 1.5 GB); the bench refuses `--in-ram` spans above 4 GiB. The final full-day
+- **Memory.** Every process below 8 GiB RSS. `--in-ram` is only used with prefixes of at
+  most 4 GiB (the 50M gate prefix is about 1.5 GB, the 30M Cachegrind prefix less; the
+  ctest uses a small synthetic file); the bench refuses `--in-ram` spans above 4 GiB. The final full-day
   replay must stay below 1 GiB.
 - **Python.** Never install anything into the shared `.venv` (the paper bots use it).
   The module is built into the git-ignored `build/hftcore-py` and used via
@@ -84,6 +86,7 @@ Binding for every task.
   | `cpp/build-clang` | clang Release, tests and benches | `-DCMAKE_CXX_COMPILER=clang++` |
   | `cpp/build-stats` | Release with counters (Task 3 on) | `-DHFTCORE_BOOK_STATS=ON` |
   | `cpp/build-fp` | Release plus `-g -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer` for perf and Cachegrind (Task 4) | `-DCMAKE_CXX_FLAGS=...` |
+  | `cpp/build-lto-v3` | LTO for x86-64-v3, only for the `-ffp-contract=off` check (Task 10); never measured or shipped | see Task 10 |
   | `build/hftcore-py` | Python module target directory | pip `--target` |
 
 - **Build and test commands** (every code task runs all of them before it is done):
@@ -114,7 +117,8 @@ Binding for every task.
   taskset -c 0-3 cpp/build/hftcore_bench_itch "$DAY" --in-ram --prefix-messages 50000000 --passes none --digest
   ```
   Every candidate attempt and Task 11 also check the full-day digest
-  (`--passes none --digest` without `--in-ram`). The digest code in the bench is frozen
+  (`--passes none --digest` without `--in-ram`; it walks the mapping in released 256 MiB
+  windows, so its RSS stays below 1 GiB). The digest code in the bench is frozen
   after Task 1.
 - **Parity.** The C++ book stays bit-identical to `hft/itch.py`; a difference is a bug.
 - **Data.** Raw ITCH data, per-order output, perf data and Cachegrind output never go
@@ -142,7 +146,8 @@ Filled in by Tasks 1, 4 and 11 (hashes, counters and timings only).
 
 - Baseline digests (Task 1): _pending_
 - A/A result and `N_GATE` (Task 4): _pending_
-- Attribution table and re-ranking (Task 4): _pending_
+- Attribution table and re-ranking (Task 4; Task 4 also opens the project-history
+  row): _pending_
 - Final measurement (Task 11): _pending_
 
 ## Attempt ledger
@@ -196,6 +201,13 @@ hftcore_bench_itch --mem-probe
   `scripts/itch_parity.py`). The span end is found by walking the length prefixes
   before any timing. If the file has fewer than N complete frames: exit 2 with
   `bench_itch: FILE has only K complete frames`.
+- **Every walk over the mapping is windowed.** Resident file-backed pages count toward
+  RSS, and the day is 10.5 GiB, so any code that reads the mmap (the frame-count walk
+  behind `BENCH frames=`, the `--prefix-messages` cut, the `--in-ram` copy if it reads
+  the mapping, and the digest pass) uses the existing `Pager` (`prepare` in 256 MiB
+  windows, `release_before` behind it, `bench_itch.cpp:261-290`), exactly as passes (a),
+  (b) and (c) do. `release_before` is only ever applied to the file mapping, never to
+  anonymous memory.
 - `--in-ram`: before any pass, the span is copied into an anonymous mapping
   (`mmap(MAP_PRIVATE | MAP_ANONYMOUS)`, then `madvise(MADV_NOHUGEPAGE)`, filled with
   `pread` in 64 MiB pieces so every page is touched). All passes then read that buffer:
@@ -265,7 +277,8 @@ Existing human-readable output stays (the November 13 numbers were read from it)
 
 #### 1c. The digest (frozen after this task)
 
-The digest pass builds a fresh `ItchBookBuilder`, feeds the span in pieces cut at the
+The digest pass builds a fresh `ItchBookBuilder`, feeds the span (on mmap through the
+windowed `Pager`, releasing pages behind it) in pieces cut at the
 frame boundaries after every multiple of `--digest-every` frames (strictly inside the
 span) and at the span end, and after each piece appends the state below to one running
 64-bit FNV-1a hash (offset basis `0xcbf29ce484222325`, prime `0x100000001b3`, one byte
@@ -343,8 +356,9 @@ scripts/itch_ab.py --a BIN --b BIN --file FILE --pairs N --seed S --cpu C --labe
 
 - Defaults: `--bench-args "--in-ram --prefix-messages 50000000 --passes a,b --repeat 1"`,
   `--gate-metric b`, `--threshold 0.03`, `--out .superpowers/sdd/2026-11-13-itch-book-speedup/results`.
-- `--pairs` must be even and >= 2. `--cpu` takes one logical CPU number; 4 and 5 are
-  refused (exit 2: `CPUs 4-5 belong to the paper bots`). `--args-b` adds arguments for
+- `--pairs` must be even and >= 2. `--cpu` takes one logical CPU number from 0-3 (the
+  track's CPUs); anything else exits 2 (`--cpu must be one of 0-3; CPUs 4-5 belong to the
+  paper bots`). `--args-b` adds arguments for
   B only (used by opt-in features); `--env-b` (repeatable) sets environment variables
   for B only.
 - Order schedule: `orders = ["AB"] * (n // 2) + ["BA"] * (n // 2)`, then
@@ -398,7 +412,8 @@ like `tests/test_itch_parity_script.py`; no real data, no `hftcore` needed):
   speedup, `calib_flag`.
 - The A/A verdict: ratio 1.04 gives `gates_use_20`; 9 of 10 wins for either copy gives
   `gates_use_20`; 5 of 10 wins and ratio 1.00 gives `gates_use_10`.
-- `--cpu 4` and `--cpu 5` exit 2; an odd `--pairs` exits 2; an existing label directory
+- `--cpu 4`, `--cpu 5` and `--cpu 7` exit 2 (only 0-3 are accepted); an odd `--pairs`
+  exits 2; an existing label directory
   exits 2.
 - End to end with two fake bench executables written to `tmp_path` (small Python
   scripts with a shebang printing `RESULT` lines; B 10% faster; B's script prints a
@@ -419,7 +434,7 @@ taskset -c 0-3 cmake --build cpp/build-base -j 4 --target hftcore_bench_itch hft
 sha256sum cpp/build-base/hftcore_bench_itch > "$RES/base-sha256.txt"
 git rev-parse HEAD > "$RES/base-commit.txt"
 taskset -c 0-3 cpp/build-base/hftcore_bench_itch "$DAY" --in-ram --prefix-messages 50000000 --passes none --digest | tee "$RES/baseline-digest-50m.txt"
-taskset -c 0-3 cpp/build-base/hftcore_bench_itch "$DAY" --passes none --digest | tee "$RES/baseline-digest-full.txt"
+/usr/bin/time -v taskset -c 0-3 cpp/build-base/hftcore_bench_itch "$DAY" --passes none --digest 2>"$RES/baseline-digest-full-time.txt" | tee "$RES/baseline-digest-full.txt"
 taskset -c 0-3 cpp/build/hftcore_bench_itch "$DAY" --in-ram --prefix-messages 50000000 --passes none --digest   # must equal
 ```
 
@@ -437,7 +452,9 @@ GCC 15 container); `tests/test_itch_ab.py` passes; ruff clean.
 **Acceptance:** the default invocation `hftcore_bench_itch FILE --repeat 3` still runs
 passes (a), (b) and (c) with the same human-readable output plus the new lines; the
 mmap and in-RAM digests agree on the synthetic file; the 50M digest of `cpp/build`
-equals that of `cpp/build-base`; `cpp/build-base` exists and its SHA-256 is recorded.
+equals that of `cpp/build-base`; `cpp/build-base` exists and its SHA-256 is recorded;
+the full-day digest run's maximum RSS (`/usr/bin/time -v`, "Maximum resident set
+size") is below 1 GiB, which shows the windowed release works on the 10.5 GiB file.
 
 ### Task 2: Test hardening (no production change)
 
@@ -595,7 +612,8 @@ test; `d_matches_b=yes` on the synthetic file; CI file updated.
 ### Task 4: Profiling session (measurement only) and the candidate order
 
 **Files:** modify this plan (sections "Execution order", "Measurement record", "Attempt
-ledger"). No code changes; if a bug turns up, stop and report it.
+ledger") and `docs/project-history.md`. No code changes; if a bug turns up, stop and
+report it.
 
 Before starting: `git status` clean; `pgrep -af "[h]ft trade"` (note the bots, do not
 touch them); record `lscpu`, `lscpu -C`, `uname -r`, `g++ --version`,
@@ -664,7 +682,14 @@ that did not fire (Task 8 if the tunable gave < 3%). Candidate 9's trigger is ev
 at the start of Task 10, not here; record the ref-age share now since it does not
 depend on the code.
 
-**Commit:** `docs(plan): record the ITCH book profile and fix the candidate order`.
+Also add a dated experiment row to the experiments table in `docs/project-history.md`
+(next number after the ITCH order book row 23), marked "in progress": the idea (profile
+and speed up the ITCH book behind a pre-registered A/B gate), the method (spec link,
+the gate), the A/A result and the attribution in one line each, and "Result: in
+progress; completed in Task 12".
+
+**Commit** (plan and history together):
+`docs: record the ITCH book profile and fix the candidate order`.
 
 **Acceptance:** every command above ran (or its failure is recorded with the reason);
 `N_GATE` fixed; the execution order and its reasoning are committed before any
@@ -700,10 +725,11 @@ number):
    50M digest equal to the baseline. Commit (`perf(cpp): ...`).
 3. Tuning runs, if any, are labeled `t<N>-tune-<variant>` and never decide.
 4. Decision run on the frozen code with a new seed:
-   `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --pairs N_GATE --seed <next> --cpu 2 --label t<N>-gate[-<item>]`
-   (add `--args-b` for opt-in features).
+   `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --pairs N_GATE --seed <next> --cpu 2 --threshold <T> --label t<N>-gate[-<item>]`
+   with `<T>` this candidate's keep threshold (0.03, or 0.05 for the level handles and the
+   windowed index); add `--args-b` for opt-in features.
 5. Full-day digest of `cpp/build` equal to the baseline.
-6. Keep only if `GATE pass=yes` (with this candidate's threshold via `--threshold`), the
+6. Keep only if `GATE pass=yes` (computed with that `--threshold`), the
    `REGRESSION` line is ok when `itch.hpp` changed, and both digests match. Otherwise:
    `git revert --no-commit <sha> && git commit -m "revert: drop <candidate> (median speedup X.X%, wins k/n, sign p P)"`.
 7. Add the ledger row (and tuning rows) to this file:
@@ -740,8 +766,9 @@ number):
   `prefetch_near(body, length)`: for `E`, `C`, `X`, `D`, `U`, `book_.prefetch_order(ref)`
   does a read-only lookup (`OrderMap::peek(ref)`, which records no counters in the stats
   build) and prefetches the pool entry and, if candidate 2 is already kept, its level
-  node; for `A`/`F` it prefetches the locate's side entry and the back of that side's
-  level storage.
+  node; for `A`/`F` it prefetches the locate's side entry and, only when that side has
+  at least one level, the address of its last (best) level (never `data() + size() - 1`
+  on an empty vector).
 - The map may grow and levels may move between a prefetch and the message it served:
   the prefetched address is then merely useless. `__builtin_prefetch` never faults.
 - Pass (c2) in the bench: the same hand-driven walk as pass (c), but before timing frame
@@ -801,10 +828,11 @@ number):
    50M digest equal to the baseline. Commit (`perf(cpp): ...`).
 3. Tuning runs, if any, are labeled `t<N>-tune-<variant>` and never decide.
 4. Decision run on the frozen code with a new seed:
-   `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --pairs N_GATE --seed <next> --cpu 2 --label t<N>-gate[-<item>]`
-   (add `--args-b` for opt-in features).
+   `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --pairs N_GATE --seed <next> --cpu 2 --threshold <T> --label t<N>-gate[-<item>]`
+   with `<T>` this candidate's keep threshold (0.03, or 0.05 for the level handles and the
+   windowed index); add `--args-b` for opt-in features.
 5. Full-day digest of `cpp/build` equal to the baseline.
-6. Keep only if `GATE pass=yes` (with this candidate's threshold via `--threshold`), the
+6. Keep only if `GATE pass=yes` (computed with that `--threshold`), the
    `REGRESSION` line is ok when `itch.hpp` changed, and both digests match. Otherwise:
    `git revert --no-commit <sha> && git commit -m "revert: drop <candidate> (median speedup X.X%, wins k/n, sign p P)"`.
 7. Add the ledger row (and tuning rows) to this file:
@@ -874,10 +902,11 @@ number):
    50M digest equal to the baseline. Commit (`perf(cpp): ...`).
 3. Tuning runs, if any, are labeled `t<N>-tune-<variant>` and never decide.
 4. Decision run on the frozen code with a new seed:
-   `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --pairs N_GATE --seed <next> --cpu 2 --label t<N>-gate[-<item>]`
-   (add `--args-b` for opt-in features).
+   `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --pairs N_GATE --seed <next> --cpu 2 --threshold <T> --label t<N>-gate[-<item>]`
+   with `<T>` this candidate's keep threshold (0.03, or 0.05 for the level handles and the
+   windowed index); add `--args-b` for opt-in features.
 5. Full-day digest of `cpp/build` equal to the baseline.
-6. Keep only if `GATE pass=yes` (with this candidate's threshold via `--threshold`), the
+6. Keep only if `GATE pass=yes` (computed with that `--threshold`), the
    `REGRESSION` line is ok when `itch.hpp` changed, and both digests match. Otherwise:
    `git revert --no-commit <sha> && git commit -m "revert: drop <candidate> (median speedup X.X%, wins k/n, sign p P)"`.
 7. Add the ledger row (and tuning rows) to this file:
@@ -937,10 +966,11 @@ number):
    50M digest equal to the baseline. Commit (`perf(cpp): ...`).
 3. Tuning runs, if any, are labeled `t<N>-tune-<variant>` and never decide.
 4. Decision run on the frozen code with a new seed:
-   `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --pairs N_GATE --seed <next> --cpu 2 --label t<N>-gate[-<item>]`
-   (add `--args-b` for opt-in features).
+   `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --pairs N_GATE --seed <next> --cpu 2 --threshold <T> --label t<N>-gate[-<item>]`
+   with `<T>` this candidate's keep threshold (0.03, or 0.05 for the level handles and the
+   windowed index); add `--args-b` for opt-in features.
 5. Full-day digest of `cpp/build` equal to the baseline.
-6. Keep only if `GATE pass=yes` (with this candidate's threshold via `--threshold`), the
+6. Keep only if `GATE pass=yes` (computed with that `--threshold`), the
    `REGRESSION` line is ok when `itch.hpp` changed, and both digests match. Otherwise:
    `git revert --no-commit <sha> && git commit -m "revert: drop <candidate> (median speedup X.X%, wins k/n, sign p P)"`.
 7. Add the ledger row (and tuning rows) to this file:
@@ -996,10 +1026,11 @@ number):
    50M digest equal to the baseline. Commit (`perf(cpp): ...`).
 3. Tuning runs, if any, are labeled `t<N>-tune-<variant>` and never decide.
 4. Decision run on the frozen code with a new seed:
-   `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --pairs N_GATE --seed <next> --cpu 2 --label t<N>-gate[-<item>]`
-   (add `--args-b` for opt-in features).
+   `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --pairs N_GATE --seed <next> --cpu 2 --threshold <T> --label t<N>-gate[-<item>]`
+   with `<T>` this candidate's keep threshold (0.03, or 0.05 for the level handles and the
+   windowed index); add `--args-b` for opt-in features.
 5. Full-day digest of `cpp/build` equal to the baseline.
-6. Keep only if `GATE pass=yes` (with this candidate's threshold via `--threshold`), the
+6. Keep only if `GATE pass=yes` (computed with that `--threshold`), the
    `REGRESSION` line is ok when `itch.hpp` changed, and both digests match. Otherwise:
    `git revert --no-commit <sha> && git commit -m "revert: drop <candidate> (median speedup X.X%, wins k/n, sign p P)"`.
 7. Add the ledger row (and tuning rows) to this file:
@@ -1074,10 +1105,11 @@ number):
    50M digest equal to the baseline. Commit (`perf(cpp): ...`).
 3. Tuning runs, if any, are labeled `t<N>-tune-<variant>` and never decide.
 4. Decision run on the frozen code with a new seed:
-   `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --pairs N_GATE --seed <next> --cpu 2 --label t<N>-gate[-<item>]`
-   (add `--args-b` for opt-in features).
+   `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --pairs N_GATE --seed <next> --cpu 2 --threshold <T> --label t<N>-gate[-<item>]`
+   with `<T>` this candidate's keep threshold (0.03, or 0.05 for the level handles and the
+   windowed index); add `--args-b` for opt-in features.
 5. Full-day digest of `cpp/build` equal to the baseline.
-6. Keep only if `GATE pass=yes` (with this candidate's threshold via `--threshold`), the
+6. Keep only if `GATE pass=yes` (computed with that `--threshold`), the
    `REGRESSION` line is ok when `itch.hpp` changed, and both digests match. Otherwise:
    `git revert --no-commit <sha> && git commit -m "revert: drop <candidate> (median speedup X.X%, wins k/n, sign p P)"`.
 7. Add the ledger row (and tuning rows) to this file:
@@ -1090,19 +1122,47 @@ number):
 `include(CheckIPOSupported)` and `check_ipo_supported(RESULT ok OUTPUT why)`; if
 supported, set `INTERPROCEDURAL_OPTIMIZATION ON` on `hftcore_core`, the benches, the
 tests and the Python module, else print `why` and continue without it. Decision run
-with B configured `-DHFTCORE_LTO=ON` (A is the previous state without it). The
-`-ffp-contract=off` check, recorded in the ledger notes:
+with B configured `-DHFTCORE_LTO=ON` (A is the previous state without it).
+
+The `-ffp-contract=off` check, recorded in the ledger notes. The normal build targets
+baseline x86-64, which has no FMA instructions, so a zero count there proves nothing.
+The check therefore uses an extra LTO build for x86-64-v3 (which has FMA), where a
+dropped `-ffp-contract=off` would show up as `vfmadd`-family instructions, plus a
+positive control showing that the same code and grep do find them when contraction is
+allowed:
 
 ```bash
-for f in cpp/build/hftcore_tests cpp/build/hftcore_bench_itch build/hftcore-py/hftcore*.so; do
-  printf '%s %s\n' "$f" "$(objdump -d --no-show-raw-insn "$f" | grep -c 'vfmadd\|vfmsub\|vfnmadd\|vfnmsub')"
-done   # every count must be 0
+FMA='vfmadd\|vfmsub\|vfnmadd\|vfnmsub'
+# 1. LTO build for x86-64-v3 (check only; never measured or shipped): every count must be 0
+taskset -c 0-3 cmake -S cpp -B cpp/build-lto-v3 -G Ninja -DHFTCORE_BUILD_TESTS=ON \
+  -DHFTCORE_LTO=ON -DCMAKE_CXX_FLAGS="-march=x86-64-v3"
+taskset -c 0-3 cmake --build cpp/build-lto-v3 -j 4
+for f in cpp/build-lto-v3/hftcore_tests cpp/build-lto-v3/hftcore_bench_itch; do
+  printf '%s %s\n' "$f" "$(objdump -d --no-show-raw-insn "$f" | grep -c "$FMA")"
+done
+# 2. Positive control: the library's floating-point units compiled for x86-64-v3 with
+#    contraction allowed must contain FMA instructions (count > 0); with
+#    -ffp-contract=off the same command must give 0.
+for mode in fast off; do
+  n=0
+  for src in cpp/src/features.cpp cpp/src/market_engine.cpp cpp/src/bar_aggregator.cpp; do
+    g++ -std=c++20 -O3 -march=x86-64-v3 -ffp-contract=$mode -Icpp/include -c "$src" -o "$RES/fma-control.o"
+    n=$((n + $(objdump -d --no-show-raw-insn "$RES/fma-control.o" | grep -c "$FMA")))
+  done
+  echo "control ffp-contract=$mode fma_instructions=$n"
+done
+rm -f "$RES/fma-control.o"
+# 3. Engine and ITCH parity on the LTO module (default target)
+CMAKE_ARGS="-DHFTCORE_LTO=ON" taskset -c 0-3 ../../.venv/bin/python -m pip install -q \
+  --no-deps --upgrade --target build/hftcore-py ./cpp
 PYTHONPATH=build/hftcore-py HFT_REQUIRE_HFTCORE=1 HFT_ENGINE=cpp taskset -c 0-3 \
   ../../.venv/bin/python -m pytest -q tests/test_engine_parity.py tests/test_itch_parity.py
 ```
 
-(build the module with LTO for this check: `CMAKE_ARGS="-DHFTCORE_LTO=ON"` in the pip
-command's environment). If kept, flip the default to ON, run the GCC 15 container and
+The check passes only if step 1 gives 0 for every binary, step 2 gives a positive count
+for `fast` and 0 for `off`, and step 3 passes. If a control source does not compile on
+its own, use the library's other floating-point sources (those that use `double`) and
+record which. If kept, flip the default to ON, run the GCC 15 container and
 the clang build with it (clang LTO needs a linker plugin; if `check_ipo_supported`
 fails there, the build must still succeed without LTO), and confirm CI's Python job
 still builds the module. If LTO fails its gate or is unsupported, **10b.
@@ -1170,7 +1230,9 @@ on CPUs 0-3. Rebuild `cpp/build` and `build/hftcore-py` from the final commit fi
    inside timed spans, and the self-checks.
 2. **In-RAM A/B**, base against final: `scripts/itch_ab.py --a cpp/build-base/... --b
    cpp/build/... --pairs N_GATE --seed <next> --cpu 2 --label t11-final` (default bench
-   args, plus `--args-b` for kept opt-in flags).
+   args, plus `--args-b` for kept opt-in flags). Deviation from the approved plan, which
+   said 10 pairs: this uses `N_GATE` pairs, which is the same when `N_GATE` is 10 and
+   stricter when the A/A test set it to 20.
 3. **Memory and validation:**
    `/usr/bin/time -v taskset -c 2 cpp/build/hftcore_itch_replay "$DAY"` (maximum RSS must
    be below 1 GiB; record it with the counters) and
@@ -1205,7 +1267,9 @@ nodes, direct index).
   numbers), the final table, the goal verdict (met or not met; if missed, what the
   attribution says remains), verification, environment and limitations, reproduce
   commands. Every number from the plan's "Measurement record" and ledger.
-- `docs/project-history.md`: a goals-table row and an experiment row for this track.
+- `docs/project-history.md`: complete the "in progress" experiment row that Task 4
+  added (result, decision, link to the results section; keep its date and number), and
+  add a goals-table row if the goal statement changed.
 - `cpp/README.md`: the bench flags (`--passes`, `--prefix-messages`, `--in-ram`,
   `--digest`, `--digest-every`, `--mem-probe`, `--cg-start`/`--cg-count`, kept opt-in
   flags), `HFTCORE_BOOK_STATS` (and `HFTCORE_LTO` if added), and `scripts/itch_ab.py`.
