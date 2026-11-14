@@ -550,8 +550,9 @@ concept PrefetchingVisitor = requires(V& v, const std::uint8_t* body, std::size_
   v.prefetch_far(body, length);
   v.prefetch_near(body, length);
 };
-inline constexpr std::size_t kPrefetchFar = 16;  // frames ahead: map slot
-inline constexpr std::size_t kPrefetchNear = 6;  // frames ahead: pool entry and level
+// Tuned on 2026-11-13 among {8, 3}, {16, 6} and {32, 12} (tuning runs t5-tune-*).
+inline constexpr std::size_t kPrefetchFar = 32;   // frames ahead: map slot
+inline constexpr std::size_t kPrefetchNear = 12;  // frames ahead: pool entry and level
 static_assert(0 < kPrefetchNear && kPrefetchNear < kPrefetchFar);
 
 // The lookahead cursor of a prefetching walk over one span. It steps over the frames that

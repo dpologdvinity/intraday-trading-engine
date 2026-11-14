@@ -686,9 +686,9 @@ TEST_CASE("prefetch hooks on frames ahead leave books, stocks, stats and counter
   REQUIRE(frames.size() > 1000);
   ItchBookBuilder plain, hooked;
   for (std::size_t i = 0; i < frames.size(); ++i) {
-    // Both hooks on this frame and the next 20 (the parse calls them on frames up to
-    // kPrefetchFar ahead).
-    for (std::size_t j = i; j < std::min(frames.size(), i + 21); ++j) {
+    // Both hooks on this frame and every frame up to kPrefetchFar ahead (the farthest the
+    // parse calls them).
+    for (std::size_t j = i; j < std::min(frames.size(), i + itch::kPrefetchFar + 1); ++j) {
       const std::uint8_t* body = stream.v.data() + frames[j].at + 2;
       hooked.prefetch_far(body, frames[j].size - 2);
       hooked.prefetch_near(body, frames[j].size - 2);
