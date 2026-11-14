@@ -1,6 +1,8 @@
 // Full-depth limit order book for every stock in an ITCH feed: an open-addressing map
 // from order reference to a slot in an order pool, and per-stock (locate) bid and ask
-// price levels holding FIFO queues of orders. The rules (partial executes keep queue
+// price levels holding FIFO queues of orders. Levels live in a pool of nodes that never
+// move; each side keeps a sorted index of (price, node) pairs, and every order holds its
+// level's node index, so only creating or dropping a level searches the index. The rules (partial executes keep queue
 // position, replace goes to the back, empty levels are erased) are mirrored exactly by
 // the Python reference in hft/itch.py.
 //
@@ -54,17 +56,18 @@ struct MapStats {
 };
 
 // Order book counters. "Levels" are the price
-// levels on the order's side of its stock; "from back" counts the levels behind the
-// position where a level is inserted or erased (what the vector shifts); a book operation
+// levels on the order's side of its stock (entries of its side index); "from back" counts
+// the index entries behind the position where a level is inserted or erased (what the
+// vector shifts); a book operation
 // is one call of add, execute, cancel, remove or replace, rejected calls included. The
 // map_* members are copied from the book's OrderMap by OrderBook::book_stats().
 struct BookStats {
   Log2Histogram level_search_insert;     // levels on the side when insert_order searches
-  Log2Histogram level_search_erase;      // ... when erase_order searches
-  Log2Histogram level_search_reduce;     // ... when a partial execute/cancel searches
-  Log2Histogram level_insert_from_back;  // levels.end() - it for each new level
-  Log2Histogram level_erase_from_back;   // levels.end() - it - 1 for each erased level
-  Log2Histogram level_memmove_bytes;     // from_back * sizeof(Level) of both
+  Log2Histogram level_search_erase;      // ... when erase_order empties a level and searches
+  Log2Histogram level_search_reduce;     // never recorded: partial reduces use the handle
+  Log2Histogram level_insert_from_back;  // index.end() - it for each new level
+  Log2Histogram level_erase_from_back;   // index.end() - it - 1 for each erased level
+  Log2Histogram level_memmove_bytes;     // from_back * sizeof(LevelRef) of both
   Log2Histogram map_probe_find, map_probe_insert, map_probe_erase, map_shift_erase;
   Log2Histogram ref_age_find;    // largest ref added so far - ref, for book finds that hit
   Log2Histogram free_reuse_age;  // book operations since a reused pool slot was freed
@@ -165,35 +168,62 @@ class OrderBook {
     std::uint32_t price;
     std::uint16_t locate;
     Side side;
-    std::uint32_t prev;  // pool indices within the level queue, kNone at the ends
-    std::uint32_t next;  // (a free pool entry reuses `next` as the free-list link)
+    std::uint32_t prev;   // pool indices within the level queue, kNone at the ends
+    std::uint32_t next;   // (a free pool entry reuses `next` as the free-list link)
+    std::uint32_t level;  // node index of the order's level while the order is live
   };
-  struct Level {
+  static_assert(sizeof(Order) == 32);
+  // One price level. A node keeps its index for as long as the level exists; a free node
+  // links the node free list through `next_free`.
+  struct LevelNode {
     std::uint32_t price;
-    std::uint64_t shares;
     std::uint32_t orders;
+    std::uint64_t shares;
     std::uint32_t head;
     std::uint32_t tail;
+    std::uint32_t next_free;
+    std::uint32_t pad;
   };
-  // Bids sorted ascending and asks descending, so the best price is always back().
+  static_assert(sizeof(LevelNode) == 32);
+  // One entry of a side's index of levels.
+  struct LevelRef {
+    std::uint32_t price;
+    std::uint32_t node;
+  };
+  static_assert(sizeof(LevelRef) == 8);
+
+ public:
+  // Entry sizes of the order pool, the level node pool and a side index (for tests).
+  static constexpr std::size_t kOrderBytes = sizeof(Order);
+  static constexpr std::size_t kLevelNodeBytes = sizeof(LevelNode);
+  static constexpr std::size_t kLevelRefBytes = sizeof(LevelRef);
+
+ private:
+  // Level indexes: bids sorted ascending and asks descending, so the best price is always
+  // back().
   struct Sides {
-    std::vector<Level> bids, asks;
+    std::vector<LevelRef> bids, asks;
     bool touched = false;  // listed in touched_ (so scans skip the 65,536-entry array)
   };
 
   static Fill rejected(Result r) { return {r, 0, Side::Buy, 0, 0}; }
-  std::vector<Level>& side_levels(Sides& s, Side side) {
+  std::vector<LevelRef>& side_levels(Sides& s, Side side) {
     return side == Side::Buy ? s.bids : s.asks;
   }
-  const std::vector<Level>& side_levels(const Sides& s, Side side) const {
+  const std::vector<LevelRef>& side_levels(const Sides& s, Side side) const {
     return side == Side::Buy ? s.bids : s.asks;
   }
-  // Index of the first level not before `price` in the side's order (may be end()).
-  static std::vector<Level>::iterator lower(std::vector<Level>& levels, Side side,
-                                            std::uint32_t price);
-  static std::vector<Level>::const_iterator lower(const std::vector<Level>& levels, Side side,
-                                                  std::uint32_t price);
-  Level& level_of(const Order& o);
+  // The first index entry not before `price` in the side's order (may be end()): scans up
+  // to kLinearScan entries from the back (the best price), then binary-searches the rest.
+  static constexpr int kLinearScan = 8;
+  static std::vector<LevelRef>::iterator lower(std::vector<LevelRef>& index, Side side,
+                                               std::uint32_t price);
+  static std::vector<LevelRef>::const_iterator lower(const std::vector<LevelRef>& index,
+                                                     Side side, std::uint32_t price);
+  LevelView view(const LevelRef& r) const {
+    const LevelNode& n = nodes_[r.node];
+    return {n.price, n.shares, n.orders};
+  }
   void insert_order(std::uint64_t ref, std::uint16_t locate, Side side, std::uint32_t shares,
                     std::uint32_t price);
   void erase_order(std::uint32_t index);  // unlinks, drops an empty level, frees the slot
@@ -205,6 +235,8 @@ class OrderBook {
   OrderMap map_;
   std::vector<Order> pool_;
   std::uint32_t free_head_ = kNone;
+  std::vector<LevelNode> nodes_;  // level node pool; live nodes are named by an index entry
+  std::uint32_t free_node_ = kNone;
   std::vector<Sides> sides_;  // 65,536 entries
   std::vector<std::uint16_t> touched_;
   std::size_t live_ = 0, peak_live_ = 0, levels_ = 0, peak_levels_ = 0;
