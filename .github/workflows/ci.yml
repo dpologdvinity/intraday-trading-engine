@@ -51,6 +51,9 @@ jobs:
       - run: cmake -S cpp -B cpp/build -G Ninja -DHFTCORE_BUILD_TESTS=ON
       - run: cmake --build cpp/build -j2
       - run: ctest --test-dir cpp/build --output-on-failure
+      - run: cmake -S cpp -B cpp/build-stats -G Ninja -DHFTCORE_BUILD_TESTS=ON -DHFTCORE_BOOK_STATS=ON
+      - run: cmake --build cpp/build-stats -j2
+      - run: ctest --test-dir cpp/build-stats --output-on-failure
       - run: python -m pip install -r requirements-train.txt
       - run: python -m pip install --no-deps -e . ./cpp
       - name: Full test suite on the C++ engine
