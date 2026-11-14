@@ -175,6 +175,9 @@ class OrderBook {
     std::uint32_t head;
     std::uint32_t tail;
   };
+  // The stats tests derive byte counts from these sizes (test_book_stats.cpp).
+  static_assert(sizeof(Order) == 32);
+  static_assert(sizeof(Level) == 32);
   // Bids sorted ascending and asks descending, so the best price is always back().
   struct Sides {
     std::vector<Level> bids, asks;

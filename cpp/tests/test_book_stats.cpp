@@ -25,8 +25,10 @@ namespace {
 
 constexpr std::uint16_t kLoc = 7;
 constexpr std::size_t kMapSlots = std::size_t{1} << 16;  // the book's map: OrderMap's default
-constexpr std::uint64_t kOrderBytes = 32;                // sizeof(OrderBook::Order)
-constexpr std::uint64_t kLevelBytes = 32;                // sizeof(OrderBook::Level)
+// sizeof(OrderBook::Order) and sizeof(OrderBook::Level) (private): static_asserts next to
+// those structs in order_book.hpp guard both values, so a size change fails to compile.
+constexpr std::uint64_t kOrderBytes = 32;
+constexpr std::uint64_t kLevelBytes = 32;
 
 // The n-th ref (counting from 0) whose home slot in the book's map is `slot`.
 std::uint64_t ref_at(std::size_t slot, int n = 0) {

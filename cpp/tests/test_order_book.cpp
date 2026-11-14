@@ -415,6 +415,101 @@ TEST_CASE("OrderBook peaks are high-water marks and pool slots are reused", "[or
   CHECK(b.validate() == "");
 }
 
+TEST_CASE("OrderBook keeps orders at old levels intact while thousands of levels are added",
+          "[order_book]") {
+  // Four levels with two orders each come first; 5,000 more levels on the same side then
+  // make the level storage grow many times while those orders stay live, and the old
+  // orders are reduced, removed and replaced afterwards.
+  constexpr std::uint32_t kExtra = 5000;
+  for (const Side side : {Side::Buy, Side::Sell}) {
+    INFO((side == Side::Buy ? "bids" : "asks"));
+    OrderBook b;
+    for (std::uint64_t r = 1; r <= 8; ++r) {
+      const auto price = static_cast<std::uint32_t>(100000 + (r + 1) / 2);  // 100001..100004
+      REQUIRE(b.add(r, kLoc, side, static_cast<std::uint32_t>(10 * r), price) == Result::Ok);
+    }
+    for (std::uint32_t i = 0; i < kExtra; ++i) {
+      // Interleave prices below and above the old levels so they move inside the side.
+      const std::uint32_t price = i % 2 == 0 ? 1000 + i : 200000 + i;
+      REQUIRE(b.add(1000 + i, kLoc, side, 1, price) == Result::Ok);
+    }
+    REQUIRE(b.levels() == 4 + kExtra);
+    REQUIRE(b.validate() == "");
+
+    CHECK(b.execute(1, 4).shares == 4);  // partial: level 100001 keeps both orders
+    CHECK(b.queue(kLoc, side, 100001) == Queue{{1, 6}, {2, 20}});
+    CHECK(b.cancel(4, 5).shares == 5);  // partial cancel of the second order of 100002
+    CHECK(b.queue(kLoc, side, 100002) == Queue{{3, 30}, {4, 35}});
+    CHECK(b.remove(3).shares == 30);  // level 100002 keeps order 4
+    CHECK(b.queue(kLoc, side, 100002) == Queue{{4, 35}});
+    CHECK(b.remove(5).shares == 50);
+    CHECK(b.execute(6, 60).shares == 60);  // level 100003 empties and is erased
+    CHECK(b.queue(kLoc, side, 100003).empty());
+    REQUIRE(b.replace(7, 9, 70, 100001).result == Result::Ok);  // to the back of 100001
+    CHECK(b.queue(kLoc, side, 100001) == Queue{{1, 6}, {2, 20}, {9, 70}});
+    CHECK(b.queue(kLoc, side, 100004) == Queue{{8, 80}});
+    CHECK(b.levels() == 3 + kExtra);
+    CHECK(b.validate() == "");
+
+    // Every extra level is still intact; removing them all leaves the three old levels.
+    for (std::uint32_t i = 0; i < kExtra; ++i) {
+      const std::uint32_t price = i % 2 == 0 ? 1000 + i : 200000 + i;
+      REQUIRE(b.queue(kLoc, side, price) == Queue{{1000 + i, 1}});
+      REQUIRE(b.remove(1000 + i).shares == 1);
+    }
+    const auto best = side == Side::Buy ? LevelView{100004, 80, 1} : LevelView{100001, 96, 3};
+    CHECK(*b.best(kLoc, side) == best);
+    CHECK(b.depth(kLoc, side, 10).size() == 3);
+    CHECK(b.levels() == 3);
+    CHECK(b.peak_levels() == 4 + kExtra);
+    CHECK(b.validate() == "");
+  }
+}
+
+TEST_CASE("OrderBook keeps FIFO order in a level freed and recreated at the same price",
+          "[order_book]") {
+  OrderBook b;
+  REQUIRE(b.add(1, kLoc, Side::Sell, 100, 5000) == Result::Ok);
+  REQUIRE(b.add(2, kLoc, Side::Sell, 200, 5000) == Result::Ok);
+  REQUIRE(b.add(3, kLoc, Side::Sell, 300, 5100) == Result::Ok);
+  CHECK(b.remove(1).shares == 100);
+  CHECK(b.execute(2, 200).shares == 200);  // level 5000 empties and is erased
+  CHECK(b.queue(kLoc, Side::Sell, 5000).empty());
+  CHECK(b.levels() == 1);
+  CHECK(b.validate() == "");
+
+  // 5000 comes back at once, with no other price added in between.
+  REQUIRE(b.add(4, kLoc, Side::Sell, 400, 5000) == Result::Ok);
+  REQUIRE(b.add(5, kLoc, Side::Sell, 500, 5000) == Result::Ok);
+  CHECK(b.queue(kLoc, Side::Sell, 5000) == Queue{{4, 400}, {5, 500}});
+  CHECK(*b.best(kLoc, Side::Sell) == LevelView{5000, 900, 2});
+  CHECK(b.execute(4, 40).shares == 40);  // a partial execute keeps 4 in front
+  CHECK(b.queue(kLoc, Side::Sell, 5000) == Queue{{4, 360}, {5, 500}});
+  CHECK(b.levels() == 2);
+  CHECK(b.validate() == "");
+
+  // Freed once more; this time a new price comes first, then 5000 again.
+  CHECK(b.remove(4).shares == 360);
+  CHECK(b.remove(5).shares == 500);  // level 5000 is erased again
+  CHECK(b.queue(kLoc, Side::Sell, 5000).empty());
+  REQUIRE(b.add(6, kLoc, Side::Sell, 600, 5200) == Result::Ok);  // a new price first
+  REQUIRE(b.add(7, kLoc, Side::Sell, 700, 5000) == Result::Ok);  // 5000 again
+  REQUIRE(b.add(8, kLoc, Side::Sell, 800, 5000) == Result::Ok);
+  CHECK(b.queue(kLoc, Side::Sell, 5000) == Queue{{7, 700}, {8, 800}});
+  CHECK(*b.best(kLoc, Side::Sell) == LevelView{5000, 1500, 2});
+  CHECK(b.execute(7, 70).shares == 70);  // a partial execute keeps 7 in front
+  CHECK(b.queue(kLoc, Side::Sell, 5000) == Queue{{7, 630}, {8, 800}});
+  CHECK(b.remove(6).shares == 600);
+  REQUIRE(b.add(9, kLoc, Side::Sell, 900, 5000) == Result::Ok);    // joins the back
+  REQUIRE(b.replace(7, 10, 1000, 5000).result == Result::Ok);      // back of the queue too
+  CHECK(b.queue(kLoc, Side::Sell, 5000) == Queue{{8, 800}, {9, 900}, {10, 1000}});
+  CHECK(*b.best(kLoc, Side::Sell) == LevelView{5000, 2700, 3});
+  CHECK(b.depth(kLoc, Side::Sell, 5) ==
+        std::vector<LevelView>{{5000, 2700, 3}, {5100, 300, 1}});
+  CHECK(b.levels() == 2);
+  CHECK(b.validate() == "");
+}
+
 namespace {
 
 // Independent model: orders by ref with an arrival sequence; levels are derived by
