@@ -132,13 +132,53 @@ Binding for every task.
 
 ## Execution order (fixed by Task 4)
 
-Provisional, until Task 4 amends this section: Task 5, 6, 7, 8, 9, 10. Task headings
-keep their numbers whatever the execution order. Task 4 replaces this paragraph with
-the final order, the estimate behind each position, and any candidate marked "not
-attempted" with its reason.
+Fixed by Task 4 on 2026-11-13, from the profile in "Measurement record" (provisional
+order was Task 5, 6, 7, 8, 9, 10). Task headings keep their numbers.
 
-Gate pair count (`N_GATE`): set by the A/A test in Task 4 (10 or 20). Minimum wins:
-9 of 10, or 16 of 20.
+**Final order: Task 5, 6, 7, 8, 10, 9.** Estimates are the ns per message each
+candidate can remove from the 50M-prefix pass (b) median of the baseline (187.4 ns,
+`t4-ablation`), each judged alone (the candidates overlap: prefetch also hides part of
+what the locality hash and huge pages target, so later gates may find less). Perf
+shares are of the timed samples (97.7% of all; the rest is the untimed frame walk and
+`calib_ns`).
+
+| Position | Task | Candidate | Estimate | Basis |
+| --- | --- | --- | --- | --- |
+| 1 | 5 | Lookahead prefetch | about 60 ns (47-71), 32% | Waits the hooks target: the map-slot load in `OrderMap::find` 37.1% of timed samples (69.5 ns), the pool-entry load in `remove` 10.6% (19.9 ns), the side-vector header load in `lower` 2.5% (4.7 ns): 94 ns at most. Cachegrind map and pool LL read misses (find 0.743 + `OrderMap::erase` 0.193 + `remove` 0.126 = 1.06 per message) times the probe latency at 32-128 MiB with 4 KiB pages (125-165 ns) gives 133-175 ns if they were serial, so about a third already overlaps; expect half to three quarters of the 94 ns hidden. Not reachable by the hooks: the level binary search (its address needs the search) and the FIFO neighbors' pool entries. |
+| 2 | 6 | Stable level handles | about 26 ns, 14% | `lower` called on the erase and partial-reduce side (`remove`, `reduce`, half of `replace`): 16.0% of timed samples (29.9 ns); the counters give erase plus reduce as 50.1% of all level searches (50M), median side size [32, 64) levels, p90 [256, 512). Minus one level-node access per erase or reduce (about 3-7 ns), plus 3/4 of the memmove share (1.2% of samples, 1.8 ns) for 8-B index entries. |
+| 3 | 7 | Locality-preserving map hash | about 25 ns, 13% (uncertain) | The add's duplicate-check slot miss (`find` under `add`, 92.9% of it on the slot load): 20.8% of timed samples (38.9 ns), plus the replace's new-ref lookup (about half of `find` under `replace`, 2.7%, 5 ns): 44 ns at most. About 0.58 inserted refs per ref value (191,919,099 inserts, refs up to at least 329,176,402), so about 2.3 inserts land on each 64-B line of 4 slots and 55-80% of these misses would become hits; longer probe runs from clustering are not measured. Within the uncertainty of Task 6's estimate: a tie, so the provisional order stays. |
+| 4 | 8 | Huge pages | about 14 ns, 7.5% | Measured: the zero-code tunable A/B gave a median speedup of 7.48% (13.7 ns), 10 of 10 wins. Trigger (>= 3%) fired. |
+| 5 | 10 | LTO (10a), then the candidate 9 trigger | about 5 ns (at most 9 ns), 2-5% | Self time of the out-of-line wrappers and the hash: 4.8% of timed samples (handlers, `add`, `reduce`, `tally`, `print`, `check_crossed`, `OrderMap::home` 1.4%). The Release `order_book.cpp.o` calls `OrderMap::find`, `OrderMap::home`, `lower`, `erase_order` and `insert_order` out of line even within the file (the library is compiled `-fPIC`, and GCC keeps exported functions interposable), so the gain needs LTO's link-time resolution. Candidate 9's trigger is evaluated at the start of Task 10 as pre-registered; its ref-age input does not depend on the code and is 44.6% on the full day (the trigger needs 80%). |
+| 6 | 9 | 9b hot per-locate header (9a and 9c see below) | about 3 ns (at most 5.7 ns, 3.06%) | `crossed` plus `check_crossed` self time: 3.06% of timed samples; Cachegrind 0.28 D1 read misses per message in `crossed`. The bound is not below 3%, so it is attempted. |
+
+Not attempted, with a measured bound below the 3% keep threshold (Task 9 adds their
+ledger rows). The bounds are fixed in ns, so they grow as a share when kept candidates
+make pass (b) faster: at the start of Task 9, an item is attempted after all (after
+9b, 9a before 9c) if the last kept state's 50M pass (b) median is below the given
+value, where its bound reaches 3%.
+
+- **9a single-probe map API:** at most 2.5 ns (1.35% of timed samples): the add's
+  insert probe (`OrderMap::insert` inclusive, without `grow`, 0.95%) plus the probe of
+  `OrderMap::erase` under `replace` (0.40%, including its backward shift). The second
+  probe hits the line the first one loaded, so only these instructions can go.
+  Attempted after all below 84 ns.
+- **9c opt-in presizing:** at most 3.7 ns (2.0%). User side 0.8 ns: `OrderMap::grow`
+  0.21% inclusive (6 grows, 2,064,384 slots rehashed), vector reallocation and malloc
+  frames 0.19%, the pool copies (22 reallocations, 67,108,832 B) about 1% of the
+  memmove bytes. Kernel side at most 2.9 ns: the book's kernel time is 0.21 s per
+  50M-message process (median of 5 pairs of `--passes a` and `--passes b` under
+  `/usr/bin/time`; pairwise -0.24 to +0.41 s, and it includes the untimed teardown),
+  4.2 ns per message, and presizing can move at most 69% of the book's 70,144
+  timed-span faults out of the timed span (about 32,300 map-growth and 16,400
+  pool-reallocation pages). The largest single pair (0.41 s) would give 6.5 ns (3.4%);
+  as everywhere in this method the median decides, and the re-check above covers the
+  margin. Attempted after all below 123 ns.
+- **Candidate 9** is not decided here (see position 5).
+
+Gate pair count: **`N_GATE` = 10** (A/A `gates_use_10`). Minimum wins: 9 of 10.
+
+Seeds used by Task 4: 1 (`t4-aa`), 2 (`t4-thp-tunable`), 3 (`t4-ablation`). The next
+seed is 4.
 
 ## Measurement record
 
@@ -153,9 +193,62 @@ Filled in by Tasks 1, 4 and 11 (hashes, counters and timings only).
   - Full day, mmap:
     `DIGEST frames=368366634 checkpoints=37 every=10000000 fnv1a64=d8f7171558e11bfb`
     (maximum RSS 424 MiB by `/usr/bin/time -v`, below the 1 GiB limit).
-- A/A result and `N_GATE` (Task 4): _pending_
-- Attribution table and re-ranking (Task 4; Task 4 also opens the project-history
-  row): _pending_
+- A/A result and `N_GATE` (Task 4, 2026-11-13; `taskset -c 2`, 50M prefix in RAM,
+  `--passes a,b --repeat 1`; environment in `$RES/t4-env.txt`): `t4-aa`, seed 1,
+  `cpp/build-base` against itself, 10 pairs:
+  `AA median_ratio=1.02712 within=yes wins_b=2/10 wins_a=8/10 sign_passes=no verdict=gates_use_10`,
+  so **`N_GATE` = 10**. Pass (b) medians A 182.0, B 186.5 ns/msg; speedup IQR -3.6% to
+  -0.6% (the identical copy labeled B ran slower in 8 pairs; P(X >= 8 | 10) = 0.055, not
+  significant). Pass (a) of the same identical binaries: median ratio 1.136
+  (`REGRESSION ... ok=no`), so pass (a) (about 0.5 s per run) varies between identical
+  binaries by more than the 3% parser limit. `calib_ns` ranged 0.85-2.06 and flagged 8
+  of 10 pairs; pass (b) did not follow it.
+- Huge-page tunable (Task 4): `t4-thp-tunable`, seed 2, 10 pairs, `cpp/build-base`
+  against itself with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` for B: median speedup
+  **7.48%** (IQR 5.97% to 10.02%), wins 10/10, sign p 0.00098; pass (b) medians A 183.5,
+  B 169.7 ns/msg. B's `anon_huge_kib` 67,584-155,648 in every pair (A: 0), so the tunable
+  took effect; B's timed-span minor faults 6,607-39,209 (8 pairs below 8,400) against
+  A's 70,144, so part of the gain is fewer faults and part fewer page walks. Task 8's
+  trigger (>= 3%) fired.
+- Attribution (Task 4). Ablation `t4-ablation`, seed 3, `cpp/build` against itself
+  with `--passes a,b,d`, medians of all 20 processes (every `d_matches_b=yes`). Perf:
+  `cpu-clock:u` at 4 kHz on `cpp/build-fp` (same out-of-line calls in
+  `order_book.cpp.o` as the Release build), one 50M in-RAM pass (b) run (47,260
+  samples; that run measured 235.8 ns/msg). The brief's `--call-graph fp` was refused at
+  `perf_event_paranoid` 2 because it also asks for kernel call chains; the run used
+  `--call-graph fp --user-callchains`. Cachegrind: messages 20M-30M (I1 32 KiB 8-way,
+  D1 48 KiB 12-way, LL 12 MiB 12-way); it models no L2, no TLB and no hardware
+  prefetcher, so the input stream's misses (in `dispatch`) are counted although the
+  prefetcher hides them. Counters: `cpp/build-stats`, pass (b) on the full day (mmap) and
+  on the 50M prefix. Timings come only from the default builds.
+
+  | Component | Measure | ns/msg or % | Source |
+  | --- | --- | --- | --- |
+  | Parse | median (a) | 11.1 ns (5.9%) | `t4-ablation` |
+  | Order map + pool | median (d) - median (a); slightly understated, (a) also checksums every field | 62.8 ns (33.5%) | `t4-ablation` |
+  | Levels + FIFO links + feed handler | median (b) - median (d) | 113.5 ns (60.5%) | `t4-ablation` |
+  | Total | median (b) (IQR 184.3-190.0) | 187.4 ns | `t4-ablation` |
+  | `OrderMap::find` | self share (callers: `add` 21.9, `remove` 10.8, `replace` 5.2, `reduce` 0.9); 92.9% of its samples on the slot load | 39.0% | perf |
+  | `OrderBook::lower` (level binary search) | self (`remove` 13.2, `add` 5.1, `replace` 3.1, `reduce` 0.9); 73% just after the level-price compares (misses and mispredictions not separable without hardware counters), 11% on the side-vector header load | 22.2% | perf |
+  | `OrderBook::remove` | self; 88.5% on the first load of the order's pool entry | 11.7% | perf |
+  | Other symbols | `erase_order` 3.6, `insert_order` 3.4, `crossed` 2.8, `dispatch` 2.5, `OrderMap::erase` 2.5, `OrderMap::home` 1.4 (out of line), `replace` 1.4, memmove 1.2, `main` 1.1, `OrderMap::insert` 0.9, untimed frame walk and `calib_ns` 2.3 | % of samples | perf |
+  | By message handler | Delete 42.3, Add 32.9, Replace 12.2, dispatch outside handlers 5.9, Executed 1.6, Cancel 1.3 | % of samples | perf |
+  | Cachegrind, all | per message: 556.5 instructions; D1 read misses 6.82, write 0.57; LL read misses 1.876, write 0.131 | per message | Cachegrind |
+  | Cachegrind, LL read misses by function | `find` 0.743, `dispatch` 0.427 (input stream), `lower` 0.210, `OrderMap::erase` 0.193, `remove` 0.126, memcpy 0.068; LL write misses `erase_order` 0.073, `insert_order` 0.057 | per message | Cachegrind |
+  | Cachegrind, D1 read misses and instructions | D1 read misses: `lower` 2.67, `find` 1.16, memcpy 0.89, `remove` 0.50, `dispatch` 0.43, `crossed` 0.28; instructions: `lower` 94.6, `dispatch` 81.1, `insert_order` 50.5, `OrderMap::home` 49.1, `find` 40.3, `OrderMap::erase` 38.1 | per message | Cachegrind |
+  | Level-search size (levels on the side) | median bucket / p90 bucket / mean, full day: insert [32, 64) / [256, 512) / 158.8; erase [32, 64) / [256, 512) / 159.4; partial reduce [32, 64) / [128, 256) / 119.2. 50M: insert and erase the same buckets (means 153.5, 153.0); reduce [8, 16) / [64, 128) / 62.5 | levels | counters |
+  | Level memmove | bytes per message: 109.0 full day, 136.4 on 50M (per level insert or erase: mean 340 B, median bucket [64, 128), p90 [512, 1024)) | B/msg | counters |
+  | Map probes | mean slots per find / insert / erase: 1.81 / 1.83 / 1.80 full day, 1.70 / 1.72 / 1.69 on 50M; backward shift 0.02 entries per erase | probes | counters |
+  | Ref age of successful lookups | share below 2^22: 44.6% full day (73.8% below 2^23); 79.5% on 50M | % | counters |
+  | Free-list reuse | share of inserts that reuse a freed pool entry: 99.1% full day (median reuse age [1, 2) operations), 93.9% on 50M | % | counters |
+  | Growth | map grows 6 (2,064,384 slots rehashed); pool appends 1,742,866 (50M: 1,594,570), reallocations 22, 67,108,832 B copied; the same grows and reallocations on 50M | counts | counters |
+  | Book kernel time (extra, not in the brief) | sys time of `--passes b` minus `--passes a`, 5 pairs, 50M in RAM: median 0.21 s (pairwise -0.24 to 0.41 s, includes the untimed teardown) for about 72,600 extra faults | 4.2 ns/msg | `/usr/bin/time` |
+  | Memory probe, 4 KiB pages | ns per dependent load: 8 MiB 105.5, 32 MiB 125.3, 512 MiB 281.7 | ns | `--mem-probe` |
+  | Memory probe, 2 MiB pages | 8 MiB 111.2, 32 MiB 115.8, 512 MiB 227.0 (only 202,752 KiB of the 512 MiB buffer was huge-page backed; 128 MiB likewise partial) | ns | `--mem-probe` |
+
+  Session drift: pass (b) on the same prefix measured 159-214 ns/msg (medians 182-188)
+  in the three A/B runs (19:24-19:38) and 228-269 ns/msg in the default-build runs
+  from 19:43 on (guest idle, `calib_ns` unchanged); only interleaved pairs compare.
 - Final measurement (Task 11): _pending_
 
 ## Attempt ledger
@@ -165,6 +258,8 @@ attempted get a row saying so and why.
 
 | ID | Task | Candidate | Commits | Gate label (seed) | Pairs | Median speedup (b) | Speedup IQR | Wins | Sign p | Pass (a) ratio | 50M digest | Full-day digest | Decision |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| M1 | 4 | A/A: fixed baseline against itself (measurement, no candidate) | base `4158c6e` (binary `3fcb627c`) | `t4-aa` (1) | 10 | -2.7% (ratio 1.027) | -3.6% to -0.6% | B 2/10 (A 8/10) | 0.989 (A side 0.055) | 1.136 | n/a (no code change) | n/a | `gates_use_10`: `N_GATE` = 10 |
+| M2 | 4 | Huge-page tunable `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` for B (zero code) | base `4158c6e` (binary `3fcb627c`) | `t4-thp-tunable` (2) | 10 | +7.48% | 5.97% to 10.02% | 10/10 | 0.00098 | 1.109 (no parser change) | n/a (no code change) | n/a | Task 8 trigger fired (>= 3%): attempted; B `anon_huge_kib` 67,584-155,648 |
 
 ---
 
