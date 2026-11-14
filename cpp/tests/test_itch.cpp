@@ -1,11 +1,15 @@
 // Unit tests for the ITCH 5.0 parser: big-endian loads, every message type decoded
 // field by field from synthetic bytes, the BinaryFILE frame walker (unknown types,
 // malformed lengths, truncated tails, the end-of-session marker, byte-at-a-time
-// streaming) and selective visitors. No real exchange data is used.
+// streaming), the lookahead prefetch hooks (which frames they see, in which order, and
+// that they never read past the buffer) and selective visitors. No real exchange data is
+// used.
 #include <catch2/catch_test_macros.hpp>
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -561,6 +565,225 @@ TEST_CASE("streaming one byte at a time matches a single call") {
   }
   CHECK(tail.empty());
   CHECK(streamed.visits == whole.visits);
+  check_same_stats(streamed_stats, whole_stats);
+}
+
+// --- lookahead prefetch hooks ---------------------------------------------------------
+
+namespace {
+
+static_assert(!PrefetchingVisitor<Trace>);
+
+// Frame k of a hook test stream: an A, E, X or D (in turn) for ref k, so a visit's ref is
+// its frame index.
+Bytes hook_frame(std::uint64_t k) {
+  switch (k % 4) {
+    case 0:
+      return add(k);
+    case 1:
+      return frame(header('E').u64(k).u32(1).u64(9));
+    case 2:
+      return frame(header('X').u64(k).u32(1));
+    default:
+      return frame(header('D').u64(k));
+  }
+}
+
+// A copy of b in a heap block of exactly its size, so ASan reports any read past the end.
+std::unique_ptr<std::uint8_t[]> exact_copy(const Bytes& b) {
+  auto p = std::make_unique<std::uint8_t[]>(b.v.size());
+  std::copy(b.v.begin(), b.v.end(), p.get());
+  return p;
+}
+
+// Trace plus the hook calls, in one event log: ('F', k) = prefetch_far on frame k,
+// ('N', k) = prefetch_near on frame k, ('V', ref) = a visit. Frame indices count the
+// frames of `data` from its start; a hook on anything but a whole frame of `data` logs
+// ('?', 0).
+struct HookTrace {
+  std::span<const std::uint8_t> data;
+  std::vector<std::pair<char, std::uint64_t>> visits;  // as Trace records them
+  std::vector<std::pair<char, std::uint64_t>> events;
+
+  void visit(char type, std::uint64_t ref) {
+    visits.emplace_back(type, ref);
+    events.emplace_back('V', ref);
+  }
+  void operator()(const AddOrder& m) { visit(m.h.type, m.ref); }
+  void operator()(const OrderExecuted& m) { visit(m.h.type, m.ref); }
+  void operator()(const OrderCancel& m) { visit(m.h.type, m.ref); }
+  void operator()(const OrderDelete& m) { visit(m.h.type, m.ref); }
+  void operator()(const SystemEvent& m) { visit(m.h.type, m.event_code); }
+  void prefetch_far(const std::uint8_t* body, std::size_t length) {
+    events.emplace_back('F', frame_of(body, length));
+  }
+  void prefetch_near(const std::uint8_t* body, std::size_t length) {
+    events.emplace_back('N', frame_of(body, length));
+  }
+
+  // Index of the whole frame whose body starts at `body` with `length` bytes.
+  std::uint64_t frame_of(const std::uint8_t* body, std::size_t length) const {
+    std::size_t pos = 0;
+    for (std::uint64_t k = 0; data.size() - pos >= 2; ++k) {
+      const std::size_t n = load_be16(data.data() + pos);
+      if (n == 0 || data.size() - pos - 2 < n) break;
+      if (data.data() + pos + 2 == body) {
+        if (n != length) break;
+        return k;
+      }
+      pos += 2 + n;
+    }
+    events_error = true;
+    return 0;
+  }
+  mutable bool events_error = false;
+};
+static_assert(PrefetchingVisitor<HookTrace>);
+
+// The event log of a parse over `frames` whole frames, of which visited[k] are dispatched
+// to the visitor: before frame i, prefetch_far on frame i + kPrefetchFar and prefetch_near
+// on frame i + kPrefetchNear when those frames exist, then the visit of frame i.
+std::vector<std::pair<char, std::uint64_t>> expected_events(std::size_t frames,
+                                                            const std::vector<bool>& visited) {
+  std::vector<std::pair<char, std::uint64_t>> out;
+  for (std::size_t i = 0; i < frames; ++i) {
+    if (i + kPrefetchFar < frames) out.emplace_back('F', i + kPrefetchFar);
+    if (i + kPrefetchNear < frames) out.emplace_back('N', i + kPrefetchNear);
+    if (visited[i]) out.emplace_back('V', i);
+  }
+  return out;
+}
+
+std::vector<bool> all_visited(std::size_t frames) { return std::vector<bool>(frames, true); }
+
+// Parses `stream` (copied into an exact-size buffer) with and without the hooks, checks
+// that both consume `consumed` bytes and dispatch the same visits with the same stats,
+// and returns the hooked event log.
+std::vector<std::pair<char, std::uint64_t>> hooked_parse(const Bytes& stream,
+                                                         std::size_t consumed,
+                                                         ReadStats& hooked_stats) {
+  const auto buffer = exact_copy(stream);
+  const std::span<const std::uint8_t> data(buffer.get(), stream.v.size());
+  Trace plain;
+  ReadStats plain_stats;
+  CHECK(parse_binary_file(data, plain, plain_stats) == consumed);
+  HookTrace hooked{data, {}, {}};
+  CHECK(parse_binary_file(data, hooked, hooked_stats) == consumed);
+  CHECK(!hooked.events_error);
+  CHECK(hooked.visits == plain.visits);
+  check_same_stats(hooked_stats, plain_stats);
+  return hooked.events;
+}
+
+}  // namespace
+
+TEST_CASE("a prefetching visitor sees each frame ahead once, in order, before its frame") {
+  Bytes stream;
+  for (std::uint64_t k = 0; k < 40; ++k) stream.append(hook_frame(k));
+  ReadStats s;
+  const auto events = hooked_parse(stream, stream.v.size(), s);
+  CHECK(events == expected_events(40, all_visited(40)));
+  CHECK(s.messages == 40);
+
+  // Each hook once per frame, far from frame kPrefetchFar on and near from kPrefetchNear on.
+  std::vector<std::uint64_t> far, near;
+  for (const auto& [kind, k] : events) {
+    if (kind == 'F') far.push_back(k);
+    if (kind == 'N') near.push_back(k);
+  }
+  std::vector<std::uint64_t> want_far, want_near;
+  for (std::uint64_t k = kPrefetchFar; k < 40; ++k) want_far.push_back(k);
+  for (std::uint64_t k = kPrefetchNear; k < 40; ++k) want_near.push_back(k);
+  CHECK(far == want_far);
+  CHECK(near == want_near);
+}
+
+TEST_CASE("the hooks see unknown and malformed frames; only valid ones are dispatched") {
+  Bytes stream;
+  std::vector<bool> visited;
+  for (std::uint64_t k = 0; k < 30; ++k) {
+    if (k == 9) {
+      stream.append(frame(header('Z').ch('x')));  // unknown type
+      visited.push_back(false);
+    } else if (k == 20) {
+      stream.append(frame(short_add()));  // known type, wrong length
+      visited.push_back(false);
+    } else {
+      stream.append(hook_frame(k));
+      visited.push_back(true);
+    }
+  }
+  ReadStats s;
+  CHECK(hooked_parse(stream, stream.v.size(), s) == expected_events(30, visited));
+  CHECK(s.unknown_types == 1);
+  CHECK(s.malformed == 1);
+}
+
+TEST_CASE("the lookahead stops before a truncated tail and reads nothing past the buffer") {
+  // Tails: a lone length byte (zero and nonzero), a prefix without its body, a body cut
+  // short. Stream lengths: more than kPrefetchFar frames, between near and far, fewer
+  // than kPrefetchNear, none.
+  std::vector<Bytes> tails(4);
+  tails[0].u8(0x00);
+  tails[1].u8(0x01);
+  tails[2].u16(36);
+  tails[3].u16(36).u8('A').u8(0).u8(0);
+  for (const std::size_t frames : {std::size_t{40}, kPrefetchFar - 1, kPrefetchNear - 1,
+                                   std::size_t{0}}) {
+    for (const Bytes& tail : tails) {
+      Bytes stream;
+      for (std::uint64_t k = 0; k < frames; ++k) stream.append(hook_frame(k));
+      const std::size_t whole = stream.v.size();
+      stream.append(tail);
+      ReadStats s;
+      INFO("frames " << frames << ", tail of " << tail.v.size() << " bytes");
+      CHECK(hooked_parse(stream, whole, s) == expected_events(frames, all_visited(frames)));
+      CHECK(s.messages == frames);
+      CHECK(!s.end_of_session);
+    }
+  }
+}
+
+TEST_CASE("the lookahead stops at the end-of-session marker") {
+  // The marker after `frames` frames, then whole frames that are trailing bytes.
+  for (const std::size_t frames : {std::size_t{30}, kPrefetchNear - 3, std::size_t{0}}) {
+    Bytes stream;
+    for (std::uint64_t k = 0; k < frames; ++k) stream.append(hook_frame(k));
+    stream.u16(0);
+    const std::size_t marker_end = stream.v.size();
+    for (std::uint64_t k = 0; k < 20; ++k) stream.append(hook_frame(100 + k));
+    ReadStats s;
+    INFO("frames " << frames);
+    CHECK(hooked_parse(stream, stream.v.size(), s) ==
+          expected_events(frames, all_visited(frames)));
+    CHECK(s.end_of_session);
+    CHECK(s.messages == frames);
+    CHECK(s.trailing_bytes == stream.v.size() - marker_end);
+  }
+}
+
+TEST_CASE("a prefetching visitor streamed one byte at a time matches a single call") {
+  Bytes stream;
+  for (std::uint64_t k = 0; k < 40; ++k) stream.append(hook_frame(k));
+  stream.u16(0).u8(1).u8(2);
+  ReadStats whole_stats;
+  hooked_parse(stream, stream.v.size(), whole_stats);
+
+  // Each call sees at most one whole frame, so no hook ever has a frame ahead to see.
+  HookTrace streamed{{}, {}, {}};
+  ReadStats streamed_stats;
+  std::vector<std::uint8_t> tail;
+  for (std::uint8_t byte : stream.v) {
+    tail.push_back(byte);
+    streamed.data = tail;
+    const std::size_t used = parse_binary_file(tail, streamed, streamed_stats);
+    tail.erase(tail.begin(), tail.begin() + static_cast<std::ptrdiff_t>(used));
+  }
+  CHECK(tail.empty());
+  std::vector<std::pair<char, std::uint64_t>> visits;
+  for (std::uint64_t k = 0; k < 40; ++k) visits.emplace_back("AEXD"[k % 4], k);
+  CHECK(streamed.visits == visits);
+  CHECK(streamed.events.size() == 40);  // visits only
   check_same_stats(streamed_stats, whole_stats);
 }
 

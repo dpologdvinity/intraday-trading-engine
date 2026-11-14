@@ -3,6 +3,8 @@
 // stock directory per locate, an optional symbol filter, the trade/volume/cross
 // counters and the data-quality counters, and carries an incomplete frame between
 // feed() calls. The rules are mirrored exactly by the Python reference in hft/itch.py.
+// It is also an itch::PrefetchingVisitor: parse_binary_file calls its hooks on frames
+// ahead, which only start loading the book memory those messages will touch.
 #pragma once
 
 #include <array>
@@ -66,12 +68,67 @@ class ItchBookBuilder {
   void operator()(const itch::Trade& m);
   void operator()(const itch::CrossTrade& m);
 
+  // Lookahead prefetch hooks (itch::PrefetchingVisitor), called with a whole frame body
+  // (length >= 1) ahead of the one being dispatched. They read at most `length` bytes,
+  // ignore bodies whose length is not their type's, and change no state or counters.
+  // Far: the map slots of the refs of an A, F, E, C, X, D or U (both refs of a U).
+  void prefetch_far(const std::uint8_t* body, std::size_t length) const {
+    const char type = static_cast<char>(body[0]);
+    if (length != itch::message_length(type)) return;
+    switch (type) {
+      case 'U':
+        book_.prefetch_slot(itch::load_be64(body + kNewRefAt));
+        [[fallthrough]];
+      case 'A':
+      case 'F':
+      case 'E':
+      case 'C':
+      case 'X':
+      case 'D':
+        book_.prefetch_slot(itch::load_be64(body + kRefAt));
+        break;
+      default:
+        break;
+    }
+  }
+  // Near: the pool entry of the order an E, C, X, D or U names; for an A or F with side B
+  // or S, the stock's side entry and its best level.
+  void prefetch_near(const std::uint8_t* body, std::size_t length) const {
+    const char type = static_cast<char>(body[0]);
+    if (length != itch::message_length(type)) return;
+    switch (type) {
+      case 'A':
+      case 'F': {
+        const char side = static_cast<char>(body[kSideAt]);
+        if (side == 'B' || side == 'S') {
+          book_.prefetch_side(itch::load_be16(body + kLocateAt),
+                              side == 'B' ? Side::Buy : Side::Sell);
+        }
+        break;
+      }
+      case 'E':
+      case 'C':
+      case 'X':
+      case 'D':
+      case 'U':
+        book_.prefetch_order(itch::load_be64(body + kRefAt));
+        break;
+      default:
+        break;
+    }
+  }
+
   const OrderBook& book() const { return book_; }
   const StockInfo& stock(std::uint16_t locate) const { return stocks_[locate]; }
   ItchStats stats() const;
   itch::ReadStats& read_stats() { return read_; }  // for callers driving parse_binary_file
 
  private:
+  // Wire offsets in a message body (type byte at 0): the header's locate, the ref of
+  // A/F/E/C/X/D/U, the side of A/F and the new ref of U.
+  static constexpr std::size_t kLocateAt = 1, kRefAt = itch::detail::kHdr, kSideAt = kRefAt + 8,
+                               kNewRefAt = kRefAt + 8;
+
   bool allowed(std::uint16_t locate) const { return allowed_[locate] != 0; }
   // Counts a rejected book result; returns true when the result left the book changed
   // (Ok or Overfill).

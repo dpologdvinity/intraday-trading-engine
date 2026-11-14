@@ -1,7 +1,8 @@
 // Nasdaq TotalView-ITCH 5.0 parser: big-endian loads, one struct per message type,
-// the message length table, a visitor-based dispatcher and a BinaryFILE frame walker.
-// Parse-only code pays no virtual calls: the visitor is a template parameter and
-// implements only the messages it needs.
+// the message length table, a visitor-based dispatcher and a BinaryFILE frame walker
+// (with optional lookahead prefetch hooks for visitors that define them). Parse-only
+// code pays no virtual calls: the visitor is a template parameter and implements only
+// the messages it needs.
 #pragma once
 
 #include <array>
@@ -542,10 +543,73 @@ FrameResult dispatch(const std::uint8_t* body, std::size_t length, Visitor& visi
   return FrameResult::Ok;
 }
 
+// Optional lookahead hooks: a visitor that defines both is called with complete frames
+// ahead of the one being dispatched. The hooks must not change observable state.
+template <class V>
+concept PrefetchingVisitor = requires(V& v, const std::uint8_t* body, std::size_t length) {
+  v.prefetch_far(body, length);
+  v.prefetch_near(body, length);
+};
+inline constexpr std::size_t kPrefetchFar = 16;  // frames ahead: map slot
+inline constexpr std::size_t kPrefetchNear = 6;  // frames ahead: pool entry and level
+static_assert(0 < kPrefetchNear && kPrefetchNear < kPrefetchFar);
+
+// The lookahead cursor of a prefetching walk over one span. It steps over the frames that
+// the walk will dispatch (nonzero length, 2-byte prefix and whole body inside the span),
+// stops for good at the end-of-session marker or an incomplete frame, never reads past the
+// span, and remembers the bodies of the last kPrefetchFar frames it passed. Construction
+// passes the first kPrefetchFar frames; before the walk dispatches frame i (counted from
+// the span start, i = 0, 1, ... in order) it calls before(i, visitor), which passes frame
+// i + kPrefetchFar and calls prefetch_far on it and prefetch_near on frame
+// i + kPrefetchNear, each only if that frame exists.
+class Lookahead {
+ public:
+  explicit Lookahead(std::span<const std::uint8_t> data) : data_(data) {
+    for (std::size_t k = 0; k < kPrefetchFar && step(); ++k) {
+    }
+  }
+
+  template <class Visitor>
+  void before(std::size_t i, Visitor& visitor) {
+    if (step()) {
+      const Frame& far = ring_[(passed_ - 1) % kPrefetchFar];
+      visitor.prefetch_far(far.body, far.length);
+    }
+    if (i + kPrefetchNear < passed_) {
+      const Frame& near = ring_[(i + kPrefetchNear) % kPrefetchFar];
+      visitor.prefetch_near(near.body, near.length);
+    }
+  }
+
+ private:
+  struct Frame {
+    const std::uint8_t* body;
+    std::size_t length;
+  };
+  // Passes the next frame into the ring; false (and nothing passed) at the marker, an
+  // incomplete frame or the span end, so it stays false from then on.
+  bool step() {
+    if (data_.size() - pos_ < 2) return false;
+    const std::size_t length = load_be16(data_.data() + pos_);
+    if (length == 0 || data_.size() - pos_ - 2 < length) return false;
+    ring_[passed_ % kPrefetchFar] = {data_.data() + pos_ + 2, length};
+    pos_ += 2 + length;
+    ++passed_;
+    return true;
+  }
+
+  std::span<const std::uint8_t> data_;
+  std::size_t pos_ = 0;     // byte offset of the next frame to pass
+  std::size_t passed_ = 0;  // frames passed
+  std::array<Frame, kPrefetchFar> ring_{};  // frame k in slot k % kPrefetchFar
+};
+
 // Walks BinaryFILE bytes (2-byte big-endian length prefix per frame). Stops before an
 // incomplete frame and returns the bytes consumed so the caller can carry the tail.
 // At a zero-length frame it sets end_of_session, consumes it, and from then on counts
 // all remaining bytes (in this and later calls) as trailing_bytes and consumes them.
+// For a PrefetchingVisitor, a Lookahead calls the hooks before each frame is dispatched
+// (only on frames of this call's span); every other visitor gets the plain loop.
 template <class Visitor>
 std::size_t parse_binary_file(std::span<const std::uint8_t> data, Visitor& visitor,
                               ReadStats& stats) {
@@ -553,32 +617,63 @@ std::size_t parse_binary_file(std::span<const std::uint8_t> data, Visitor& visit
     stats.trailing_bytes += data.size();
     return data.size();
   }
-  std::size_t pos = 0;
-  while (data.size() - pos >= 2) {
-    const std::size_t length = load_be16(data.data() + pos);
-    if (length == 0) {
-      stats.end_of_session = true;
-      pos += 2;
-      stats.trailing_bytes += data.size() - pos;
-      return data.size();
+  if constexpr (PrefetchingVisitor<Visitor>) {
+    Lookahead ahead(data);
+    std::size_t pos = 0;
+    for (std::size_t i = 0; data.size() - pos >= 2; ++i) {
+      const std::size_t length = load_be16(data.data() + pos);
+      if (length == 0) {
+        stats.end_of_session = true;
+        pos += 2;
+        stats.trailing_bytes += data.size() - pos;
+        return data.size();
+      }
+      if (data.size() - pos - 2 < length) break;  // incomplete frame: leave it for the caller
+      ahead.before(i, visitor);
+      const std::uint8_t* body = data.data() + pos + 2;
+      ++stats.messages;
+      ++stats.by_type[body[0]];
+      switch (dispatch(body, length, visitor)) {
+        case FrameResult::Ok:
+          break;
+        case FrameResult::Unknown:
+          ++stats.unknown_types;
+          break;
+        case FrameResult::Malformed:
+          ++stats.malformed;
+          break;
+      }
+      pos += 2 + length;
     }
-    if (data.size() - pos - 2 < length) break;  // incomplete frame: leave it for the caller
-    const std::uint8_t* body = data.data() + pos + 2;
-    ++stats.messages;
-    ++stats.by_type[body[0]];
-    switch (dispatch(body, length, visitor)) {
-      case FrameResult::Ok:
-        break;
-      case FrameResult::Unknown:
-        ++stats.unknown_types;
-        break;
-      case FrameResult::Malformed:
-        ++stats.malformed;
-        break;
+    return pos;
+  } else {
+    std::size_t pos = 0;
+    while (data.size() - pos >= 2) {
+      const std::size_t length = load_be16(data.data() + pos);
+      if (length == 0) {
+        stats.end_of_session = true;
+        pos += 2;
+        stats.trailing_bytes += data.size() - pos;
+        return data.size();
+      }
+      if (data.size() - pos - 2 < length) break;  // incomplete frame: leave it for the caller
+      const std::uint8_t* body = data.data() + pos + 2;
+      ++stats.messages;
+      ++stats.by_type[body[0]];
+      switch (dispatch(body, length, visitor)) {
+        case FrameResult::Ok:
+          break;
+        case FrameResult::Unknown:
+          ++stats.unknown_types;
+          break;
+        case FrameResult::Malformed:
+          ++stats.malformed;
+          break;
+      }
+      pos += 2 + length;
     }
-    pos += 2 + length;
+    return pos;
   }
-  return pos;
 }
 
 }  // namespace hftcore::itch
