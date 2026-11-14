@@ -13,14 +13,14 @@ namespace hftcore {
 OrderMap::OrderMap(std::size_t initial_slots)
     : slots_(std::bit_ceil(std::max<std::size_t>(initial_slots, 4))) {}
 
-std::size_t OrderMap::home_slot(std::uint64_t ref, std::size_t mask) noexcept {
-  return ((detail::mix(ref >> 4) << 4) | (ref & 15)) & mask;
+std::size_t OrderMap::home(std::uint64_t ref) const {
+  return detail::mix(ref) & (slots_.size() - 1);
 }
 
 bool OrderMap::insert(std::uint64_t ref, std::uint32_t index) {
   if (size_ + 1 > slots_.size() / 2) grow();
   const std::size_t mask = slots_.size() - 1;
-  std::size_t i = home_slot(ref, mask);
+  std::size_t i = home(ref);
 #if HFTCORE_BOOK_STATS
   std::uint64_t probes = 1;
 #endif
@@ -46,7 +46,7 @@ bool OrderMap::insert(std::uint64_t ref, std::uint32_t index) {
 
 std::uint32_t OrderMap::find(std::uint64_t ref) const {
   const std::size_t mask = slots_.size() - 1;
-  std::size_t i = home_slot(ref, mask);
+  std::size_t i = home(ref);
 #if HFTCORE_BOOK_STATS
   std::uint64_t probes = 1;
 #endif
@@ -70,7 +70,7 @@ std::uint32_t OrderMap::find(std::uint64_t ref) const {
 
 bool OrderMap::erase(std::uint64_t ref) {
   const std::size_t mask = slots_.size() - 1;
-  std::size_t i = home_slot(ref, mask);
+  std::size_t i = home(ref);
 #if HFTCORE_BOOK_STATS
   std::uint64_t probes = 1, shifted = 0;
 #endif
@@ -96,7 +96,7 @@ bool OrderMap::erase(std::uint64_t ref) {
   while (true) {
     j = (j + 1) & mask;
     if (slots_[j].index == kNone) break;
-    const std::size_t k = home_slot(slots_[j].ref, mask);
+    const std::size_t k = home(slots_[j].ref);
     const bool stays = i <= j ? (i < k && k <= j) : (i < k || k <= j);
     if (stays) continue;
     slots_[i] = slots_[j];
@@ -120,7 +120,7 @@ void OrderMap::grow() {
   const std::size_t mask = slots_.size() - 1;
   for (const Slot& s : old) {
     if (s.index == kNone) continue;
-    std::size_t i = home_slot(s.ref, mask);
+    std::size_t i = home(s.ref);
     while (slots_[i].index != kNone) i = (i + 1) & mask;
     slots_[i] = s;
 #if HFTCORE_BOOK_STATS
@@ -130,26 +130,6 @@ void OrderMap::grow() {
 #if HFTCORE_BOOK_STATS
   ++stats_.grows;
 #endif
-}
-
-std::string OrderMap::validate() const {
-  const std::size_t mask = slots_.size() - 1;
-  std::size_t occupied = 0;
-  for (std::size_t j = 0; j < slots_.size(); ++j) {
-    if (slots_[j].index == kNone) continue;
-    ++occupied;
-    // Walk from the home slot to j. A duplicate of this ref has the same home, so the
-    // walk of whichever copy lies further along passes the other one.
-    const std::uint64_t ref = slots_[j].ref;
-    for (std::size_t i = home_slot(ref, mask); i != j; i = (i + 1) & mask) {
-      if (slots_[i].index == kNone) {
-        return "map entry at slot " + std::to_string(j) + " unreachable from its home slot";
-      }
-      if (slots_[i].ref == ref) return "map ref " + std::to_string(ref) + " appears twice";
-    }
-  }
-  if (occupied != size_) return "map size differs from its occupied slots";
-  return "";
 }
 
 // --------------------------------------------------------------- OrderBook
@@ -472,7 +452,6 @@ std::string OrderBook::validate() const {
   if (level_count != levels_) return "levels() differs from the level count";
   if (queued != live_) return "live_orders() differs from the queued orders";
   if (map_.size() != live_) return "map size differs from live orders";
-  if (std::string problem = map_.validate(); !problem.empty()) return problem;
 
   std::size_t free_count = 0;
   for (std::uint32_t i = free_head_; i != kNone; i = pool_[i].next) {

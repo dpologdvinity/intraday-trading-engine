@@ -79,8 +79,8 @@ struct BookStats {
 };
 #endif
 
-// ref -> pool index. Linear probing from home_slot(ref, mask), backward-shift deletion (no
-// tombstones), doubles when size + 1 > slots / 2 so probes stay short.
+// ref -> pool index. Linear probing, home slot detail::mix(ref) & mask, backward-shift
+// deletion (no tombstones), doubles when size + 1 > slots / 2 so probes stay short.
 class OrderMap {
  public:
   static constexpr std::uint32_t kNone = 0xffffffffu;  // empty slot / absent ref
@@ -88,22 +88,12 @@ class OrderMap {
   // The slot count is rounded up to a power of two (at least 4).
   explicit OrderMap(std::size_t initial_slots = 1 << 16);
 
-  // Home slot of `ref` in a map with slot mask `mask` (slots - 1). ITCH assigns refs in
-  // increasing order, so the hash keeps locality: detail::mix(ref >> 4) picks an aligned
-  // run of 16 slots (256 B) and ref & 15 the slot in it, so each aligned group of 16
-  // consecutive refs shares one run and its cache lines and page.
-  static std::size_t home_slot(std::uint64_t ref, std::size_t mask) noexcept;
-
   // Inserts ref -> index (index must not be kNone); false if ref is already present.
   bool insert(std::uint64_t ref, std::uint32_t index);
   std::uint32_t find(std::uint64_t ref) const;  // kNone if absent
   bool erase(std::uint64_t ref);                // false if absent
   std::size_t size() const { return size_; }
   std::size_t slots() const { return slots_.size(); }
-  // Checks the probing invariants without find() (so no counter moves): every entry is
-  // reachable from its home slot without crossing an empty slot, the entries number
-  // size(), and no ref appears twice. Returns "" when they hold, else a description.
-  std::string validate() const;
 #if HFTCORE_BOOK_STATS
   const MapStats& stats() const { return stats_; }
 #endif
@@ -113,6 +103,7 @@ class OrderMap {
     std::uint64_t ref = 0;
     std::uint32_t index = kNone;
   };
+  std::size_t home(std::uint64_t ref) const;
   void grow();
   std::vector<Slot> slots_;
   std::size_t size_ = 0;

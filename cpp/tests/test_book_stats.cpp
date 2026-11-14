@@ -15,6 +15,7 @@
 #include <limits>
 #include <vector>
 
+#include "hftcore/id_set.hpp"
 #include "hftcore/order_book.hpp"
 
 using namespace hftcore;
@@ -32,7 +33,7 @@ constexpr std::uint64_t kLevelBytes = 32;
 // The n-th ref (counting from 0) whose home slot in the book's map is `slot`.
 std::uint64_t ref_at(std::size_t slot, int n = 0) {
   for (std::uint64_t r = 1;; ++r) {
-    if (OrderMap::home_slot(r, kMapSlots - 1) == slot && n-- == 0) return r;
+    if ((detail::mix(r) & (kMapSlots - 1)) == slot && n-- == 0) return r;
   }
 }
 
@@ -89,21 +90,6 @@ TEST_CASE("OrderMap counts grows and the entries they rehash", "[book_stats]") {
   CHECK(m.stats().grows == 2);
   CHECK(m.stats().slots_rehashed == 12);
   CHECK(m.stats().probe_insert.count == 9);
-}
-
-TEST_CASE("16 consecutive aligned refs take one probe each in an empty map", "[book_stats]") {
-  // They fill one of the two 16-slot runs of a 32-slot map (16 entries need no growth), so
-  // no insert, find or erase passes another entry; 16 random homes in 32 slots would collide.
-  OrderMap m(32);
-  const std::uint64_t base = std::uint64_t{329176400};  // a multiple of 16
-  for (std::uint64_t i = 0; i < 16; ++i) REQUIRE(m.insert(base + i, 0));
-  for (std::uint64_t i = 0; i < 16; ++i) REQUIRE(m.find(base + i) == 0);
-  for (std::uint64_t i = 0; i < 16; ++i) REQUIRE(m.erase(base + i));
-  CHECK(m.stats().probe_insert.max == 1);
-  CHECK(m.stats().probe_find.max == 1);
-  CHECK(m.stats().probe_erase.max == 1);
-  CHECK(m.stats().probe_insert.count == 16);
-  CHECK(m.stats().grows == 0);
 }
 
 TEST_CASE("Book counters have exact values on a small scenario", "[book_stats]") {
