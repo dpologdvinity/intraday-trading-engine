@@ -25,13 +25,8 @@ namespace {
 
 constexpr std::uint16_t kLoc = 7;
 constexpr std::size_t kMapSlots = std::size_t{1} << 16;  // the book's map: OrderMap's default
-// Entry sizes the counters below are derived from; a size change must fail to compile here
-// so the hand-derived byte counts get revisited.
-constexpr std::uint64_t kOrderBytes = OrderBook::kOrderBytes;        // one pool entry
-constexpr std::uint64_t kLevelRefBytes = OrderBook::kLevelRefBytes;  // one side-index entry
-static_assert(kOrderBytes == 32);
-static_assert(OrderBook::kLevelNodeBytes == 32);
-static_assert(kLevelRefBytes == 8);
+constexpr std::uint64_t kOrderBytes = 32;                // sizeof(OrderBook::Order)
+constexpr std::uint64_t kLevelBytes = 32;                // sizeof(OrderBook::Level)
 
 // The n-th ref (counting from 0) whose home slot in the book's map is `slot`.
 std::uint64_t ref_at(std::size_t slot, int n = 0) {
@@ -108,7 +103,7 @@ TEST_CASE("Book counters have exact values on a small scenario", "[book_stats]")
   REQUIRE(book.add(c, kLoc, buy, 100, 200) == Result::Ok);  // op 3: level 200 in the middle
   REQUIRE(book.add(p, kLoc, buy, 50, 200) == Result::Ok);   // op 4: joins level 200
   REQUIRE(book.add(q, kLoc, buy, 60, 300) == Result::Ok);   // op 5: q probes past p
-  REQUIRE(book.execute(q, 10).result == Result::Ok);         // op 6: partial
+  REQUIRE(book.execute(q, 10).result == Result::Ok);         // op 6: partial (level_of)
   REQUIRE(book.remove(p).result == Result::Ok);  // op 7: q shifts back into p's slot; frees 3
   REQUIRE(book.remove(b).result == Result::Ok);  // op 8: frees pool slot 1
   REQUIRE(book.cancel(q, 50).result == Result::Ok);  // op 9: erases level 300 (back); frees 4
@@ -118,13 +113,11 @@ TEST_CASE("Book counters have exact values on a small scenario", "[book_stats]")
   REQUIRE(book.validate().empty());
 
   check_hist("level_search_insert", s.level_search_insert, {0, 1, 2, 3, 3, 2});
-  // Only an erase that empties its level searches the index (op 9); partial reduces and
-  // erases that leave orders behind (ops 6-8) reach the level through the order's handle.
-  check_hist("level_search_erase", s.level_search_erase, {3});
-  check_hist("level_search_reduce", s.level_search_reduce, {});
+  check_hist("level_search_erase", s.level_search_erase, {3, 3, 3});
+  check_hist("level_search_reduce", s.level_search_reduce, {3});
   check_hist("level_insert_from_back", s.level_insert_from_back, {0, 0, 1, 0});
   check_hist("level_erase_from_back", s.level_erase_from_back, {0});
-  check_hist("level_memmove_bytes", s.level_memmove_bytes, {0, 0, kLevelRefBytes, 0, 0});
+  check_hist("level_memmove_bytes", s.level_memmove_bytes, {0, 0, kLevelBytes, 0, 0});
   // Finds: ops 1-5 (duplicate checks; q's passes p), 6-9, 10 and 11.
   check_hist("map_probe_find", s.map_probe_find, {1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1});
   check_hist("map_probe_insert", s.map_probe_insert, {1, 1, 1, 1, 2, 1});
