@@ -2,10 +2,15 @@
 // decompressed BinaryFILE trading day (memory-mapped read-only):
 //   (a) parse only: every decoded message folds every decoded field into a checksum;
 //   (b) parse plus the full order book (a fresh ItchBookBuilder per run);
+//   (d) parse plus only the book's order map and pool work (MapPoolVisitor: the real
+//       OrderMap, 32-B pool entries, no price levels, FIFO links, prints or symbol filter);
 //   (c) per-message latency of one dispatch() call into the builder, timed with rdtscp
 //       and recorded in a log-linear histogram (no per-message samples are kept).
-// Passes (a) and (b) repeat (--repeat N, default 3) and report each run and the median;
-// pass (c) runs once. Output is aggregates only: no per-order or per-stock data.
+// Passes (a), (b) and (d) repeat (--repeat N, default 3) and report each run and the
+// median; pass (c) runs once. Output is aggregates only: no per-order or per-stock data.
+// Attribution: (b) - (d) is the price levels, FIFO links and the feed handler; (d) - (a)
+// is the map and pool, slightly understated because (a) also folds every decoded field
+// into its checksum and (d) does not.
 //
 // Run it pinned to ONE core (`taskset -c N hftcore_bench_itch FILE`): rdtscp readings from
 // different cores are not comparable. Pass (c) counts CPU-id changes and prints the count.
@@ -25,7 +30,7 @@
 //                           [--digest] [--digest-every N] [--cg-start N --cg-count M]
 //   hftcore_bench_itch --mem-probe
 //
-// --passes picks a subset of a,b,c (or none); passes always run in the order a, b, c.
+// --passes picks a subset of a,b,d,c (or none); passes always run in the order a, b, d, c.
 // --prefix-messages N uses only the first N frames (the end-of-session marker counts as a
 // frame). --in-ram copies that span into anonymous memory first, so no pass touches the
 // file mapping or the pager. Every walk over the mapping (frame count, prefix cut, digest)
@@ -544,6 +549,87 @@ void print_median(std::uint64_t messages, const std::vector<PassResult>& runs) {
   }
 }
 
+// --- pass (d): map and pool only -----------------------------------------------------------
+
+// The book's order map and pool work with no price levels, FIFO links, prints or symbol
+// filter: the real OrderMap (so map changes reach this pass too), 32-B pool entries laid
+// out like OrderBook::Order with a LIFO free list, and the book's accept and reject rules,
+// so its live and peak live counts must equal the book's.
+class MapPoolVisitor {
+ public:
+  void operator()(const itch::AddOrder& m) {
+    if (m.shares == 0 || (m.side != 'B' && m.side != 'S')) return;
+    if (map_.find(m.ref) != kNone) return;  // duplicate ref
+    insert(m.ref, m.h.locate, m.side, m.shares, m.price);
+  }
+  void operator()(const itch::OrderExecuted& m) { reduce(m.ref, m.shares); }
+  void operator()(const itch::OrderExecutedWithPrice& m) { reduce(m.ref, m.shares); }
+  void operator()(const itch::OrderCancel& m) { reduce(m.ref, m.shares); }
+  void operator()(const itch::OrderDelete& m) {
+    const std::uint32_t index = map_.find(m.ref);
+    if (index != kNone) erase(m.ref, index);
+  }
+  void operator()(const itch::OrderReplace& m) {
+    const std::uint32_t index = map_.find(m.ref);
+    if (index == kNone || m.shares == 0) return;
+    if (m.new_ref != m.ref && map_.find(m.new_ref) != kNone) return;  // duplicate new ref
+    const std::uint16_t locate = pool_[index].locate;
+    const char side = pool_[index].side;
+    erase(m.ref, index);
+    insert(m.new_ref, locate, side, m.shares, m.price);
+  }
+
+  std::size_t live() const { return live_; }
+  std::size_t peak_live() const { return peak_live_; }
+
+ private:
+  static constexpr std::uint32_t kNone = OrderMap::kNone;
+  struct Entry {  // the layout of OrderBook::Order
+    std::uint64_t ref;
+    std::uint32_t shares;
+    std::uint32_t price;
+    std::uint16_t locate;
+    char side;
+    std::uint32_t prev;
+    std::uint32_t next;  // free-list link of a free entry
+  };
+  static_assert(sizeof(Entry) == 32);
+
+  void insert(std::uint64_t ref, std::uint16_t locate, char side, std::uint32_t shares,
+              std::uint32_t price) {
+    std::uint32_t index;
+    if (free_head_ != kNone) {
+      index = free_head_;
+      free_head_ = pool_[index].next;
+    } else {
+      index = static_cast<std::uint32_t>(pool_.size());
+      pool_.emplace_back();
+    }
+    map_.insert(ref, index);
+    pool_[index] = {ref, shares, price, locate, side, kNone, kNone};
+    if (++live_ > peak_live_) peak_live_ = live_;
+  }
+  void erase(std::uint64_t ref, std::uint32_t index) {
+    map_.erase(ref);
+    pool_[index].next = free_head_;
+    free_head_ = index;
+    --live_;
+  }
+  // E, C and X: the shares come off the order, which leaves when none are left.
+  void reduce(std::uint64_t ref, std::uint32_t shares) {
+    const std::uint32_t index = map_.find(ref);
+    if (index == kNone) return;
+    Entry& e = pool_[index];
+    e.shares = shares < e.shares ? e.shares - shares : 0;
+    if (e.shares == 0) erase(ref, index);
+  }
+
+  OrderMap map_;
+  std::vector<Entry> pool_;
+  std::uint32_t free_head_ = kNone;
+  std::size_t live_ = 0, peak_live_ = 0;
+};
+
 // --- pass (c): per-message latency ------------------------------------------------------
 
 struct Latency {
@@ -831,11 +917,12 @@ bool parse_u64(const char* s, std::uint64_t& out) {
 }
 
 struct Passes {
-  bool a = false, b = false, c = false;
-  // The passes in the order they run, e.g. "a,b,c", or "none".
+  bool a = false, b = false, c = false, d = false;
+  // The passes in the order they run, e.g. "a,b,d,c", or "none".
   std::string list() const {
     std::string s;
-    for (const auto& [on, name] : {std::pair{a, "a"}, std::pair{b, "b"}, std::pair{c, "c"}}) {
+    for (const auto& [on, name] :
+         {std::pair{a, "a"}, std::pair{b, "b"}, std::pair{d, "d"}, std::pair{c, "c"}}) {
       if (!on) continue;
       if (!s.empty()) s += ',';
       s += name;
@@ -844,7 +931,7 @@ struct Passes {
   }
 };
 
-// Comma-separated subset of a,b,c, or "none". Order and repeats do not matter.
+// Comma-separated subset of a,b,d,c, or "none". Order and repeats do not matter.
 bool parse_passes(const std::string& arg, Passes& p) {
   p = {};
   if (arg == "none") return true;
@@ -858,6 +945,8 @@ bool parse_passes(const std::string& arg, Passes& p) {
       p.b = true;
     } else if (name == "c") {
       p.c = true;
+    } else if (name == "d") {
+      p.d = true;
     } else {
       return false;
     }
@@ -881,8 +970,9 @@ struct Options {
                "usage: taskset -c N %s FILE [--passes LIST] [--repeat N] [--prefix-messages N]\n"
                "           [--in-ram] [--digest] [--digest-every N] [--cg-start N --cg-count M]\n"
                "       %s --mem-probe\n"
-               "  FILE: decompressed ITCH BinaryFILE. LIST: a subset of a,b,c, or none.\n"
-               "  --repeat N >= 1 runs of passes (a) and (b); --prefix-messages N >= 1 frames.\n"
+               "  FILE: decompressed ITCH BinaryFILE. LIST: a subset of a,b,d,c, or none.\n"
+               "  --repeat N >= 1 runs of passes (a), (b) and (d); --prefix-messages N >= 1 "
+               "frames.\n"
                "  --cg-start/--cg-count only with --passes b --repeat 1.\n"
                "  Pin to ONE core (taskset -c N): cycle-counter timings need a single CPU.\n",
                argv0, argv0);
@@ -1055,6 +1145,30 @@ int main(int argc, char** argv) {
     print_median(book_stats.read.messages, book_runs);
   }
 
+  // (d) map and pool only
+  std::size_t map_pool_live = 0, map_pool_peak = 0;
+  if (passes.d) {
+    std::printf("\n(d) map and pool only (the book's OrderMap and order pool; no levels, FIFO "
+                "links, prints or symbol filter)\n");
+    std::vector<PassResult> map_pool_runs;
+    std::uint64_t messages = 0;
+    for (long k = 0; k < repeat; ++k) {
+      auto visitor = std::make_unique<MapPoolVisitor>();
+      itch::ReadStats stats;
+      const double calib = calib_ns();
+      const PassResult r = run_pass(input, paged, *visitor, stats, peak_anon, {}, no_cut);
+      map_pool_runs.push_back(r);
+      print_run(static_cast<std::size_t>(k + 1), stats.messages, r);
+      print_result('d', static_cast<std::size_t>(k + 1), stats.messages, r, calib, input_name);
+      messages = stats.messages;
+      map_pool_live = visitor->live();
+      map_pool_peak = visitor->peak_live();
+    }
+    print_median(messages, map_pool_runs);
+    std::printf("  live orders at the end=%zu  peak live orders=%zu\n", map_pool_live,
+                map_pool_peak);
+  }
+
   // (c) per-message latency of dispatch() into the builder
   ItchStats latency_stats;
   std::string verdict;
@@ -1160,14 +1274,21 @@ int main(int argc, char** argv) {
   }
 
   // Cross-checks: every counter of the hand-driven walk of pass (c) must equal pass (b),
-  // and pass (a)'s frame counters must equal pass (b)'s.
+  // pass (a)'s frame counters must equal pass (b)'s, and pass (d)'s live and peak live
+  // orders must equal the book's.
   const bool consistent = same_stats(latency_stats, book_stats);
   const bool parse_consistent = same_read(parse_stats, book_stats.read);
+  const bool map_pool_consistent = map_pool_live == book_stats.live_orders &&
+                                   map_pool_peak == book_stats.peak_live_orders;
   if (passes.c && passes.b) {
     std::printf("  pass (c) counters match pass (b): %s\n", consistent ? "yes" : "NO");
   }
   if (passes.a && passes.b) {
     std::printf("  pass (a) frame counters match pass (b): %s\n", parse_consistent ? "yes" : "NO");
+  }
+  if (passes.d && passes.b) {
+    std::printf("  pass (d) live and peak live orders match pass (b): %s\n",
+                map_pool_consistent ? "yes" : "NO");
   }
 
   // Totals from the full-book run (pass (b)).
@@ -1206,10 +1327,12 @@ int main(int argc, char** argv) {
   }
 
   const auto check = [](bool ran, bool ok) { return !ran ? "n/a" : ok ? "yes" : "no"; };
-  std::printf("SELFCHECK c_matches_b=%s a_matches_b=%s d_matches_b=n/a validate=%s\n",
+  std::printf("SELFCHECK c_matches_b=%s a_matches_b=%s d_matches_b=%s validate=%s\n",
               check(passes.c && passes.b, consistent), check(passes.a && passes.b, parse_consistent),
+              check(passes.d && passes.b, map_pool_consistent),
               !passes.c ? "n/a" : verdict.empty() ? "ok" : "failed");
   const bool ok = (!(passes.c && passes.b) || consistent) &&
-                  (!(passes.a && passes.b) || parse_consistent) && verdict.empty();
+                  (!(passes.a && passes.b) || parse_consistent) &&
+                  (!(passes.d && passes.b) || map_pool_consistent) && verdict.empty();
   return ok ? 0 : 1;
 }

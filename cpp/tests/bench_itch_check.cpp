@@ -3,9 +3,9 @@
 // adds, partial and full executions, cancels, deletes and replaces, leaving live orders
 // on several levels per side), runs the bench binary (given as argv[1]) and checks the
 // machine-readable lines: BENCH, RESULT, SELFCHECK and DIGEST, the --in-ram copy (its
-// digest must equal the mmap digest), --prefix-messages, --passes and the exit codes.
-// Built with HFTCORE_BOOK_STATS (as the bench then is), it also checks the BOOK_STATS
-// lines; otherwise it checks that there are none.
+// digest must equal the mmap digest), --prefix-messages, --passes, the map-and-pool pass
+// (d) and the exit codes. Built with HFTCORE_BOOK_STATS (as the bench then is), it also
+// checks the BOOK_STATS lines; otherwise it checks that there are none.
 // No real exchange data is used.
 #include <sys/wait.h>
 
@@ -182,7 +182,6 @@ std::string digest_line(const std::string& out) {
   return out.substr(at + 1, end == std::string::npos ? std::string::npos : end - at - 1);
 }
 
-#if HFTCORE_BOOK_STATS
 // Number of occurrences of text in out.
 std::size_t occurrences(const std::string& out, const std::string& text) {
   std::size_t n = 0;
@@ -193,6 +192,7 @@ std::size_t occurrences(const std::string& out, const std::string& text) {
 // Position of text in out (npos if absent).
 std::size_t where(const Run& r, const std::string& text) { return r.out.find(text); }
 
+#if HFTCORE_BOOK_STATS
 // The rest of the line after the first occurrence of prefix ("" if there is none).
 std::string line_after(const std::string& out, const std::string& prefix) {
   const std::size_t at = out.find(prefix);
@@ -339,6 +339,44 @@ int main(int argc, char** argv) {
   expect_status(reordered, 0, "--passes c,a");
   expect(reordered, "passes=a,c ", "--passes c,a");
   expect(reordered, "SELFCHECK c_matches_b=n/a a_matches_b=n/a", "--passes c,a");
+
+  // Pass (d), map and pool only: runs after (b) and before (c), whatever the list order,
+  // and must end with pass (b)'s live and peak live order counts.
+  const std::string n = std::to_string(messages);
+  const Run abd = run(cmd + " --passes d,b,a --repeat 2");
+  expect_status(abd, 0, "--passes d,b,a");
+  expect(abd, "passes=a,b,d repeat=2\n", "--passes d,b,a");
+  expect(abd, "(d) map and pool only", "--passes d,b,a");
+  for (const char* k : {"1", "2"}) {
+    expect(abd, std::string("RESULT pass=d run=") + k + " messages=" + n + " ns_per_msg=",
+           "--passes d,b,a");
+  }
+  if (occurrences(abd.out, "RESULT pass=d ") != 2) fail("two RESULT pass=d lines expected", abd);
+  expect(abd, "SELFCHECK c_matches_b=n/a a_matches_b=yes d_matches_b=yes validate=n/a\n",
+         "--passes d,b,a");
+  if (!(where(abd, "RESULT pass=b run=2") < where(abd, "RESULT pass=d run=1"))) {
+    fail("pass (d) should run after pass (b)", abd);
+  }
+  const Run every = run(cmd + " --passes c,d,b,a --repeat 1");
+  expect_status(every, 0, "--passes c,d,b,a");
+  expect(every, "passes=a,b,d,c repeat=1\n", "--passes c,d,b,a");
+  expect(every, "SELFCHECK c_matches_b=yes a_matches_b=yes d_matches_b=yes validate=ok\n",
+         "--passes c,d,b,a");
+  if (!(where(every, "RESULT pass=d run=1") < where(every, "RESULT pass=c run=1"))) {
+    fail("pass (d) should run before pass (c)", every);
+  }
+  const Run d_only = run(cmd + " --passes d --repeat 1");
+  expect_status(d_only, 0, "--passes d");
+  expect(d_only, "RESULT pass=d run=1 messages=" + n + " ", "--passes d");
+  expect(d_only, "SELFCHECK c_matches_b=n/a a_matches_b=n/a d_matches_b=n/a validate=n/a",
+         "--passes d");
+#if HFTCORE_BOOK_STATS
+  // The counters belong to pass (b): printed before pass (d), never by pass (d) alone.
+  if (!(where(abd, "BOOK_STATS level_search_insert ") < where(abd, "RESULT pass=d run=1"))) {
+    fail("BOOK_STATS should come before pass (d)", abd);
+  }
+  expect_not(d_only, "BOOK_STATS", "--passes d");
+#endif
 
   // Order book counters: printed once, after pass (b)'s last run, only in a counters build.
   const Run ab = run(cmd + " --passes a,b --repeat 2");
