@@ -175,6 +175,9 @@ Gate pair count: **`N_GATE` = 10** (A/A `gates_use_10`). Minimum wins: 9 of 10.
 Seeds used by Task 4: 1 (`t4-aa`), 2 (`t4-thp-tunable`), 3 (`t4-ablation`). The next
 seed is 4.
 
+Seeds used by Task 5: 4 (`t5-tune-8-3`), 5 (`t5-tune-16-6`), 6 (`t5-tune-32-12`), 7
+(`t5-gate`), 8 (`t5-gate-parse`). The next seed is 9.
+
 ## Measurement record
 
 Filled in by Tasks 1, 4 and 11 (hashes, counters and timings only).
@@ -259,6 +262,10 @@ pass (a) A/B's median ratio with A's wins and its label and seed; "n/a" when
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | M1 | 4 | A/A: fixed baseline against itself (measurement, no candidate) | base `4158c6e` (binary `3fcb627c`) | `t4-aa` (1) | 10 | -2.7% (ratio 1.027) | -3.6% to -0.6% | B 2/10 (A 8/10) | 0.989 (A side 0.055) | 1.136 | n/a (no code change) | n/a | `gates_use_10`: `N_GATE` = 10 |
 | M2 | 4 | Huge-page tunable `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` for B (zero code) | base `4158c6e` (binary `3fcb627c`) | `t4-thp-tunable` (2) | 10 | +7.48% | 5.97% to 10.02% | 10/10 | 0.00098 | 1.109 (no parser change) | n/a (no code change) | n/a | Task 8 trigger fired (>= 3%): attempted; B `anon_huge_kib` 67,584-155,648 |
+| A5-t1 | 5 | Tuning: lookahead prefetch at distances {8, 3} (scratch build of `50abb7e` with the constants changed) | `50abb7e` variant | `t5-tune-8-3` (4) | 10 | -2.73% (ratio 1.027) | -7.37% to -0.11% | 3/10 | 0.945 | 0.918 (informational) | n/a (tuning) | n/a | tuning only: not chosen |
+| A5-t2 | 5 | Tuning: lookahead prefetch at distances {16, 6} (the designed pair) | `50abb7e` | `t5-tune-16-6` (5) | 10 | +2.75% | 0.10% to 8.51% | 7/10 | 0.172 | 0.930 (informational) | `aded838d21e4a24d` (equal) | n/a | tuning only: not chosen |
+| A5-t3 | 5 | Tuning: lookahead prefetch at distances {32, 12} (scratch build; the same code as `80a2e53`) | `50abb7e` variant | `t5-tune-32-12` (6) | 10 | +5.02% | -3.59% to 10.57% | 7/10 | 0.172 | 0.938 (informational) | n/a (tuning) | n/a | tuning only: chosen (best median) |
+| A5 | 5 | Lookahead prefetch: map slots 32 frames ahead, pool entry or side entry and best level 12 ahead; pass (c2), pass (d) hooks | `50abb7e`, `80a2e53`; revert `a36b563` | `t5-gate` (7) | 10 | +2.14% | -0.42% to 8.79% | 7/10 | 0.172 | 0.955, A faster 4/10 (`t5-gate-parse`, 8): holds | `aded838d21e4a24d` (equal) | `d8f7171558e11bfb` (equal) | **reverted**: speedup below 3% and 7 < 9 wins. Noisy session: pass (b) 242-331 ns per message, most pairs calib-flagged, `calib_ns` up to 1.7 in `t5-gate-parse` |
 
 ---
 
