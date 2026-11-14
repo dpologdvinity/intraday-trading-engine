@@ -202,7 +202,8 @@ Filled in by Tasks 1, 4 and 11 (hashes, counters and timings only).
   significant). Pass (a) of the same identical binaries: median ratio 1.136
   (`REGRESSION ... ok=no`), so pass (a) (about 0.5 s per run) varies between identical
   binaries by more than the 3% parser limit. `calib_ns` ranged 0.85-2.06 and flagged 8
-  of 10 pairs; pass (b) did not follow it.
+  of 10 pairs; pass (b) did not follow it. Gate condition 4 was amended on 2026-11-13
+  from this data, before any candidate was coded (spec; gate procedure step 6).
 - Huge-page tunable (Task 4): `t4-thp-tunable`, seed 2, 10 pairs, `cpp/build-base`
   against itself with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` for B: median speedup
   **7.48%** (IQR 5.97% to 10.02%), wins 10/10, sign p 0.00098; pass (b) medians A 183.5,
@@ -254,7 +255,10 @@ Filled in by Tasks 1, 4 and 11 (hashes, counters and timings only).
 ## Attempt ledger
 
 One row per attempt or tuning run, added by the task that ran it. Candidates not
-attempted get a row saying so and why.
+attempted get a row saying so and why. From the 2026-11-13 amendment on, the "Pass (a)
+ratio" column records condition 4: "identical" (disassembly check), or the dedicated
+pass (a) A/B's median ratio with A's wins and its label and seed; "n/a" when
+`itch.hpp` did not change.
 
 | ID | Task | Candidate | Commits | Gate label (seed) | Pairs | Median speedup (b) | Speedup IQR | Wins | Sign p | Pass (a) ratio | 50M digest | Full-day digest | Decision |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -495,7 +499,9 @@ scripts/itch_ab.py --a BIN --b BIN --file FILE --pairs N --seed S --cpu C --labe
   AA median_ratio=<%.5f> within=<yes|no> wins_b=<k>/<n> wins_a=<k>/<n> sign_passes=<yes|no> verdict=<gates_use_10|gates_use_20>
   ```
   `PAIR`, `SUMMARY` and `VALUES` lines appear for each metric (values in pair order);
-  `REGRESSION` only when metric a exists; `AA` only with `--aa`. `GATE pass` covers
+  `REGRESSION` only when metric a exists; `AA` only with `--aa`. Since the amendment of
+  2026-11-13 (spec, gate condition 4) the `REGRESSION` line is informational only;
+  condition 4 is checked by the gate procedure's step 6. `GATE pass` covers
   gate conditions 1 and 2 only; the fresh-run, pass (a) and digest conditions are
   checked by the task and recorded in the ledger. Exit 0 when the comparison ran,
   whatever the gate says.
@@ -808,7 +814,9 @@ candidate is coded.
 **Hypothesis (spec, candidate 1):** consecutive messages' cache misses do not overlap;
 prefetching the map slot about 16 frames ahead and the pool entry and level about 6
 frames ahead overlaps them. Expected -30 to -60%. Keep threshold: median speedup >= 3%,
-min wins of `N_GATE`, pass (a) ratio <= 1.03 (this task changes `itch.hpp`), digests.
+min wins of `N_GATE`, gate condition 4 as amended on 2026-11-13 (this task changes
+`itch.hpp`: identical pass (a) disassembly, or no regression in the dedicated pass (a)
+A/B; step 6), digests.
 
 **Gate procedure** (the same in every candidate task; `N_GATE` and the seed
 sequence are in this plan's "Execution order" and ledger; `<N>` is this task's
@@ -832,8 +840,31 @@ number):
    with `<T>` this candidate's keep threshold (0.03, or 0.05 for the level handles and the
    windowed index); add `--args-b` for opt-in features.
 5. Full-day digest of `cpp/build` equal to the baseline.
-6. Keep only if `GATE pass=yes` (computed with that `--threshold`), the
-   `REGRESSION` line is ok when `itch.hpp` changed, and both digests match. Otherwise:
+6. Keep only if `GATE pass=yes` (computed with that `--threshold`), both digests match,
+   and, when `itch.hpp` changed, gate condition 4 (amended 2026-11-13; see the spec)
+   holds by (i) or (ii):
+   (i) pass (a)'s parser code is identical in the A and B binaries. Compare every
+   function that contains the checksum visitor's (non-prefetching) `parse_binary_file`
+   path: `dispatch<ChecksumVisitor>` and `main` (where `run_pass<ChecksumVisitor>` and
+   its parse loop are inlined; if `nm -C` lists `run_pass<...ChecksumVisitor...>` or
+   `parse_binary_file<...ChecksumVisitor...>` as functions of their own, compare those
+   instead of `main`), ignoring addresses and branch, call and RIP-relative offsets; a
+   missing symbol counts as different:
+   ```bash
+   norm() { objdump -d --no-show-raw-insn --disassemble="$2" "$1" | sed -n '/^[0-9a-f]* <.*>:$/,$p' |
+     sed -E 's/^ *[0-9a-f]+:[[:space:]]*//; s/^[0-9a-f]+ </</; s/[0-9a-f]+ <([^>]*)>/<\1>/g; s/[[:space:]]*#.*$//; s/0x[0-9a-f]+\(%rip\)/RIP/g'; }
+   for s in _ZN7hftcore4itch8dispatchIN12_GLOBAL__N_115ChecksumVisitorEEENS0_11FrameResultEPKhmRT_ main; do
+     a=$(norm cpp/build-prev/hftcore_bench_itch "$s"); b=$(norm cpp/build/hftcore_bench_itch "$s")
+     if [ -n "$a" ] && [ "$a" = "$b" ]; then echo "identical: $s"; else echo "DIFFERS: $s"; fi
+   done
+   ```
+   (ii) If anything differs: a dedicated pass (a) A/B on the frozen code with the next
+   seed, `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --bench-args "--in-ram --prefix-messages 50000000 --passes a --repeat 5" --gate-metric a --pairs N_GATE --seed <next> --cpu 2 --label t<N>-gate-parse[-<item>]`
+   (`--gate-metric a` because the run has no pass (b); its `GATE` line is not used).
+   Condition 4 fails only if its median pass (a) ratio is above 1.03 **and** A is faster
+   (`PAIR ... metric=a` lines with `ratio` above 1) in at least the minimum wins of
+   `N_GATE` pairs (9 of 10).
+   The `REGRESSION` line of `itch_ab.py` is informational only. Otherwise:
    `git revert --no-commit <sha> && git commit -m "revert: drop <candidate> (median speedup X.X%, wins k/n, sign p P)"`.
 7. Add the ledger row (and tuning rows) to this file:
    `docs(plan): record attempt <ID>`.
@@ -935,8 +966,31 @@ number):
    with `<T>` this candidate's keep threshold (0.03, or 0.05 for the level handles and the
    windowed index); add `--args-b` for opt-in features.
 5. Full-day digest of `cpp/build` equal to the baseline.
-6. Keep only if `GATE pass=yes` (computed with that `--threshold`), the
-   `REGRESSION` line is ok when `itch.hpp` changed, and both digests match. Otherwise:
+6. Keep only if `GATE pass=yes` (computed with that `--threshold`), both digests match,
+   and, when `itch.hpp` changed, gate condition 4 (amended 2026-11-13; see the spec)
+   holds by (i) or (ii):
+   (i) pass (a)'s parser code is identical in the A and B binaries. Compare every
+   function that contains the checksum visitor's (non-prefetching) `parse_binary_file`
+   path: `dispatch<ChecksumVisitor>` and `main` (where `run_pass<ChecksumVisitor>` and
+   its parse loop are inlined; if `nm -C` lists `run_pass<...ChecksumVisitor...>` or
+   `parse_binary_file<...ChecksumVisitor...>` as functions of their own, compare those
+   instead of `main`), ignoring addresses and branch, call and RIP-relative offsets; a
+   missing symbol counts as different:
+   ```bash
+   norm() { objdump -d --no-show-raw-insn --disassemble="$2" "$1" | sed -n '/^[0-9a-f]* <.*>:$/,$p' |
+     sed -E 's/^ *[0-9a-f]+:[[:space:]]*//; s/^[0-9a-f]+ </</; s/[0-9a-f]+ <([^>]*)>/<\1>/g; s/[[:space:]]*#.*$//; s/0x[0-9a-f]+\(%rip\)/RIP/g'; }
+   for s in _ZN7hftcore4itch8dispatchIN12_GLOBAL__N_115ChecksumVisitorEEENS0_11FrameResultEPKhmRT_ main; do
+     a=$(norm cpp/build-prev/hftcore_bench_itch "$s"); b=$(norm cpp/build/hftcore_bench_itch "$s")
+     if [ -n "$a" ] && [ "$a" = "$b" ]; then echo "identical: $s"; else echo "DIFFERS: $s"; fi
+   done
+   ```
+   (ii) If anything differs: a dedicated pass (a) A/B on the frozen code with the next
+   seed, `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --bench-args "--in-ram --prefix-messages 50000000 --passes a --repeat 5" --gate-metric a --pairs N_GATE --seed <next> --cpu 2 --label t<N>-gate-parse[-<item>]`
+   (`--gate-metric a` because the run has no pass (b); its `GATE` line is not used).
+   Condition 4 fails only if its median pass (a) ratio is above 1.03 **and** A is faster
+   (`PAIR ... metric=a` lines with `ratio` above 1) in at least the minimum wins of
+   `N_GATE` pairs (9 of 10).
+   The `REGRESSION` line of `itch_ab.py` is informational only. Otherwise:
    `git revert --no-commit <sha> && git commit -m "revert: drop <candidate> (median speedup X.X%, wins k/n, sign p P)"`.
 7. Add the ledger row (and tuning rows) to this file:
    `docs(plan): record attempt <ID>`.
@@ -1009,8 +1063,31 @@ number):
    with `<T>` this candidate's keep threshold (0.03, or 0.05 for the level handles and the
    windowed index); add `--args-b` for opt-in features.
 5. Full-day digest of `cpp/build` equal to the baseline.
-6. Keep only if `GATE pass=yes` (computed with that `--threshold`), the
-   `REGRESSION` line is ok when `itch.hpp` changed, and both digests match. Otherwise:
+6. Keep only if `GATE pass=yes` (computed with that `--threshold`), both digests match,
+   and, when `itch.hpp` changed, gate condition 4 (amended 2026-11-13; see the spec)
+   holds by (i) or (ii):
+   (i) pass (a)'s parser code is identical in the A and B binaries. Compare every
+   function that contains the checksum visitor's (non-prefetching) `parse_binary_file`
+   path: `dispatch<ChecksumVisitor>` and `main` (where `run_pass<ChecksumVisitor>` and
+   its parse loop are inlined; if `nm -C` lists `run_pass<...ChecksumVisitor...>` or
+   `parse_binary_file<...ChecksumVisitor...>` as functions of their own, compare those
+   instead of `main`), ignoring addresses and branch, call and RIP-relative offsets; a
+   missing symbol counts as different:
+   ```bash
+   norm() { objdump -d --no-show-raw-insn --disassemble="$2" "$1" | sed -n '/^[0-9a-f]* <.*>:$/,$p' |
+     sed -E 's/^ *[0-9a-f]+:[[:space:]]*//; s/^[0-9a-f]+ </</; s/[0-9a-f]+ <([^>]*)>/<\1>/g; s/[[:space:]]*#.*$//; s/0x[0-9a-f]+\(%rip\)/RIP/g'; }
+   for s in _ZN7hftcore4itch8dispatchIN12_GLOBAL__N_115ChecksumVisitorEEENS0_11FrameResultEPKhmRT_ main; do
+     a=$(norm cpp/build-prev/hftcore_bench_itch "$s"); b=$(norm cpp/build/hftcore_bench_itch "$s")
+     if [ -n "$a" ] && [ "$a" = "$b" ]; then echo "identical: $s"; else echo "DIFFERS: $s"; fi
+   done
+   ```
+   (ii) If anything differs: a dedicated pass (a) A/B on the frozen code with the next
+   seed, `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --bench-args "--in-ram --prefix-messages 50000000 --passes a --repeat 5" --gate-metric a --pairs N_GATE --seed <next> --cpu 2 --label t<N>-gate-parse[-<item>]`
+   (`--gate-metric a` because the run has no pass (b); its `GATE` line is not used).
+   Condition 4 fails only if its median pass (a) ratio is above 1.03 **and** A is faster
+   (`PAIR ... metric=a` lines with `ratio` above 1) in at least the minimum wins of
+   `N_GATE` pairs (9 of 10).
+   The `REGRESSION` line of `itch_ab.py` is informational only. Otherwise:
    `git revert --no-commit <sha> && git commit -m "revert: drop <candidate> (median speedup X.X%, wins k/n, sign p P)"`.
 7. Add the ledger row (and tuning rows) to this file:
    `docs(plan): record attempt <ID>`.
@@ -1073,8 +1150,31 @@ number):
    with `<T>` this candidate's keep threshold (0.03, or 0.05 for the level handles and the
    windowed index); add `--args-b` for opt-in features.
 5. Full-day digest of `cpp/build` equal to the baseline.
-6. Keep only if `GATE pass=yes` (computed with that `--threshold`), the
-   `REGRESSION` line is ok when `itch.hpp` changed, and both digests match. Otherwise:
+6. Keep only if `GATE pass=yes` (computed with that `--threshold`), both digests match,
+   and, when `itch.hpp` changed, gate condition 4 (amended 2026-11-13; see the spec)
+   holds by (i) or (ii):
+   (i) pass (a)'s parser code is identical in the A and B binaries. Compare every
+   function that contains the checksum visitor's (non-prefetching) `parse_binary_file`
+   path: `dispatch<ChecksumVisitor>` and `main` (where `run_pass<ChecksumVisitor>` and
+   its parse loop are inlined; if `nm -C` lists `run_pass<...ChecksumVisitor...>` or
+   `parse_binary_file<...ChecksumVisitor...>` as functions of their own, compare those
+   instead of `main`), ignoring addresses and branch, call and RIP-relative offsets; a
+   missing symbol counts as different:
+   ```bash
+   norm() { objdump -d --no-show-raw-insn --disassemble="$2" "$1" | sed -n '/^[0-9a-f]* <.*>:$/,$p' |
+     sed -E 's/^ *[0-9a-f]+:[[:space:]]*//; s/^[0-9a-f]+ </</; s/[0-9a-f]+ <([^>]*)>/<\1>/g; s/[[:space:]]*#.*$//; s/0x[0-9a-f]+\(%rip\)/RIP/g'; }
+   for s in _ZN7hftcore4itch8dispatchIN12_GLOBAL__N_115ChecksumVisitorEEENS0_11FrameResultEPKhmRT_ main; do
+     a=$(norm cpp/build-prev/hftcore_bench_itch "$s"); b=$(norm cpp/build/hftcore_bench_itch "$s")
+     if [ -n "$a" ] && [ "$a" = "$b" ]; then echo "identical: $s"; else echo "DIFFERS: $s"; fi
+   done
+   ```
+   (ii) If anything differs: a dedicated pass (a) A/B on the frozen code with the next
+   seed, `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --bench-args "--in-ram --prefix-messages 50000000 --passes a --repeat 5" --gate-metric a --pairs N_GATE --seed <next> --cpu 2 --label t<N>-gate-parse[-<item>]`
+   (`--gate-metric a` because the run has no pass (b); its `GATE` line is not used).
+   Condition 4 fails only if its median pass (a) ratio is above 1.03 **and** A is faster
+   (`PAIR ... metric=a` lines with `ratio` above 1) in at least the minimum wins of
+   `N_GATE` pairs (9 of 10).
+   The `REGRESSION` line of `itch_ab.py` is informational only. Otherwise:
    `git revert --no-commit <sha> && git commit -m "revert: drop <candidate> (median speedup X.X%, wins k/n, sign p P)"`.
 7. Add the ledger row (and tuning rows) to this file:
    `docs(plan): record attempt <ID>`.
@@ -1133,8 +1233,31 @@ number):
    with `<T>` this candidate's keep threshold (0.03, or 0.05 for the level handles and the
    windowed index); add `--args-b` for opt-in features.
 5. Full-day digest of `cpp/build` equal to the baseline.
-6. Keep only if `GATE pass=yes` (computed with that `--threshold`), the
-   `REGRESSION` line is ok when `itch.hpp` changed, and both digests match. Otherwise:
+6. Keep only if `GATE pass=yes` (computed with that `--threshold`), both digests match,
+   and, when `itch.hpp` changed, gate condition 4 (amended 2026-11-13; see the spec)
+   holds by (i) or (ii):
+   (i) pass (a)'s parser code is identical in the A and B binaries. Compare every
+   function that contains the checksum visitor's (non-prefetching) `parse_binary_file`
+   path: `dispatch<ChecksumVisitor>` and `main` (where `run_pass<ChecksumVisitor>` and
+   its parse loop are inlined; if `nm -C` lists `run_pass<...ChecksumVisitor...>` or
+   `parse_binary_file<...ChecksumVisitor...>` as functions of their own, compare those
+   instead of `main`), ignoring addresses and branch, call and RIP-relative offsets; a
+   missing symbol counts as different:
+   ```bash
+   norm() { objdump -d --no-show-raw-insn --disassemble="$2" "$1" | sed -n '/^[0-9a-f]* <.*>:$/,$p' |
+     sed -E 's/^ *[0-9a-f]+:[[:space:]]*//; s/^[0-9a-f]+ </</; s/[0-9a-f]+ <([^>]*)>/<\1>/g; s/[[:space:]]*#.*$//; s/0x[0-9a-f]+\(%rip\)/RIP/g'; }
+   for s in _ZN7hftcore4itch8dispatchIN12_GLOBAL__N_115ChecksumVisitorEEENS0_11FrameResultEPKhmRT_ main; do
+     a=$(norm cpp/build-prev/hftcore_bench_itch "$s"); b=$(norm cpp/build/hftcore_bench_itch "$s")
+     if [ -n "$a" ] && [ "$a" = "$b" ]; then echo "identical: $s"; else echo "DIFFERS: $s"; fi
+   done
+   ```
+   (ii) If anything differs: a dedicated pass (a) A/B on the frozen code with the next
+   seed, `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --bench-args "--in-ram --prefix-messages 50000000 --passes a --repeat 5" --gate-metric a --pairs N_GATE --seed <next> --cpu 2 --label t<N>-gate-parse[-<item>]`
+   (`--gate-metric a` because the run has no pass (b); its `GATE` line is not used).
+   Condition 4 fails only if its median pass (a) ratio is above 1.03 **and** A is faster
+   (`PAIR ... metric=a` lines with `ratio` above 1) in at least the minimum wins of
+   `N_GATE` pairs (9 of 10).
+   The `REGRESSION` line of `itch_ab.py` is informational only. Otherwise:
    `git revert --no-commit <sha> && git commit -m "revert: drop <candidate> (median speedup X.X%, wins k/n, sign p P)"`.
 7. Add the ledger row (and tuning rows) to this file:
    `docs(plan): record attempt <ID>`.
@@ -1212,8 +1335,31 @@ number):
    with `<T>` this candidate's keep threshold (0.03, or 0.05 for the level handles and the
    windowed index); add `--args-b` for opt-in features.
 5. Full-day digest of `cpp/build` equal to the baseline.
-6. Keep only if `GATE pass=yes` (computed with that `--threshold`), the
-   `REGRESSION` line is ok when `itch.hpp` changed, and both digests match. Otherwise:
+6. Keep only if `GATE pass=yes` (computed with that `--threshold`), both digests match,
+   and, when `itch.hpp` changed, gate condition 4 (amended 2026-11-13; see the spec)
+   holds by (i) or (ii):
+   (i) pass (a)'s parser code is identical in the A and B binaries. Compare every
+   function that contains the checksum visitor's (non-prefetching) `parse_binary_file`
+   path: `dispatch<ChecksumVisitor>` and `main` (where `run_pass<ChecksumVisitor>` and
+   its parse loop are inlined; if `nm -C` lists `run_pass<...ChecksumVisitor...>` or
+   `parse_binary_file<...ChecksumVisitor...>` as functions of their own, compare those
+   instead of `main`), ignoring addresses and branch, call and RIP-relative offsets; a
+   missing symbol counts as different:
+   ```bash
+   norm() { objdump -d --no-show-raw-insn --disassemble="$2" "$1" | sed -n '/^[0-9a-f]* <.*>:$/,$p' |
+     sed -E 's/^ *[0-9a-f]+:[[:space:]]*//; s/^[0-9a-f]+ </</; s/[0-9a-f]+ <([^>]*)>/<\1>/g; s/[[:space:]]*#.*$//; s/0x[0-9a-f]+\(%rip\)/RIP/g'; }
+   for s in _ZN7hftcore4itch8dispatchIN12_GLOBAL__N_115ChecksumVisitorEEENS0_11FrameResultEPKhmRT_ main; do
+     a=$(norm cpp/build-prev/hftcore_bench_itch "$s"); b=$(norm cpp/build/hftcore_bench_itch "$s")
+     if [ -n "$a" ] && [ "$a" = "$b" ]; then echo "identical: $s"; else echo "DIFFERS: $s"; fi
+   done
+   ```
+   (ii) If anything differs: a dedicated pass (a) A/B on the frozen code with the next
+   seed, `scripts/itch_ab.py --a cpp/build-prev/hftcore_bench_itch --b cpp/build/hftcore_bench_itch --file "$DAY" --bench-args "--in-ram --prefix-messages 50000000 --passes a --repeat 5" --gate-metric a --pairs N_GATE --seed <next> --cpu 2 --label t<N>-gate-parse[-<item>]`
+   (`--gate-metric a` because the run has no pass (b); its `GATE` line is not used).
+   Condition 4 fails only if its median pass (a) ratio is above 1.03 **and** A is faster
+   (`PAIR ... metric=a` lines with `ratio` above 1) in at least the minimum wins of
+   `N_GATE` pairs (9 of 10).
+   The `REGRESSION` line of `itch_ab.py` is informational only. Otherwise:
    `git revert --no-commit <sha> && git commit -m "revert: drop <candidate> (median speedup X.X%, wins k/n, sign p P)"`.
 7. Add the ledger row (and tuning rows) to this file:
    `docs(plan): record attempt <ID>`.

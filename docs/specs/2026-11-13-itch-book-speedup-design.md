@@ -164,12 +164,34 @@ A candidate is kept only if all five conditions hold:
 3. The result holds on fresh runs after any tuning. Runs used to choose a parameter
    (for example a prefetch distance) are labeled tuning runs and never decide. The
    decision is one new A/B with a new seed on the frozen code.
-4. When `cpp/include/hftcore/itch.hpp` changes, the median pass (a) ratio B/A in the
-   decision run is at most 1.03 (the parser regresses by at most 3%).
+4. When `cpp/include/hftcore/itch.hpp` changes, the parser does not regress
+   (amended 2026-11-13, see below). The condition holds if either
+   (i) pass (a)'s parser code is identical in the A and B bench binaries: the
+   disassembly (`objdump -d --no-show-raw-insn`, addresses and branch, call and
+   RIP-relative offsets ignored) of every function that contains pass (a)'s
+   `parse_binary_file` instantiation, the non-prefetching path of the checksum visitor
+   (today `dispatch<ChecksumVisitor>`, and `main`, into which `run_pass<ChecksumVisitor>`
+   and its parse loop are inlined), is the same; or
+   (ii) a dedicated pass (a) A/B with `N_GATE` pairs, five runs per process
+   (`--passes a --repeat 5`, each process's value the median of its runs) and its own
+   new seed does not show a regression: it fails only if the median pass (a) ratio B/A
+   is above 1.03 **and** A is faster (strictly lower ns per message) in at least the
+   minimum win count of pairs (9 of 10, or 16 of 20).
 5. The full-day book digest equals the baseline digest (and the 50M-message digest
    does too).
 
 A candidate that fails any condition is reverted.
+
+**Amendment, 2026-11-13 (condition 4, after the A/A test).** As registered, condition 4
+compared the median pass (a) ratio of the decision run with 1.03. The A/A test and
+the other two runs of Task 4 compared identical binaries and gave pass (a) median
+ratios of 1.136 (`t4-aa`), 1.109 (`t4-thp-tunable`) and 1.045 (`t4-ablation`): one
+pass (a) run (about 0.5 s) varies by more than the limit, so the condition would
+reject even a change that leaves the parser untouched. It was replaced by the
+two-way check above on 2026-11-13, from that A/A data, before any candidate was coded
+or gated (the only candidate-related measurement so far was Task 4's zero-code
+huge-page tunable test, which does not involve condition 4). From then on, the `REGRESSION` line that `scripts/itch_ab.py` prints is
+informational only and decides nothing.
 
 ### Attempt ledger
 
@@ -177,7 +199,7 @@ A candidate that fails any condition is reverted.
   then reverted in its own commit whose message carries the numbers (median speedup,
   wins, sign p), so the code stays in the history.
 - The plan file keeps an attempt ledger table: attempt id, task, candidate, commits,
-  gate label and seed, pairs, median speedup and its IQR, wins, sign p, pass (a) ratio,
+  gate label and seed, pairs, median speedup and its IQR, wins, sign p, the pass (a) check,
   50M and full-day digest checks, decision. Tuning runs are listed as tuning rows.
 - A candidate that is not attempted is listed as "not attempted" with its reason
   (a trigger that did not fire, or a measured bound that puts its effect below the
