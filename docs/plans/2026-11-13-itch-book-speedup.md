@@ -178,6 +178,8 @@ seed is 4.
 Seeds used by Task 5: 4 (`t5-tune-8-3`), 5 (`t5-tune-16-6`), 6 (`t5-tune-32-12`), 7
 (`t5-gate`), 8 (`t5-gate-parse`). The next seed is 9.
 
+Seeds used by Task 6: 9 (`t6-gate`; no tuning runs). The next seed is 10.
+
 ## Measurement record
 
 Filled in by Tasks 1, 4 and 11 (hashes, counters and timings only).
@@ -266,6 +268,7 @@ pass (a) A/B's median ratio with A's wins and its label and seed; "n/a" when
 | A5-t2 | 5 | Tuning: lookahead prefetch at distances {16, 6} (the designed pair) | `50abb7e` | `t5-tune-16-6` (5) | 10 | +2.75% | 0.10% to 8.51% | 7/10 | 0.172 | 0.930 (informational) | `aded838d21e4a24d` (equal) | n/a | tuning only: not chosen |
 | A5-t3 | 5 | Tuning: lookahead prefetch at distances {32, 12} (scratch build; the same code as `80a2e53`) | `50abb7e` variant | `t5-tune-32-12` (6) | 10 | +5.02% | -3.59% to 10.57% | 7/10 | 0.172 | 0.938 (informational) | n/a (tuning) | n/a | tuning only: chosen (best median) |
 | A5 | 5 | Lookahead prefetch: map slots 32 frames ahead, pool entry or side entry and best level 12 ahead; pass (c2), pass (d) hooks | `50abb7e`, `80a2e53`; revert `a36b563` | `t5-gate` (7) | 10 | +2.14% | -0.42% to 8.79% | 7/10 | 0.172 | 0.955, A faster 4/10 (`t5-gate-parse`, 8): holds | `aded838d21e4a24d` (equal) | `d8f7171558e11bfb` (equal) | **reverted**: speedup below 3% and 7 < 9 wins. Noisy session: pass (b) 242-331 ns per message, most pairs calib-flagged, `calib_ns` up to 1.7 in `t5-gate-parse` |
+| A6 | 6 | Stable level handles: pooled 32-B level nodes with a free list, an 8-B sorted {price, node} index per side (scan 8 from the back, then binary search), `Order.level` | `8bb1a97`; revert `5dfe33a` | `t6-gate` (9) | 10 | +12.99% | 10.08% to 18.02% | 8/10 | 0.0547 | n/a (`itch.hpp` unchanged; informational pass (a) median ratio 0.884) | `aded838d21e4a24d` (equal) | `d8f7171558e11bfb` (equal) | **reverted**: speedup above the 5% threshold but 8 < 9 wins (failed only on the win count; pairs 5 and 8 lost, ratios 1.025 and 1.087). A pass (b) median 191.5 ns, B 165.2 ns; 9 of 10 pairs calib-flagged |
 
 ---
 
