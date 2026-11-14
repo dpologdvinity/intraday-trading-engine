@@ -190,8 +190,9 @@ pass (a) run (about 0.5 s) varies by more than the limit, so the condition would
 reject even a change that leaves the parser untouched. It was replaced by the
 two-way check above on 2026-11-13, from that A/A data, before any candidate was coded
 or gated (the only candidate-related measurement so far was Task 4's zero-code
-huge-page tunable test, which does not involve condition 4). From then on, the `REGRESSION` line that `scripts/itch_ab.py` prints is
-informational only and decides nothing.
+huge-page tunable test, which does not involve condition 4). From then on, the
+`REGRESSION` line that `scripts/itch_ab.py` prints is informational only and decides
+nothing.
 
 ### Attempt ledger
 
