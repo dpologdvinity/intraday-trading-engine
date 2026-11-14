@@ -2,8 +2,9 @@
 // full executes, replace semantics, rejections that leave the book unchanged, probe
 // chain handling in the open-addressing map, and a seeded randomized run checked after
 // every operation by validate() and at the end against an independent std::map model,
-// plus a deep-book run (hundreds of levels per side, refs across the whole 64-bit range)
-// and adversarial ref sets for the map (one home slot, high-bit-only, consecutive).
+// plus a deep-book run (hundreds of levels per side, refs across the whole 64-bit range),
+// adversarial ref sets for the map (one home slot, high-bit-only, consecutive), the
+// map hash's 16-slot runs for consecutive refs and OrderMap::validate().
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
@@ -15,7 +16,6 @@
 #include <utility>
 #include <vector>
 
-#include "hftcore/id_set.hpp"
 #include "hftcore/order_book.hpp"
 
 using namespace hftcore;
@@ -31,6 +31,7 @@ TEST_CASE("OrderMap rounds slots up to a power of two and starts empty", "[order
   CHECK(m.slots() == 128);
   CHECK(m.size() == 0);
   CHECK(m.find(5) == OrderMap::kNone);
+  CHECK(m.validate() == "");
   CHECK(OrderMap(1).slots() == 4);
 }
 
@@ -55,11 +56,41 @@ namespace {
 std::vector<std::uint64_t> colliding_refs(std::size_t slots, std::size_t slot, std::size_t n) {
   std::vector<std::uint64_t> refs;
   for (std::uint64_t r = 1; refs.size() < n; ++r) {
-    if ((detail::mix(r) & (slots - 1)) == slot) refs.push_back(r);
+    if (OrderMap::home_slot(r, slots - 1) == slot) refs.push_back(r);
   }
   return refs;
 }
 }  // namespace
+
+TEST_CASE("OrderMap puts 16 consecutive aligned refs in one 16-slot run", "[order_map]") {
+  // home_slot hashes ref >> 4 to pick an aligned run of 16 slots and keeps ref & 15 as the
+  // offset, so refs 16k..16k+15 fill one run and an empty map stores each in its home.
+  constexpr std::uint64_t kTop = ~std::uint64_t{15};  // the last aligned group of 2^64
+  for (const std::size_t slots : {std::size_t{64}, std::size_t{1} << 16, std::size_t{1} << 22}) {
+    const std::size_t mask = slots - 1;
+    for (const std::uint64_t base : {std::uint64_t{0}, std::uint64_t{16}, std::uint64_t{329176400},
+                                     std::uint64_t{1} << 40, kTop}) {
+      INFO("slots " << slots << " base " << base);
+      const std::size_t first = OrderMap::home_slot(base, mask);
+      CHECK(first % 16 == 0);
+      OrderMap m(slots);
+      for (std::uint64_t i = 0; i < 16; ++i) {
+        CHECK(OrderMap::home_slot(base + i, mask) == first + i);
+        REQUIRE(m.insert(base + i, static_cast<std::uint32_t>(i)));
+      }
+      REQUIRE(m.slots() == slots);  // 16 entries need no growth from 64 slots on
+      for (std::uint64_t i = 0; i < 16; ++i) CHECK(m.find(base + i) == i);
+      CHECK(m.validate() == "");
+    }
+  }
+  // Below 16 slots the run is the whole table: the home is ref & mask.
+  for (std::uint64_t r = 0; r < 64; ++r) CHECK(OrderMap::home_slot(r, 3) == (r & 3));
+  // Different groups do not all share a run (the hash spreads ref >> 4).
+  std::vector<std::size_t> runs;
+  for (std::uint64_t g = 0; g < 64; ++g) runs.push_back(OrderMap::home_slot(g << 4, 4095) >> 4);
+  std::sort(runs.begin(), runs.end());
+  CHECK(std::unique(runs.begin(), runs.end()) - runs.begin() > 32);
+}
 
 TEST_CASE("OrderMap keeps every ref findable when erasing from a collision chain", "[order_map]") {
   // 8 refs on one home slot of a 64-slot map (capacity 32, so no growth) plus 2 refs on
@@ -75,8 +106,10 @@ TEST_CASE("OrderMap keeps every ref findable when erasing from a collision chain
       REQUIRE(m.insert(all[i], static_cast<std::uint32_t>(i)));
     }
     REQUIRE(m.slots() == 64);
+    CHECK(m.validate() == "");
     REQUIRE(m.erase(all[victim]));
     CHECK(m.size() == all.size() - 1);
+    CHECK(m.validate() == "");
     for (std::size_t i = 0; i < all.size(); ++i) {
       CHECK(m.find(all[i]) == (i == victim ? OrderMap::kNone : static_cast<std::uint32_t>(i)));
     }
@@ -95,13 +128,16 @@ TEST_CASE("OrderMap backward shift handles a chain that wraps past the last slot
   for (std::size_t i = 0; i < refs.size(); ++i) {
     REQUIRE(m.insert(refs[i], static_cast<std::uint32_t>(i)));
   }
+  CHECK(m.validate() == "");
   REQUIRE(m.erase(refs[0]));
   for (std::size_t i = 1; i < refs.size(); ++i) {
     CHECK(m.find(refs[i]) == static_cast<std::uint32_t>(i));
   }
+  CHECK(m.validate() == "");
   REQUIRE(m.erase(refs[2]));
   CHECK(m.find(refs[1]) == 1);
   CHECK(m.find(refs[3]) == 3);
+  CHECK(m.validate() == "");
 }
 
 TEST_CASE("OrderMap doubles at size + 1 > slots / 2 and keeps every ref", "[order_map]") {
@@ -118,6 +154,7 @@ TEST_CASE("OrderMap doubles at size + 1 > slots / 2 and keeps every ref", "[orde
   for (std::uint64_t r = 0; r < 8; ++r) CHECK(m.find(r * 1000 + 1) == r);
   CHECK(m.find(99999) == 8);
   for (std::uint64_t r = 9; r < 5000; ++r) CHECK(m.find(r * 7919 + 3) == r);
+  CHECK(m.validate() == "");
 }
 
 TEST_CASE("OrderMap survives adversarial ref sets: one home slot, high bits only, consecutive",
@@ -133,6 +170,7 @@ TEST_CASE("OrderMap survives adversarial ref sets: one home slot, high bits only
       REQUIRE(m.size() == i + 1);
     }
     REQUIRE(m.slots() == kSlots);  // 4,096 <= 2^15: no growth
+    CHECK(m.validate() == "");
     std::vector<std::size_t> order(kN);
     for (std::size_t i = 0; i < kN; ++i) order[i] = i;
     std::mt19937_64 rng(4096);
@@ -147,6 +185,7 @@ TEST_CASE("OrderMap survives adversarial ref sets: one home slot, high bits only
           REQUIRE(m.find(refs[i]) == (erased[i] ? OrderMap::kNone : static_cast<std::uint32_t>(i)));
         }
       }
+      if ((step + 1) % 1024 == 0) REQUIRE(m.validate() == "");
     }
     CHECK(m.size() == 0);
   }
@@ -165,7 +204,9 @@ TEST_CASE("OrderMap survives adversarial ref sets: one home slot, high bits only
     }
     CHECK(m.find(0) == OrderMap::kNone);
     CHECK(m.find((kN + 1) << 32) == OrderMap::kNone);
+    CHECK(m.validate() == "");
     for (std::uint64_t k = 1; k <= kN; ++k) REQUIRE(m.erase(k << 32));
+    CHECK(m.validate() == "");
     CHECK(m.size() == 0);
   }
 
@@ -179,6 +220,7 @@ TEST_CASE("OrderMap survives adversarial ref sets: one home slot, high bits only
     REQUIRE(m.size() == kN);
     for (std::uint64_t r = 1; r <= kN; r += 2) REQUIRE(m.erase(r));
     CHECK(m.size() == kN / 2);
+    CHECK(m.validate() == "");
     for (std::uint64_t r = 1; r <= kN; ++r) {
       REQUIRE(m.find(r) == (r % 2 == 0 ? static_cast<std::uint32_t>(r) : OrderMap::kNone));
     }
@@ -192,6 +234,7 @@ TEST_CASE("OrderMap survives adversarial ref sets: one home slot, high bits only
     }
     CHECK(m.find(0) == OrderMap::kNone);
     CHECK(m.find(kN + 1) == OrderMap::kNone);
+    CHECK(m.validate() == "");
   }
 }
 
