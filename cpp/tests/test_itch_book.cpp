@@ -1,14 +1,10 @@
 // Unit tests for the ITCH feed handler: stock directory and trading state, the symbol
 // filter, prints and cross prices, the book effect of every message, the data-quality
-// counters, chunked feeding (random chunk sizes must give the same books and stats as
-// one whole feed) and the lookahead prefetch hooks (no effect on books, stats or
-// counters; no read past a body). Messages are synthetic; no real exchange data is used.
+// counters, and chunked feeding (random chunk sizes must give the same books and
+// stats as one whole feed). Messages are synthetic; no real exchange data is used.
 #include <catch2/catch_test_macros.hpp>
-#include <algorithm>
 #include <cstdint>
-#include <memory>
 #include <random>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -168,56 +164,6 @@ bool same_stats(const ItchStats& a, const ItchStats& b) {
          a.invalid == b.invalid && a.crossed == b.crossed && a.filtered == b.filtered &&
          a.live_orders == b.live_orders && a.peak_live_orders == b.peak_live_orders &&
          a.levels == b.levels && a.peak_levels == b.peak_levels;
-}
-
-// A busy synthetic stream over three stocks, with every order message type and some
-// bad refs, ending with the end-of-session marker and trailing bytes.
-Bytes random_stream() {
-  std::mt19937 rng(12345);
-  Bytes stream;
-  stream.append(system_event());
-  for (std::uint16_t loc = 1; loc <= 3; ++loc) {
-    stream.append(directory(loc, std::string("S") + std::to_string(loc)));
-    stream.append(action(loc, std::string("S") + std::to_string(loc), 'T'));
-  }
-  std::vector<std::uint64_t> live;
-  std::uint64_t next_ref = 1;
-  for (int i = 0; i < 3000; ++i) {
-    const auto loc = static_cast<std::uint16_t>(1 + rng() % 3);
-    const std::uint32_t price = 1000 + rng() % 20;
-    switch (rng() % 8) {
-      case 0:
-      case 1:
-      case 2:
-        live.push_back(next_ref);
-        stream.append(add(loc, next_ref++, rng() % 2 ? 'B' : 'S', 1 + rng() % 200, price));
-        break;
-      case 3:
-        if (!live.empty()) stream.append(executed(loc, live[rng() % live.size()], 1 + rng() % 150));
-        break;
-      case 4:
-        if (!live.empty()) stream.append(cancel(loc, live[rng() % live.size()], 1 + rng() % 150));
-        break;
-      case 5:
-        if (!live.empty()) stream.append(remove(loc, live[rng() % live.size()]));
-        break;
-      case 6:
-        if (!live.empty()) {
-          live.push_back(next_ref);
-          stream.append(replace(loc, live[rng() % live.size()], next_ref++, 1 + rng() % 200,
-                                price));
-        }
-        break;
-      default:
-        stream.append(trade(loc, 1 + rng() % 50, price));
-        stream.append(cross(loc, 1 + rng() % 500, price, rng() % 2 ? 'O' : 'C'));
-        stream.append(broken(loc));
-        stream.append(executed(loc, 999999, 1));  // unknown ref
-        break;
-    }
-  }
-  stream.u16(0).append(Bytes{}.ch('x').ch('y').ch('z'));  // end of session + trailing bytes
-  return stream;
 }
 
 }  // namespace
@@ -492,7 +438,53 @@ TEST_CASE("feeding one byte at a time equals feeding the whole stream", "[itch_b
 }
 
 TEST_CASE("random chunk sizes give the same books and stats as one whole feed", "[itch_book]") {
-  const Bytes stream = random_stream();
+  // A busy synthetic stream over three stocks, with every order message type and some
+  // bad refs, ending with the end-of-session marker and trailing bytes.
+  std::mt19937 rng(12345);
+  Bytes stream;
+  stream.append(system_event());
+  for (std::uint16_t loc = 1; loc <= 3; ++loc) {
+    stream.append(directory(loc, std::string("S") + std::to_string(loc)));
+    stream.append(action(loc, std::string("S") + std::to_string(loc), 'T'));
+  }
+  std::vector<std::uint64_t> live;
+  std::uint64_t next_ref = 1;
+  for (int i = 0; i < 3000; ++i) {
+    const auto loc = static_cast<std::uint16_t>(1 + rng() % 3);
+    const std::uint32_t price = 1000 + rng() % 20;
+    switch (rng() % 8) {
+      case 0:
+      case 1:
+      case 2:
+        live.push_back(next_ref);
+        stream.append(add(loc, next_ref++, rng() % 2 ? 'B' : 'S', 1 + rng() % 200, price));
+        break;
+      case 3:
+        if (!live.empty()) stream.append(executed(loc, live[rng() % live.size()], 1 + rng() % 150));
+        break;
+      case 4:
+        if (!live.empty()) stream.append(cancel(loc, live[rng() % live.size()], 1 + rng() % 150));
+        break;
+      case 5:
+        if (!live.empty()) stream.append(remove(loc, live[rng() % live.size()]));
+        break;
+      case 6:
+        if (!live.empty()) {
+          live.push_back(next_ref);
+          stream.append(replace(loc, live[rng() % live.size()], next_ref++, 1 + rng() % 200,
+                                price));
+        }
+        break;
+      default:
+        stream.append(trade(loc, 1 + rng() % 50, price));
+        stream.append(cross(loc, 1 + rng() % 500, price, rng() % 2 ? 'O' : 'C'));
+        stream.append(broken(loc));
+        stream.append(executed(loc, 999999, 1));  // unknown ref
+        break;
+    }
+  }
+  stream.u16(0).append(Bytes{}.ch('x').ch('y').ch('z'));  // end of session + trailing bytes
+
   ItchBookBuilder whole;
   feed_all(whole, stream.v);
   whole.finish();
@@ -624,169 +616,4 @@ TEST_CASE("unknown and malformed frames are skipped and counted", "[itch_book]")
   CHECK(s.read.unknown_types == 1);
   CHECK(s.read.malformed == 1);
   CHECK(b.stock(kAapl).symbol == "AAPL");
-}
-
-// --- lookahead prefetch hooks ----------------------------------------------------------
-
-static_assert(itch::PrefetchingVisitor<ItchBookBuilder>);
-
-namespace {
-
-// One whole frame of a stream: its offset and its size, length prefix included.
-struct FrameAt {
-  std::size_t at, size;
-};
-
-// The whole frames of `bytes` up to (not including) the end-of-session marker.
-std::vector<FrameAt> whole_frames(const std::vector<std::uint8_t>& bytes) {
-  std::vector<FrameAt> out;
-  std::size_t pos = 0;
-  while (bytes.size() - pos >= 2) {
-    const std::size_t length = itch::load_be16(bytes.data() + pos);
-    if (length == 0 || bytes.size() - pos - 2 < length) break;
-    out.push_back({pos, 2 + length});
-    pos += 2 + length;
-  }
-  return out;
-}
-
-#if HFTCORE_BOOK_STATS
-bool same_hist(const Log2Histogram& a, const Log2Histogram& b) {
-  return a.count == b.count && a.sum == b.sum && a.max == b.max && a.buckets == b.buckets;
-}
-
-// Every counter of the book and its map.
-bool same_book_stats(const BookStats& a, const BookStats& b) {
-  return same_hist(a.level_search_insert, b.level_search_insert) &&
-         same_hist(a.level_search_erase, b.level_search_erase) &&
-         same_hist(a.level_search_reduce, b.level_search_reduce) &&
-         same_hist(a.level_insert_from_back, b.level_insert_from_back) &&
-         same_hist(a.level_erase_from_back, b.level_erase_from_back) &&
-         same_hist(a.level_memmove_bytes, b.level_memmove_bytes) &&
-         same_hist(a.map_probe_find, b.map_probe_find) &&
-         same_hist(a.map_probe_insert, b.map_probe_insert) &&
-         same_hist(a.map_probe_erase, b.map_probe_erase) &&
-         same_hist(a.map_shift_erase, b.map_shift_erase) &&
-         same_hist(a.ref_age_find, b.ref_age_find) &&
-         same_hist(a.free_reuse_age, b.free_reuse_age) &&
-         a.map_grow.grows == b.map_grow.grows &&
-         a.map_grow.slots_rehashed == b.map_grow.slots_rehashed &&
-         a.pool_growth.appended == b.pool_growth.appended &&
-         a.pool_growth.reallocations == b.pool_growth.reallocations &&
-         a.pool_growth.bytes_copied == b.pool_growth.bytes_copied;
-}
-#endif
-
-}  // namespace
-
-TEST_CASE("prefetch hooks on frames ahead leave books, stocks, stats and counters unchanged",
-          "[itch_book]") {
-  const Bytes stream = random_stream();
-  const std::vector<FrameAt> frames = whole_frames(stream.v);
-  REQUIRE(frames.size() > 1000);
-  ItchBookBuilder plain, hooked;
-  for (std::size_t i = 0; i < frames.size(); ++i) {
-    // Both hooks on this frame and every frame up to kPrefetchFar ahead (the farthest the
-    // parse calls them).
-    for (std::size_t j = i; j < std::min(frames.size(), i + itch::kPrefetchFar + 1); ++j) {
-      const std::uint8_t* body = stream.v.data() + frames[j].at + 2;
-      hooked.prefetch_far(body, frames[j].size - 2);
-      hooked.prefetch_near(body, frames[j].size - 2);
-    }
-    // One whole frame per feed: parse_binary_file has no frame ahead and calls no hook.
-    const std::span<const std::uint8_t> one(stream.v.data() + frames[i].at, frames[i].size);
-    plain.feed(one);
-    hooked.feed(one);
-  }
-  const std::size_t end = frames.back().at + frames.back().size;
-  const std::span<const std::uint8_t> rest(stream.v.data() + end, stream.v.size() - end);
-  plain.feed(rest);
-  hooked.feed(rest);
-  plain.finish();
-  hooked.finish();
-  ItchBookBuilder whole;  // one feed: parse_binary_file calls the hooks itself
-  feed_all(whole, stream.v);
-  whole.finish();
-
-  REQUIRE(plain.stats().read.end_of_session);
-  REQUIRE(plain.stats().live_orders > 0);
-  for (const ItchBookBuilder* b : {&hooked, &whole}) {
-#if HFTCORE_BOOK_STATS
-    // First: validate() below counts its own finds.
-    CHECK(same_book_stats(b->book().book_stats(), plain.book().book_stats()));
-#endif
-    CHECK(all_depth(b->book()) == all_depth(plain.book()));
-    CHECK(same_stats(b->stats(), plain.stats()));
-    for (std::uint16_t loc = 0; loc <= 4; ++loc) CHECK(same_stock(b->stock(loc), plain.stock(loc)));
-    CHECK(b->book().validate().empty());
-  }
-#if HFTCORE_BOOK_STATS
-  CHECK(plain.book().book_stats().map_probe_find.count > 0);
-#endif
-}
-
-TEST_CASE("prefetch hooks read only their body and change nothing for any body", "[itch_book]") {
-  ItchBookBuilder b;
-  feed_all(b, concat({directory(kAapl, "AAPL"), directory(kMsft, "MSFT"),
-                      add(kAapl, 1, 'B', 100, 1000), add(kAapl, 2, 'B', 100, 990)}));
-  const auto depth_before = all_depth(b.book());
-  const ItchStats stats_before = b.stats();
-#if HFTCORE_BOOK_STATS
-  const BookStats counters_before = b.book().book_stats();
-#endif
-  // Order messages on live, unknown and empty-side stocks and refs, and messages the hooks
-  // ignore; each also cut to every shorter length (malformed) and given an extra byte.
-  const Bytes framed[] = {
-      add(kAapl, 3, 'S', 100, 1010),  // empty side
-      add(kAapl, 4, 'B', 100, 980),   // side with levels
-      add(kMsft, 5, 'B', 100, 980),   // stock with no orders
-      add(kAapl, 6, 'Q', 100, 980),   // unknown side
-      add_attributed(kAapl, 7, 'S', 10, 1020),
-      executed(kAapl, 1, 10),
-      executed(kAapl, 77, 10),  // unknown ref
-      executed_price(kAapl, 2, 10, 'Y', 990),
-      cancel(kAapl, 1, 5),
-      remove(kAapl, 2),
-      remove(kMsft, 1234567),
-      replace(kAapl, 1, 8, 50, 1000),
-      replace(kAapl, 99, 9, 50, 1000),
-      trade(kAapl, 10, 1000),
-      cross(kAapl, 10, 1000, 'O'),
-      broken(kAapl),
-      system_event(),
-  };
-  for (const Bytes& f : framed) {
-    const std::vector<std::uint8_t> body(f.v.begin() + 2, f.v.end());
-    for (std::size_t n = 1; n <= body.size() + 1; ++n) {
-      // Exactly n bytes on the heap, so ASan reports any read past them.
-      auto exact = std::make_unique<std::uint8_t[]>(n);
-      std::copy_n(body.begin(), std::min(n, body.size()), exact.get());
-      b.prefetch_far(exact.get(), n);
-      b.prefetch_near(exact.get(), n);
-    }
-  }
-#if HFTCORE_BOOK_STATS
-  CHECK(same_book_stats(b.book().book_stats(), counters_before));
-#endif
-  CHECK(all_depth(b.book()) == depth_before);
-  CHECK(same_stats(b.stats(), stats_before));
-  CHECK(b.book().validate().empty());
-}
-
-TEST_CASE("a random stream fed one byte at a time equals one whole feed", "[itch_book]") {
-  // The whole feed runs the hooks inside parse_binary_file; byte feeding never has a
-  // frame ahead.
-  const Bytes stream = random_stream();
-  ItchBookBuilder whole, slow;
-  feed_all(whole, stream.v);
-  for (std::uint8_t byte : stream.v) slow.feed(std::span<const std::uint8_t>(&byte, 1));
-  whole.finish();
-  slow.finish();
-#if HFTCORE_BOOK_STATS
-  CHECK(same_book_stats(whole.book().book_stats(), slow.book().book_stats()));
-#endif
-  CHECK(all_depth(whole.book()) == all_depth(slow.book()));
-  CHECK(same_stats(whole.stats(), slow.stats()));
-  for (std::uint16_t loc = 0; loc <= 4; ++loc) CHECK(same_stock(whole.stock(loc), slow.stock(loc)));
-  CHECK(slow.book().validate().empty());
 }

@@ -5,13 +5,9 @@
 //   (d) parse plus only the book's order map and pool work (MapPoolVisitor: the real
 //       OrderMap, 32-B pool entries, no price levels, FIFO links, prints or symbol filter);
 //   (c) per-message latency of one dispatch() call into the builder, timed with rdtscp
-//       and recorded in a log-linear histogram (no per-message samples are kept);
-//   (c2) the same with the builder's lookahead prefetch hooks (itch::Lookahead: frames
-//       itch::kPrefetchFar and kPrefetchNear ahead) issued before each timed region.
+//       and recorded in a log-linear histogram (no per-message samples are kept).
 // Passes (a), (b) and (d) repeat (--repeat N, default 3) and report each run and the
-// median; passes (c) and (c2) run once. Passes (b) and (d) parse with the prefetch hooks
-// (their visitors define them); pass (a) does not. Output is aggregates only: no
-// per-order or per-stock data.
+// median; pass (c) runs once. Output is aggregates only: no per-order or per-stock data.
 // Attribution: (b) - (d) is the price levels, FIFO links and the feed handler; (d) - (a)
 // is the map and pool, slightly understated because (a) also folds every decoded field
 // into its checksum and (d) does not.
@@ -34,15 +30,13 @@
 //                           [--digest] [--digest-every N] [--cg-start N --cg-count M]
 //   hftcore_bench_itch --mem-probe
 //
-// --passes picks a subset of a,b,d,c,c2 (or none); passes always run in the order a, b, d,
-// c, c2.
+// --passes picks a subset of a,b,d,c (or none); passes always run in the order a, b, d, c.
 // --prefix-messages N uses only the first N frames (the end-of-session marker counts as a
 // frame). --in-ram copies that span into anonymous memory first, so no pass touches the
 // file mapping or the pager. Every walk over the mapping (frame count, prefix cut, digest)
 // uses the same windowed pager as the passes, so the resident file pages stay at about
 // one window. Besides the human-readable lines, the bench prints machine lines: BENCH
-// (the input), RESULT (one per run of a timed pass, and per type for passes (c) and (c2)),
-// SELFCHECK (c_matches_b and validate cover pass (c2) as well)
+// (the input), RESULT (one per run of a timed pass, and per type for pass (c)), SELFCHECK
 // and, with --digest, DIGEST: an untimed FNV-1a hash of every counter, stock and FIFO
 // queue, read through the builder's public API at every --digest-every frames (default
 // 10,000,000) and at the end. --cg-start N --cg-count M wrap the M frames after the first N
@@ -560,8 +554,7 @@ void print_median(std::uint64_t messages, const std::vector<PassResult>& runs) {
 // The book's order map and pool work with no price levels, FIFO links, prints or symbol
 // filter: the real OrderMap (so map changes reach this pass too), 32-B pool entries laid
 // out like OrderBook::Order with a LIFO free list, and the book's accept and reject rules,
-// so its live and peak live counts must equal the book's. It has the book's map and pool
-// prefetch hooks, so the parse prefetches for it as it does for the builder.
+// so its live and peak live counts must equal the book's.
 class MapPoolVisitor {
  public:
   void operator()(const itch::AddOrder& m) {
@@ -586,51 +579,11 @@ class MapPoolVisitor {
     insert(m.new_ref, locate, side, m.shares, m.price);
   }
 
-  // The builder's prefetch hooks without the levels: far, the map slots of the frame's
-  // refs; near, the pool entry of the order an E, C, X, D or U names.
-  void prefetch_far(const std::uint8_t* body, std::size_t length) const {
-    const char type = static_cast<char>(body[0]);
-    if (length != itch::message_length(type)) return;
-    switch (type) {
-      case 'U':
-        map_.prefetch(itch::load_be64(body + kRefAt + 8));
-        [[fallthrough]];
-      case 'A':
-      case 'F':
-      case 'E':
-      case 'C':
-      case 'X':
-      case 'D':
-        map_.prefetch(itch::load_be64(body + kRefAt));
-        break;
-      default:
-        break;
-    }
-  }
-  void prefetch_near(const std::uint8_t* body, std::size_t length) const {
-    const char type = static_cast<char>(body[0]);
-    if (length != itch::message_length(type)) return;
-    switch (type) {
-      case 'E':
-      case 'C':
-      case 'X':
-      case 'D':
-      case 'U': {
-        const std::uint32_t index = map_.peek(itch::load_be64(body + kRefAt));
-        if (index != kNone) __builtin_prefetch(pool_.data() + index);
-        break;
-      }
-      default:
-        break;
-    }
-  }
-
   std::size_t live() const { return live_; }
   std::size_t peak_live() const { return peak_live_; }
 
  private:
   static constexpr std::uint32_t kNone = OrderMap::kNone;
-  static constexpr std::size_t kRefAt = 11;  // offset of the ref in an order message body
   struct Entry {  // the layout of OrderBook::Order
     std::uint64_t ref;
     std::uint32_t shares;
@@ -707,149 +660,17 @@ void print_result(char pass, std::size_t run, std::uint64_t messages, const Pass
               r.timed.major, r.timed.minor, calib, anon_huge_kib(), input);
 }
 
-// Machine line for one row of pass (c) or (c2).
-void print_latency_result(const char* pass, const char* type, const Histogram& h,
-                          double ns_per_tick, double overhead_ns, double calib,
-                          unsigned long long huge, const char* input) {
-  std::printf("RESULT pass=%s run=1 type=%s n=%llu mean_ns=%.1f p50_ns=%.1f p99_ns=%.1f "
+// Machine line for one row of pass (c).
+void print_latency_result(const char* type, const Histogram& h, double ns_per_tick,
+                          double overhead_ns, double calib, unsigned long long huge,
+                          const char* input) {
+  std::printf("RESULT pass=c run=1 type=%s n=%llu mean_ns=%.1f p50_ns=%.1f p99_ns=%.1f "
               "p999_ns=%.1f max_ns=%.1f overhead_ns=%.1f calib_ns=%.4f anon_huge_kib=%llu "
               "input=%s\n",
-              pass, type, static_cast<ull>(h.count()), h.mean() * ns_per_tick,
+              type, static_cast<ull>(h.count()), h.mean() * ns_per_tick,
               h.percentile(50) * ns_per_tick, h.percentile(99) * ns_per_tick,
               h.percentile(99.9) * ns_per_tick, static_cast<double>(h.max()) * ns_per_tick,
               overhead_ns, calib, huge, input);
-}
-
-// Outcome of one hand-driven latency walk: the builder's counters and validate() verdict.
-struct LatencyRun {
-  ItchStats stats;
-  std::string verdict;
-};
-
-// Pass (c), or with Prefetch pass (c2): walks the frames by hand and times each dispatch()
-// into a fresh builder. Pass (c2) first calls the builder's prefetch hooks for the frames
-// itch::kPrefetchFar and kPrefetchNear ahead (itch::Lookahead, as parse_binary_file
-// does), outside the timed region.
-template <bool Prefetch>
-LatencyRun run_latency(const Mapping& input, bool paged, double& peak_anon,
-                       const char* input_name) {
-  const char* pass = Prefetch ? "c2" : "c";
-  const double ticks_per_ns = calibrate_ticks_per_ns();
-  const std::uint64_t overhead = calibrate_overhead_ticks();
-  const double ns_per_tick = 1.0 / ticks_per_ns;
-  if (Prefetch) {
-    std::printf("\n(c2) per-message latency with prefetch: one dispatch() call into the builder, "
-                "after its hooks for the frames %zu and %zu ahead (outside the timed region)\n",
-                itch::kPrefetchFar, itch::kPrefetchNear);
-  } else {
-    std::printf("\n(c) per-message latency: one dispatch() call into the builder\n");
-  }
-  std::printf("  timer: %s, %.4f ticks/ns (%.3f GHz), overhead %llu ticks = %.1f ns "
-              "(median of 1,000,000 empty regions, subtracted, clamped at 0)\n",
-              kTsc ? "rdtscp after lfence" : "steady_clock", ticks_per_ns, ticks_per_ns,
-              static_cast<ull>(overhead), static_cast<double>(overhead) * ns_per_tick);
-  std::printf("  histogram: log-linear, %zu buckets per power of two; percentiles are bucket "
-              "midpoints, within 0.8%% of the recorded value (max is exact); the mean is "
-              "exact\n",
-              Histogram::kSub);
-
-  auto latency = std::make_unique<Latency>();
-  std::array<Histogram*, 256> route{};
-  for (std::size_t i = 0; i < Latency::kTypes.size(); ++i) {
-    route[static_cast<unsigned char>(Latency::kTypes[i])] = &latency->by_type[i];
-  }
-  auto builder = std::make_unique<ItchBookBuilder>();
-  itch::ReadStats& rs = builder->read_stats();
-  Pager pager(input, paged);
-  // Pass (c2)'s hooks see the same frames the walk dispatches (the lookahead stays within
-  // kPrefetchFar frames of the walk, far inside the kLead bytes paged in ahead; the first
-  // window is paged in before the lookahead reads its first frames).
-  pager.prepare(0, kWindow);
-  itch::Lookahead ahead({input.data, input.size});
-  std::size_t frame = 0;
-  const double calib = calib_ns();
-  const Faults pass_faults0 = faults_now();
-  volatile std::uint8_t body_sink = 0;
-  unsigned cpu_begin = 0, cpu_end = 0, last_cpu = ~0u;
-  std::uint64_t cpu_changes = 0;
-  std::size_t pos = 0;
-  while (pos + 2 <= input.size && !rs.end_of_session) {
-    if (pos + kLead > pager.touched() && pager.touched() < input.size) {
-      pager.prepare(pos, kWindow);  // page-in between messages, never inside a timed region
-      pager.release_before(pos);
-      peak_anon = std::max(peak_anon, rss_anon_mib());
-    }
-    const std::size_t length = itch::load_be16(input.data + pos);
-    if (length == 0) {
-      rs.end_of_session = true;
-      pos += 2;
-      rs.trailing_bytes += input.size - pos;
-      pos = input.size;
-      break;
-    }
-    if (input.size - pos - 2 < length) break;  // incomplete frame at the end of the input
-    const std::uint8_t* body = input.data + pos + 2;
-    body_sink = body[length - 1];  // the whole body is resident before the clock starts
-    if constexpr (Prefetch) ahead.before(frame, *builder);
-    ++frame;
-    ++rs.messages;
-    ++rs.by_type[body[0]];
-    const std::uint64_t t0 = tick_begin(cpu_begin);
-    const itch::FrameResult result = itch::dispatch(body, length, *builder);
-    const std::uint64_t t1 = tick_end(cpu_end);
-    switch (result) {
-      case itch::FrameResult::Ok:
-        break;
-      case itch::FrameResult::Unknown:
-        ++rs.unknown_types;
-        break;
-      case itch::FrameResult::Malformed:
-        ++rs.malformed;
-        break;
-    }
-    if (cpu_begin != last_cpu || cpu_end != cpu_begin) ++cpu_changes;
-    last_cpu = cpu_end;
-    const std::uint64_t raw = t1 - t0;
-    const std::uint64_t ticks = raw > overhead ? raw - overhead : 0;
-    latency->all.record(ticks);
-    if (Histogram* h = route[body[0]]) h->record(ticks);
-    pos += 2 + length;
-    if ((rs.messages & 0xfffff) == 0) peak_anon = std::max(peak_anon, rss_anon_mib());
-  }
-  (void)body_sink;
-  pager.release_before(input.size);
-  peak_anon = std::max(peak_anon, rss_anon_mib());
-  const unsigned long long huge = anon_huge_kib();  // the builder is still alive
-  const Faults pass_faults = faults_now() - pass_faults0;
-  LatencyRun run;
-  run.stats = builder->stats();
-  run.stats.truncated_bytes = pos < input.size ? input.size - pos : 0;
-  print_latency("all", latency->all, ns_per_tick);
-  for (std::size_t i = 0; i < Latency::kTypes.size(); ++i) {
-    const char name[2] = {Latency::kTypes[i], 0};
-    print_latency(name, latency->by_type[i], ns_per_tick);
-  }
-  // The first change is the first reading; more means the process moved between CPUs.
-  std::printf("  CPU-id changes seen by rdtscp: %llu (1 = pinned to one core; more means the "
-              "timings mix cores)\n",
-              static_cast<ull>(cpu_changes));
-  std::printf("  page faults, whole pass: major=%ld minor=%ld; of which input page-in (outside "
-              "timed regions): major=%ld minor=%ld. Remaining faults are the book's and "
-              "histograms' own memory growth; remaining MAJOR faults would mean input pages "
-              "were evicted after page-in\n",
-              pass_faults.major, pass_faults.minor, pager.paged().major, pager.paged().minor);
-  run.verdict = builder->book().validate();
-  std::printf("  book validate after pass (%s): %s\n", pass,
-              run.verdict.empty() ? "ok" : run.verdict.c_str());
-  const double overhead_ns = static_cast<double>(overhead) * ns_per_tick;
-  print_latency_result(pass, "all", latency->all, ns_per_tick, overhead_ns, calib, huge,
-                       input_name);
-  for (std::size_t i = 0; i < Latency::kTypes.size(); ++i) {
-    const char name[2] = {Latency::kTypes[i], 0};
-    print_latency_result(pass, name, latency->by_type[i], ns_per_tick, overhead_ns, calib, huge,
-                         input_name);
-  }
-  return run;
 }
 
 #if HFTCORE_BOOK_STATS
@@ -1096,12 +917,12 @@ bool parse_u64(const char* s, std::uint64_t& out) {
 }
 
 struct Passes {
-  bool a = false, b = false, c = false, d = false, c2 = false;
-  // The passes in the order they run, e.g. "a,b,d,c,c2", or "none".
+  bool a = false, b = false, c = false, d = false;
+  // The passes in the order they run, e.g. "a,b,d,c", or "none".
   std::string list() const {
     std::string s;
-    for (const auto& [on, name] : {std::pair{a, "a"}, std::pair{b, "b"}, std::pair{d, "d"},
-                                   std::pair{c, "c"}, std::pair{c2, "c2"}}) {
+    for (const auto& [on, name] :
+         {std::pair{a, "a"}, std::pair{b, "b"}, std::pair{d, "d"}, std::pair{c, "c"}}) {
       if (!on) continue;
       if (!s.empty()) s += ',';
       s += name;
@@ -1110,7 +931,7 @@ struct Passes {
   }
 };
 
-// Comma-separated subset of a,b,d,c,c2, or "none". Order and repeats do not matter.
+// Comma-separated subset of a,b,d,c, or "none". Order and repeats do not matter.
 bool parse_passes(const std::string& arg, Passes& p) {
   p = {};
   if (arg == "none") return true;
@@ -1126,8 +947,6 @@ bool parse_passes(const std::string& arg, Passes& p) {
       p.c = true;
     } else if (name == "d") {
       p.d = true;
-    } else if (name == "c2") {
-      p.c2 = true;
     } else {
       return false;
     }
@@ -1151,7 +970,7 @@ struct Options {
                "usage: taskset -c N %s FILE [--passes LIST] [--repeat N] [--prefix-messages N]\n"
                "           [--in-ram] [--digest] [--digest-every N] [--cg-start N --cg-count M]\n"
                "       %s --mem-probe\n"
-               "  FILE: decompressed ITCH BinaryFILE. LIST: a subset of a,b,d,c,c2, or none.\n"
+               "  FILE: decompressed ITCH BinaryFILE. LIST: a subset of a,b,d,c, or none.\n"
                "  --repeat N >= 1 runs of passes (a), (b) and (d); --prefix-messages N >= 1 "
                "frames.\n"
                "  --cg-start/--cg-count only with --passes b --repeat 1.\n"
@@ -1350,29 +1169,120 @@ int main(int argc, char** argv) {
                 map_pool_peak);
   }
 
-  // (c) and (c2) per-message latency of dispatch() into the builder
-  std::optional<LatencyRun> latency, latency_prefetch;
-  if (passes.c) latency = run_latency<false>(input, paged, peak_anon, input_name);
-  if (passes.c2) latency_prefetch = run_latency<true>(input, paged, peak_anon, input_name);
-
-  // Cross-checks: every counter of the hand-driven walks of passes (c) and (c2) must equal
-  // pass (b), pass (a)'s frame counters must equal pass (b)'s, and pass (d)'s live and peak
-  // live orders must equal the book's.
-  const bool ran_c = passes.c || passes.c2;
-  bool consistent = true;
+  // (c) per-message latency of dispatch() into the builder
+  ItchStats latency_stats;
   std::string verdict;
-  for (const auto& [name, run] : {std::pair{"c", &latency}, std::pair{"c2", &latency_prefetch}}) {
-    if (!*run) continue;
-    const bool same = same_stats((*run)->stats, book_stats);
-    consistent = consistent && same;
-    if (verdict.empty()) verdict = (*run)->verdict;
-    if (passes.b) {
-      std::printf("  pass (%s) counters match pass (b): %s\n", name, same ? "yes" : "NO");
+  if (passes.c) {
+    const double ticks_per_ns = calibrate_ticks_per_ns();
+    const std::uint64_t overhead = calibrate_overhead_ticks();
+    const double ns_per_tick = 1.0 / ticks_per_ns;
+    std::printf("\n(c) per-message latency: one dispatch() call into the builder\n");
+    std::printf("  timer: %s, %.4f ticks/ns (%.3f GHz), overhead %llu ticks = %.1f ns "
+                "(median of 1,000,000 empty regions, subtracted, clamped at 0)\n",
+                kTsc ? "rdtscp after lfence" : "steady_clock", ticks_per_ns, ticks_per_ns,
+                static_cast<ull>(overhead), static_cast<double>(overhead) * ns_per_tick);
+    std::printf("  histogram: log-linear, %zu buckets per power of two; percentiles are bucket "
+                "midpoints, within 0.8%% of the recorded value (max is exact); the mean is "
+                "exact\n",
+                Histogram::kSub);
+
+    auto latency = std::make_unique<Latency>();
+    std::array<Histogram*, 256> route{};
+    for (std::size_t i = 0; i < Latency::kTypes.size(); ++i) {
+      route[static_cast<unsigned char>(Latency::kTypes[i])] = &latency->by_type[i];
+    }
+    auto builder = std::make_unique<ItchBookBuilder>();
+    itch::ReadStats& rs = builder->read_stats();
+    Pager pager(input, paged);
+    const double calib = calib_ns();
+    const Faults pass_faults0 = faults_now();
+    volatile std::uint8_t body_sink = 0;
+    unsigned cpu_begin = 0, cpu_end = 0, last_cpu = ~0u;
+    std::uint64_t cpu_changes = 0;
+    std::size_t pos = 0;
+    while (pos + 2 <= input.size && !rs.end_of_session) {
+      if (pos + kLead > pager.touched() && pager.touched() < input.size) {
+        pager.prepare(pos, kWindow);  // page-in between messages, never inside a timed region
+        pager.release_before(pos);
+        peak_anon = std::max(peak_anon, rss_anon_mib());
+      }
+      const std::size_t length = itch::load_be16(input.data + pos);
+      if (length == 0) {
+        rs.end_of_session = true;
+        pos += 2;
+        rs.trailing_bytes += input.size - pos;
+        pos = input.size;
+        break;
+      }
+      if (input.size - pos - 2 < length) break;  // incomplete frame at the end of the input
+      const std::uint8_t* body = input.data + pos + 2;
+      body_sink = body[length - 1];  // the whole body is resident before the clock starts
+      ++rs.messages;
+      ++rs.by_type[body[0]];
+      const std::uint64_t t0 = tick_begin(cpu_begin);
+      const itch::FrameResult result = itch::dispatch(body, length, *builder);
+      const std::uint64_t t1 = tick_end(cpu_end);
+      switch (result) {
+        case itch::FrameResult::Ok:
+          break;
+        case itch::FrameResult::Unknown:
+          ++rs.unknown_types;
+          break;
+        case itch::FrameResult::Malformed:
+          ++rs.malformed;
+          break;
+      }
+      if (cpu_begin != last_cpu || cpu_end != cpu_begin) ++cpu_changes;
+      last_cpu = cpu_end;
+      const std::uint64_t raw = t1 - t0;
+      const std::uint64_t ticks = raw > overhead ? raw - overhead : 0;
+      latency->all.record(ticks);
+      if (Histogram* h = route[body[0]]) h->record(ticks);
+      pos += 2 + length;
+      if ((rs.messages & 0xfffff) == 0) peak_anon = std::max(peak_anon, rss_anon_mib());
+    }
+    (void)body_sink;
+    pager.release_before(input.size);
+    peak_anon = std::max(peak_anon, rss_anon_mib());
+    const unsigned long long huge = anon_huge_kib();  // the builder is still alive
+    const Faults pass_faults = faults_now() - pass_faults0;
+    latency_stats = builder->stats();
+    latency_stats.truncated_bytes = pos < input.size ? input.size - pos : 0;
+    print_latency("all", latency->all, ns_per_tick);
+    for (std::size_t i = 0; i < Latency::kTypes.size(); ++i) {
+      const char name[2] = {Latency::kTypes[i], 0};
+      print_latency(name, latency->by_type[i], ns_per_tick);
+    }
+    // The first change is the first reading; more means the process moved between CPUs.
+    std::printf("  CPU-id changes seen by rdtscp: %llu (1 = pinned to one core; more means the "
+                "timings mix cores)\n",
+                static_cast<ull>(cpu_changes));
+    std::printf("  page faults, whole pass: major=%ld minor=%ld; of which input page-in (outside "
+                "timed regions): major=%ld minor=%ld. Remaining faults are the book's and "
+                "histograms' own memory growth; remaining MAJOR faults would mean input pages "
+                "were evicted after page-in\n",
+                pass_faults.major, pass_faults.minor, pager.paged().major, pager.paged().minor);
+    verdict = builder->book().validate();
+    std::printf("  book validate after pass (c): %s\n", verdict.empty() ? "ok" : verdict.c_str());
+    const double overhead_ns = static_cast<double>(overhead) * ns_per_tick;
+    print_latency_result("all", latency->all, ns_per_tick, overhead_ns, calib, huge, input_name);
+    for (std::size_t i = 0; i < Latency::kTypes.size(); ++i) {
+      const char name[2] = {Latency::kTypes[i], 0};
+      print_latency_result(name, latency->by_type[i], ns_per_tick, overhead_ns, calib, huge,
+                           input_name);
     }
   }
+
+  // Cross-checks: every counter of the hand-driven walk of pass (c) must equal pass (b),
+  // pass (a)'s frame counters must equal pass (b)'s, and pass (d)'s live and peak live
+  // orders must equal the book's.
+  const bool consistent = same_stats(latency_stats, book_stats);
   const bool parse_consistent = same_read(parse_stats, book_stats.read);
   const bool map_pool_consistent = map_pool_live == book_stats.live_orders &&
                                    map_pool_peak == book_stats.peak_live_orders;
+  if (passes.c && passes.b) {
+    std::printf("  pass (c) counters match pass (b): %s\n", consistent ? "yes" : "NO");
+  }
   if (passes.a && passes.b) {
     std::printf("  pass (a) frame counters match pass (b): %s\n", parse_consistent ? "yes" : "NO");
   }
@@ -1418,10 +1328,10 @@ int main(int argc, char** argv) {
 
   const auto check = [](bool ran, bool ok) { return !ran ? "n/a" : ok ? "yes" : "no"; };
   std::printf("SELFCHECK c_matches_b=%s a_matches_b=%s d_matches_b=%s validate=%s\n",
-              check(ran_c && passes.b, consistent), check(passes.a && passes.b, parse_consistent),
+              check(passes.c && passes.b, consistent), check(passes.a && passes.b, parse_consistent),
               check(passes.d && passes.b, map_pool_consistent),
-              !ran_c ? "n/a" : verdict.empty() ? "ok" : "failed");
-  const bool ok = (!(ran_c && passes.b) || consistent) &&
+              !passes.c ? "n/a" : verdict.empty() ? "ok" : "failed");
+  const bool ok = (!(passes.c && passes.b) || consistent) &&
                   (!(passes.a && passes.b) || parse_consistent) &&
                   (!(passes.d && passes.b) || map_pool_consistent) && verdict.empty();
   return ok ? 0 : 1;

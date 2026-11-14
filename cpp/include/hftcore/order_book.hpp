@@ -2,9 +2,7 @@
 // from order reference to a slot in an order pool, and per-stock (locate) bid and ask
 // price levels holding FIFO queues of orders. The rules (partial executes keep queue
 // position, replace goes to the back, empty levels are erased) are mirrored exactly by
-// the Python reference in hft/itch.py. Read-only cache hints (prefetch_slot,
-// prefetch_order, prefetch_side) let a feed handler start loading what coming messages
-// will touch.
+// the Python reference in hft/itch.py.
 //
 // Built with HFTCORE_BOOK_STATS=1 (CMake option HFTCORE_BOOK_STATS), the map and the book
 // also keep profiling counters (BookStats). Without it no counter code is compiled at all.
@@ -16,8 +14,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include "hftcore/id_set.hpp"
 
 #if HFTCORE_BOOK_STATS
 #include <array>
@@ -96,18 +92,6 @@ class OrderMap {
   bool insert(std::uint64_t ref, std::uint32_t index);
   std::uint32_t find(std::uint64_t ref) const;  // kNone if absent
   bool erase(std::uint64_t ref);                // false if absent
-  // Cache hint for a coming lookup: starts loading ref's home slot. No state change.
-  void prefetch(std::uint64_t ref) const {
-    __builtin_prefetch(slots_.data() + (detail::mix(ref) & (slots_.size() - 1)));
-  }
-  // find() for prefetch hooks: the same result, and it records no counters.
-  std::uint32_t peek(std::uint64_t ref) const {
-    const std::size_t mask = slots_.size() - 1;
-    for (std::size_t i = detail::mix(ref) & mask; slots_[i].index != kNone; i = (i + 1) & mask) {
-      if (slots_[i].ref == ref) return slots_[i].index;
-    }
-    return kNone;
-  }
   std::size_t size() const { return size_; }
   std::size_t slots() const { return slots_.size(); }
 #if HFTCORE_BOOK_STATS
@@ -159,24 +143,6 @@ class OrderBook {
                                                              std::uint32_t price) const;
   bool crossed(std::uint16_t locate) const;    // both sides present and bid >= ask
   std::vector<std::uint16_t> locates() const;  // sorted locates with live orders
-
-  // Cache hints for coming messages (ItchBookBuilder's prefetch hooks). They change no
-  // state and record no counters; the map may grow and levels may move before the
-  // message arrives, which only makes a hint useless (a prefetch never faults).
-  // The home slot of ref in the order map.
-  void prefetch_slot(std::uint64_t ref) const { map_.prefetch(ref); }
-  // The pool entry of a live ref (a read-only map lookup); nothing for an unknown ref.
-  void prefetch_order(std::uint64_t ref) const {
-    const std::uint32_t index = map_.peek(ref);
-    if (index != kNone) __builtin_prefetch(pool_.data() + index);
-  }
-  // The stock's side entry and, when that side has a level, its best (last) level.
-  void prefetch_side(std::uint16_t locate, Side side) const {
-    const Sides& s = sides_[locate];
-    __builtin_prefetch(&s);
-    const std::vector<Level>& levels = side_levels(s, side);
-    if (!levels.empty()) __builtin_prefetch(levels.data() + (levels.size() - 1));
-  }
 
   std::size_t live_orders() const { return live_; }
   std::size_t peak_live_orders() const { return peak_live_; }

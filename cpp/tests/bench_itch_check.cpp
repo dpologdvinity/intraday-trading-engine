@@ -4,9 +4,8 @@
 // on several levels per side), runs the bench binary (given as argv[1]) and checks the
 // machine-readable lines: BENCH, RESULT, SELFCHECK and DIGEST, the --in-ram copy (its
 // digest must equal the mmap digest), --prefix-messages, --passes, the map-and-pool pass
-// (d), the prefetching latency pass (c2) and the exit codes. Built with
-// HFTCORE_BOOK_STATS (as the bench then is), it also checks the BOOK_STATS lines;
-// otherwise it checks that there are none.
+// (d) and the exit codes. Built with HFTCORE_BOOK_STATS (as the bench then is), it also
+// checks the BOOK_STATS lines; otherwise it checks that there are none.
 // No real exchange data is used.
 #include <sys/wait.h>
 
@@ -251,7 +250,6 @@ void check_full_run(const Run& r, const std::string& input, std::size_t messages
   for (const char* type : {"A", "D", "U", "E", "X"}) {
     expect(r, std::string("RESULT pass=c run=1 type=") + type + " n=", what);
   }
-  expect_not(r, "RESULT pass=c2", what);
   expect(r, " input=" + input + "\n", what);
   expect(r, "SELFCHECK c_matches_b=yes a_matches_b=yes d_matches_b=n/a validate=ok\n", what);
   expect(r, "DIGEST frames=" + std::to_string(frames) + " checkpoints=" +
@@ -296,7 +294,6 @@ int main(int argc, char** argv) {
     expect(plain, text, "default passes");
   }
   expect_not(plain, "DIGEST", "default passes");
-  expect_not(plain, "(c2)", "default passes");
 
   // A prefix inside the file: BENCH counts it, and the book (so the digest) differs.
   const std::size_t prefix = 100;
@@ -380,33 +377,6 @@ int main(int argc, char** argv) {
   }
   expect_not(d_only, "BOOK_STATS", "--passes d");
 #endif
-
-  // Pass (c2), per-message latency with the prefetch hooks issued outside the timed
-  // region: runs last, whatever the list order; its counters must equal pass (b)'s
-  // (c_matches_b covers (c) and (c2)) and its book must validate.
-  const Run c2 = run(cmd + " --passes c2,b,c --repeat 1");
-  expect_status(c2, 0, "--passes c2,b,c");
-  expect(c2, "passes=b,c,c2 repeat=1\n", "--passes c2,b,c");
-  expect(c2, "(c2) per-message latency", "--passes c2,b,c");
-  expect(c2, "RESULT pass=c2 run=1 type=all n=" + n + " ", "--passes c2,b,c");
-  for (const char* type : {"A", "D", "U", "E", "X"}) {
-    expect(c2, std::string("RESULT pass=c2 run=1 type=") + type + " n=", "--passes c2,b,c");
-  }
-  if (occurrences(c2.out, "RESULT pass=c2 ") != 6) fail("six RESULT pass=c2 lines expected", c2);
-  if (occurrences(c2.out, "RESULT pass=c ") != 6) fail("six RESULT pass=c lines expected", c2);
-  expect(c2, "SELFCHECK c_matches_b=yes a_matches_b=n/a d_matches_b=n/a validate=ok\n",
-         "--passes c2,b,c");
-  if (!(where(c2, "RESULT pass=c run=1 type=X") < where(c2, "RESULT pass=c2 run=1 type=all"))) {
-    fail("pass (c2) should run after pass (c)", c2);
-  }
-  const Run c2_only = run(cmd + " --passes c2 --repeat 1");
-  expect_status(c2_only, 0, "--passes c2");
-  expect(c2_only, "passes=c2 repeat=1\n", "--passes c2");
-  expect(c2_only, "RESULT pass=c2 run=1 type=all n=" + n + " ", "--passes c2");
-  expect_not(c2_only, "RESULT pass=c ", "--passes c2");
-  expect(c2_only, "SELFCHECK c_matches_b=n/a a_matches_b=n/a d_matches_b=n/a validate=ok\n",
-         "--passes c2");
-  expect_status(run(cmd + " --passes c3"), 2, "--passes c3");
 
   // Order book counters: printed once, after pass (b)'s last run, only in a counters build.
   const Run ab = run(cmd + " --passes a,b --repeat 2");
