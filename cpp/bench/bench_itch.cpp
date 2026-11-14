@@ -37,6 +37,11 @@
 // 10,000,000) and at the end. --cg-start N --cg-count M wrap the M frames after the first N
 // of pass (b) in Cachegrind's instrumentation markers. --mem-probe times a pointer chase over
 // buffer sizes from 32 KiB to 512 MiB with 4 KiB and with 2 MiB pages.
+// Built with HFTCORE_BOOK_STATS (CMake -DHFTCORE_BOOK_STATS=ON; slower, never for timings),
+// the book's counters of pass (b)'s last run follow that run as BOOK_STATS lines:
+//   BOOK_STATS <name> count=<n> sum=<n> max=<n> log2=<k>:<count>,...  (nonzero buckets only)
+//   BOOK_STATS map_grow grows=<n> slots_rehashed=<n>
+//   BOOK_STATS pool_growth appended=<n> reallocations=<n> bytes_copied=<n>
 // Exit status: 0 when every self-check holds, 1 when one fails, 2 for usage or input errors.
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -62,6 +67,7 @@
 #include <span>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #if defined(__x86_64__)
@@ -581,6 +587,43 @@ void print_latency_result(const char* type, const Histogram& h, double ns_per_ti
               overhead_ns, calib, huge, input);
 }
 
+#if HFTCORE_BOOK_STATS
+// BOOK_STATS lines for the book's counters (bucket k of a histogram: [2^(k-1), 2^k), k >= 1).
+void print_book_stats(const BookStats& s) {
+  const std::pair<const char*, const Log2Histogram*> histograms[] = {
+      {"level_search_insert", &s.level_search_insert},
+      {"level_search_erase", &s.level_search_erase},
+      {"level_search_reduce", &s.level_search_reduce},
+      {"level_insert_from_back", &s.level_insert_from_back},
+      {"level_erase_from_back", &s.level_erase_from_back},
+      {"level_memmove_bytes", &s.level_memmove_bytes},
+      {"map_probe_find", &s.map_probe_find},
+      {"map_probe_insert", &s.map_probe_insert},
+      {"map_probe_erase", &s.map_probe_erase},
+      {"map_shift_erase", &s.map_shift_erase},
+      {"ref_age_find", &s.ref_age_find},
+      {"free_reuse_age", &s.free_reuse_age},
+  };
+  for (const auto& [name, h] : histograms) {
+    std::printf("BOOK_STATS %s count=%llu sum=%llu max=%llu log2=", name,
+                static_cast<ull>(h->count), static_cast<ull>(h->sum), static_cast<ull>(h->max));
+    const char* sep = "";
+    for (std::size_t k = 0; k < h->buckets.size(); ++k) {
+      if (h->buckets[k] == 0) continue;
+      std::printf("%s%zu:%llu", sep, k, static_cast<ull>(h->buckets[k]));
+      sep = ",";
+    }
+    std::printf("\n");
+  }
+  std::printf("BOOK_STATS map_grow grows=%llu slots_rehashed=%llu\n",
+              static_cast<ull>(s.map_grow.grows), static_cast<ull>(s.map_grow.slots_rehashed));
+  std::printf("BOOK_STATS pool_growth appended=%llu reallocations=%llu bytes_copied=%llu\n",
+              static_cast<ull>(s.pool_growth.appended),
+              static_cast<ull>(s.pool_growth.reallocations),
+              static_cast<ull>(s.pool_growth.bytes_copied));
+}
+#endif
+
 bool same_read(const itch::ReadStats& a, const itch::ReadStats& b) {
   return a.messages == b.messages && a.by_type == b.by_type && a.unknown_types == b.unknown_types &&
          a.malformed == b.malformed && a.trailing_bytes == b.trailing_bytes &&
@@ -1005,6 +1048,9 @@ int main(int argc, char** argv) {
       print_run(static_cast<std::size_t>(k + 1), book_stats.read.messages, r);
       print_result('b', static_cast<std::size_t>(k + 1), book_stats.read.messages, r, calib,
                    input_name);  // the builder is still alive: its huge pages count
+#if HFTCORE_BOOK_STATS
+      if (k + 1 == repeat) print_book_stats(builder->book().book_stats());
+#endif
     }
     print_median(book_stats.read.messages, book_runs);
   }

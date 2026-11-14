@@ -21,10 +21,24 @@ bool OrderMap::insert(std::uint64_t ref, std::uint32_t index) {
   if (size_ + 1 > slots_.size() / 2) grow();
   const std::size_t mask = slots_.size() - 1;
   std::size_t i = home(ref);
+#if HFTCORE_BOOK_STATS
+  std::uint64_t probes = 1;
+#endif
   while (slots_[i].index != kNone) {
-    if (slots_[i].ref == ref) return false;
+    if (slots_[i].ref == ref) {
+#if HFTCORE_BOOK_STATS
+      stats_.probe_insert.record(probes);
+#endif
+      return false;
+    }
     i = (i + 1) & mask;
+#if HFTCORE_BOOK_STATS
+    ++probes;
+#endif
   }
+#if HFTCORE_BOOK_STATS
+  stats_.probe_insert.record(probes);
+#endif
   slots_[i] = {ref, index};
   ++size_;
   return true;
@@ -33,21 +47,49 @@ bool OrderMap::insert(std::uint64_t ref, std::uint32_t index) {
 std::uint32_t OrderMap::find(std::uint64_t ref) const {
   const std::size_t mask = slots_.size() - 1;
   std::size_t i = home(ref);
+#if HFTCORE_BOOK_STATS
+  std::uint64_t probes = 1;
+#endif
   while (slots_[i].index != kNone) {
-    if (slots_[i].ref == ref) return slots_[i].index;
+    if (slots_[i].ref == ref) {
+#if HFTCORE_BOOK_STATS
+      stats_.probe_find.record(probes);
+#endif
+      return slots_[i].index;
+    }
     i = (i + 1) & mask;
+#if HFTCORE_BOOK_STATS
+    ++probes;
+#endif
   }
+#if HFTCORE_BOOK_STATS
+  stats_.probe_find.record(probes);
+#endif
   return kNone;
 }
 
 bool OrderMap::erase(std::uint64_t ref) {
   const std::size_t mask = slots_.size() - 1;
   std::size_t i = home(ref);
+#if HFTCORE_BOOK_STATS
+  std::uint64_t probes = 1, shifted = 0;
+#endif
   while (true) {
-    if (slots_[i].index == kNone) return false;
+    if (slots_[i].index == kNone) {
+#if HFTCORE_BOOK_STATS
+      stats_.probe_erase.record(probes);
+#endif
+      return false;
+    }
     if (slots_[i].ref == ref) break;
     i = (i + 1) & mask;
+#if HFTCORE_BOOK_STATS
+    ++probes;
+#endif
   }
+#if HFTCORE_BOOK_STATS
+  stats_.probe_erase.record(probes);
+#endif
   // Backward shift: pull later members of the probe chain into the hole unless their
   // home slot lies cyclically in (hole, candidate], which would break their lookup.
   std::size_t j = i;
@@ -59,7 +101,13 @@ bool OrderMap::erase(std::uint64_t ref) {
     if (stays) continue;
     slots_[i] = slots_[j];
     i = j;
+#if HFTCORE_BOOK_STATS
+    ++shifted;
+#endif
   }
+#if HFTCORE_BOOK_STATS
+  stats_.shift_erase.record(shifted);
+#endif
   slots_[i] = Slot{};
   --size_;
   return true;
@@ -75,7 +123,13 @@ void OrderMap::grow() {
     std::size_t i = home(s.ref);
     while (slots_[i].index != kNone) i = (i + 1) & mask;
     slots_[i] = s;
+#if HFTCORE_BOOK_STATS
+    ++stats_.slots_rehashed;
+#endif
   }
+#if HFTCORE_BOOK_STATS
+  ++stats_.grows;
+#endif
 }
 
 // --------------------------------------------------------------- OrderBook
@@ -104,6 +158,9 @@ std::vector<OrderBook::Level>::const_iterator OrderBook::lower(const std::vector
 
 OrderBook::Level& OrderBook::level_of(const Order& o) {
   auto& levels = side_levels(sides_[o.locate], o.side);
+#if HFTCORE_BOOK_STATS
+  stats_.level_search_reduce.record(levels.size());  // only partial reduces call level_of
+#endif
   return *lower(levels, o.side, o.price);  // exists whenever the order is live
 }
 
@@ -113,11 +170,28 @@ void OrderBook::insert_order(std::uint64_t ref, std::uint16_t locate, Side side,
   if (free_head_ != kNone) {
     index = free_head_;
     free_head_ = pool_[index].next;
+#if HFTCORE_BOOK_STATS
+    stats_.free_reuse_age.record(ops_ - freed_at_[index]);
+#endif
   } else {
     index = static_cast<std::uint32_t>(pool_.size());
+#if HFTCORE_BOOK_STATS
+    const std::size_t capacity = pool_.capacity();
+#endif
     pool_.emplace_back();
+#if HFTCORE_BOOK_STATS
+    ++stats_.pool_growth.appended;
+    if (pool_.capacity() != capacity) {
+      ++stats_.pool_growth.reallocations;
+      stats_.pool_growth.bytes_copied += std::uint64_t{index} * sizeof(Order);
+    }
+    freed_at_.push_back(0);
+#endif
   }
   map_.insert(ref, index);
+#if HFTCORE_BOOK_STATS
+  if (ref > max_ref_added_) max_ref_added_ = ref;
+#endif
 
   Sides& s = sides_[locate];
   if (!s.touched) {
@@ -125,8 +199,16 @@ void OrderBook::insert_order(std::uint64_t ref, std::uint16_t locate, Side side,
     touched_.push_back(locate);
   }
   auto& levels = side_levels(s, side);
+#if HFTCORE_BOOK_STATS
+  stats_.level_search_insert.record(levels.size());
+#endif
   auto it = lower(levels, side, price);
   if (it == levels.end() || it->price != price) {
+#if HFTCORE_BOOK_STATS
+    const auto from_back = static_cast<std::uint64_t>(levels.end() - it);
+    stats_.level_insert_from_back.record(from_back);
+    stats_.level_memmove_bytes.record(from_back * sizeof(Level));
+#endif
     it = levels.insert(it, Level{price, 0, 0, kNone, kNone});
     if (++levels_ > peak_levels_) peak_levels_ = levels_;
   }
@@ -146,6 +228,9 @@ void OrderBook::insert_order(std::uint64_t ref, std::uint16_t locate, Side side,
 void OrderBook::erase_order(std::uint32_t index) {
   Order& o = pool_[index];
   auto& levels = side_levels(sides_[o.locate], o.side);
+#if HFTCORE_BOOK_STATS
+  stats_.level_search_erase.record(levels.size());
+#endif
   auto it = lower(levels, o.side, o.price);
   if (o.prev != kNone) {
     pool_[o.prev].next = o.next;
@@ -159,6 +244,11 @@ void OrderBook::erase_order(std::uint32_t index) {
   }
   it->shares -= o.shares;
   if (--it->orders == 0) {
+#if HFTCORE_BOOK_STATS
+    const auto from_back = static_cast<std::uint64_t>(levels.end() - it - 1);
+    stats_.level_erase_from_back.record(from_back);
+    stats_.level_memmove_bytes.record(from_back * sizeof(Level));
+#endif
     levels.erase(it);
     --levels_;
   }
@@ -166,18 +256,34 @@ void OrderBook::erase_order(std::uint32_t index) {
   o.next = free_head_;
   free_head_ = index;
   --live_;
+#if HFTCORE_BOOK_STATS
+  freed_at_[index] = ops_;
+#endif
 }
 
 OrderBook::Result OrderBook::add(std::uint64_t ref, std::uint16_t locate, Side side,
                                  std::uint32_t shares, std::uint32_t price) {
+#if HFTCORE_BOOK_STATS
+  ++ops_;
+#endif
   if (shares == 0) return Result::Invalid;
-  if (map_.find(ref) != kNone) return Result::DuplicateRef;
+  const std::uint32_t found = map_.find(ref);
+#if HFTCORE_BOOK_STATS
+  note_find(ref, found);
+#endif
+  if (found != kNone) return Result::DuplicateRef;
   insert_order(ref, locate, side, shares, price);
   return Result::Ok;
 }
 
 OrderBook::Fill OrderBook::reduce(std::uint64_t ref, std::uint32_t shares) {
+#if HFTCORE_BOOK_STATS
+  ++ops_;
+#endif
   const std::uint32_t index = map_.find(ref);
+#if HFTCORE_BOOK_STATS
+  note_find(ref, index);
+#endif
   if (index == kNone) return rejected(Result::UnknownRef);
   Order& o = pool_[index];
   Fill f{Result::Ok, o.locate, o.side, o.price, shares};
@@ -202,7 +308,13 @@ OrderBook::Fill OrderBook::cancel(std::uint64_t ref, std::uint32_t shares) {
 }
 
 OrderBook::Fill OrderBook::remove(std::uint64_t ref) {
+#if HFTCORE_BOOK_STATS
+  ++ops_;
+#endif
   const std::uint32_t index = map_.find(ref);
+#if HFTCORE_BOOK_STATS
+  note_find(ref, index);
+#endif
   if (index == kNone) return rejected(Result::UnknownRef);
   const Order& o = pool_[index];
   Fill f{Result::Ok, o.locate, o.side, o.price, o.shares};
@@ -212,10 +324,22 @@ OrderBook::Fill OrderBook::remove(std::uint64_t ref) {
 
 OrderBook::Fill OrderBook::replace(std::uint64_t ref, std::uint64_t new_ref, std::uint32_t shares,
                                    std::uint32_t price) {
+#if HFTCORE_BOOK_STATS
+  ++ops_;
+#endif
   const std::uint32_t index = map_.find(ref);
+#if HFTCORE_BOOK_STATS
+  note_find(ref, index);
+#endif
   if (index == kNone) return rejected(Result::UnknownRef);
   if (shares == 0) return rejected(Result::Invalid);
-  if (new_ref != ref && map_.find(new_ref) != kNone) return rejected(Result::DuplicateRef);
+  if (new_ref != ref) {
+    const std::uint32_t taken = map_.find(new_ref);
+#if HFTCORE_BOOK_STATS
+    note_find(new_ref, taken);
+#endif
+    if (taken != kNone) return rejected(Result::DuplicateRef);
+  }
   const std::uint16_t locate = pool_[index].locate;
   const Side side = pool_[index].side;
   erase_order(index);
@@ -266,6 +390,23 @@ std::vector<std::uint16_t> OrderBook::locates() const {
   std::sort(out.begin(), out.end());
   return out;
 }
+
+#if HFTCORE_BOOK_STATS
+void OrderBook::note_find(std::uint64_t ref, std::uint32_t index) {
+  // A live ref was added, so it is at most the largest ref added.
+  if (index != kNone) stats_.ref_age_find.record(max_ref_added_ - ref);
+}
+
+const BookStats& OrderBook::book_stats() const {
+  const MapStats& m = map_.stats();
+  stats_.map_probe_find = m.probe_find;
+  stats_.map_probe_insert = m.probe_insert;
+  stats_.map_probe_erase = m.probe_erase;
+  stats_.map_shift_erase = m.shift_erase;
+  stats_.map_grow = {m.grows, m.slots_rehashed};
+  return stats_;
+}
+#endif
 
 std::string OrderBook::validate() const {
   std::vector<char> seen(pool_.size(), 0);  // 1 = in a level queue, 2 = on the free list

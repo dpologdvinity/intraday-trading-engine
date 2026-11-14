@@ -3,6 +3,9 @@
 // price levels holding FIFO queues of orders. The rules (partial executes keep queue
 // position, replace goes to the back, empty levels are erased) are mirrored exactly by
 // the Python reference in hft/itch.py.
+//
+// Built with HFTCORE_BOOK_STATS=1 (CMake option HFTCORE_BOOK_STATS), the map and the book
+// also keep profiling counters (BookStats). Without it no counter code is compiled at all.
 #pragma once
 
 #include <cstddef>
@@ -11,6 +14,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#if HFTCORE_BOOK_STATS
+#include <array>
+#include <bit>
+#endif
 
 namespace hftcore {
 
@@ -22,6 +30,54 @@ struct LevelView {
   std::uint32_t orders;
   bool operator==(const LevelView&) const = default;
 };
+
+#if HFTCORE_BOOK_STATS
+// Count, sum, maximum and a log2 histogram of recorded values: bucket 0 holds the value 0,
+// bucket k (k >= 1) holds values in [2^(k-1), 2^k).
+struct Log2Histogram {
+  std::uint64_t count = 0, sum = 0, max = 0;
+  std::array<std::uint64_t, 65> buckets{};
+  void record(std::uint64_t v) {
+    ++count;
+    sum += v;
+    if (v > max) max = v;
+    ++buckets[static_cast<std::size_t>(std::bit_width(v))];
+  }
+};
+
+// OrderMap counters. Probe counts are slots inspected, the final match or empty slot
+// included. Every call counts, OrderBook::validate()'s finds as well.
+struct MapStats {
+  Log2Histogram probe_find, probe_insert, probe_erase;
+  Log2Histogram shift_erase;  // entries moved by the backward shift of one erase
+  std::uint64_t grows = 0, slots_rehashed = 0;
+};
+
+// Order book counters. "Levels" are the price
+// levels on the order's side of its stock; "from back" counts the levels behind the
+// position where a level is inserted or erased (what the vector shifts); a book operation
+// is one call of add, execute, cancel, remove or replace, rejected calls included. The
+// map_* members are copied from the book's OrderMap by OrderBook::book_stats().
+struct BookStats {
+  Log2Histogram level_search_insert;     // levels on the side when insert_order searches
+  Log2Histogram level_search_erase;      // ... when erase_order searches
+  Log2Histogram level_search_reduce;     // ... when a partial execute/cancel searches
+  Log2Histogram level_insert_from_back;  // levels.end() - it for each new level
+  Log2Histogram level_erase_from_back;   // levels.end() - it - 1 for each erased level
+  Log2Histogram level_memmove_bytes;     // from_back * sizeof(Level) of both
+  Log2Histogram map_probe_find, map_probe_insert, map_probe_erase, map_shift_erase;
+  Log2Histogram ref_age_find;    // largest ref added so far - ref, for book finds that hit
+  Log2Histogram free_reuse_age;  // book operations since a reused pool slot was freed
+  struct MapGrow {
+    std::uint64_t grows = 0, slots_rehashed = 0;
+  } map_grow;
+  struct PoolGrowth {
+    std::uint64_t appended = 0;       // insertions that appended a pool entry (no reuse)
+    std::uint64_t reallocations = 0;  // pool capacity changes
+    std::uint64_t bytes_copied = 0;   // entries moved by them, in bytes
+  } pool_growth;
+};
+#endif
 
 // ref -> pool index. Linear probing, home slot detail::mix(ref) & mask, backward-shift
 // deletion (no tombstones), doubles when size + 1 > slots / 2 so probes stay short.
@@ -38,6 +94,9 @@ class OrderMap {
   bool erase(std::uint64_t ref);                // false if absent
   std::size_t size() const { return size_; }
   std::size_t slots() const { return slots_.size(); }
+#if HFTCORE_BOOK_STATS
+  const MapStats& stats() const { return stats_; }
+#endif
 
  private:
   struct Slot {
@@ -48,6 +107,9 @@ class OrderMap {
   void grow();
   std::vector<Slot> slots_;
   std::size_t size_ = 0;
+#if HFTCORE_BOOK_STATS
+  mutable MapStats stats_;  // find() is const
+#endif
 };
 
 // All stocks; per-locate sides are reached through a 65,536-entry array.
@@ -89,6 +151,10 @@ class OrderBook {
 
   // Checks every structural invariant; returns "" when they hold, else a description.
   std::string validate() const;
+
+#if HFTCORE_BOOK_STATS
+  const BookStats& book_stats() const;
+#endif
 
  private:
   static constexpr std::uint32_t kNone = OrderMap::kNone;
@@ -132,6 +198,9 @@ class OrderBook {
                     std::uint32_t price);
   void erase_order(std::uint32_t index);  // unlinks, drops an empty level, frees the slot
   Fill reduce(std::uint64_t ref, std::uint32_t shares);  // shared by execute and cancel
+#if HFTCORE_BOOK_STATS
+  void note_find(std::uint64_t ref, std::uint32_t index);  // ref_age_find for a hit
+#endif
 
   OrderMap map_;
   std::vector<Order> pool_;
@@ -139,6 +208,12 @@ class OrderBook {
   std::vector<Sides> sides_;  // 65,536 entries
   std::vector<std::uint16_t> touched_;
   std::size_t live_ = 0, peak_live_ = 0, levels_ = 0, peak_levels_ = 0;
+#if HFTCORE_BOOK_STATS
+  mutable BookStats stats_;  // book_stats() refreshes the map_* members
+  std::uint64_t ops_ = 0;    // book operations so far
+  std::uint64_t max_ref_added_ = 0;
+  std::vector<std::uint64_t> freed_at_;  // per pool entry: ops_ when it was last freed
+#endif
 };
 
 }  // namespace hftcore

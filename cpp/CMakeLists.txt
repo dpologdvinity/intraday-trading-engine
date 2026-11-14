@@ -11,6 +11,7 @@ endif()
 option(HFTCORE_BUILD_TESTS "Build the Catch2 unit tests" ON)
 option(HFTCORE_BUILD_PYTHON "Build the pybind11 module" OFF)
 option(HFTCORE_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(HFTCORE_BOOK_STATS "Order book counters (slower; off by default)" OFF)
 
 set(HFTCORE_WARNINGS -Wall -Wextra -Wpedantic -Werror)
 if(HFTCORE_SANITIZE)
@@ -37,6 +38,10 @@ target_compile_options(hftcore_core PRIVATE ${HFTCORE_WARNINGS})
 # Bit-identical results with the Python reference: no fused multiply-add.
 target_compile_options(hftcore_core PUBLIC -ffp-contract=off)
 set_target_properties(hftcore_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(HFTCORE_BOOK_STATS)
+  # Counters for profiling (OrderBook::book_stats(), BOOK_STATS lines of the ITCH bench).
+  target_compile_definitions(hftcore_core PUBLIC HFTCORE_BOOK_STATS=1)
+endif()
 
 if(HFTCORE_BUILD_PYTHON)
   find_package(Python 3.12 REQUIRED COMPONENTS Interpreter Development.Module)
@@ -73,7 +78,7 @@ if(HFTCORE_BUILD_TESTS)
     URL_HASH SHA256=c991b247a1a0d7bb9c39aa35faf0fe9e19764213f28ffba3109388e62ee0269c
   )
   FetchContent_MakeAvailable(Catch2)
-  add_executable(hftcore_tests tests/test_version.cpp tests/test_decimal.cpp tests/test_timestamp.cpp tests/test_bar_aggregator.cpp tests/test_market_engine.cpp tests/test_id_set.cpp tests/test_itch.cpp tests/test_order_book.cpp tests/test_itch_book.cpp)
+  add_executable(hftcore_tests tests/test_version.cpp tests/test_decimal.cpp tests/test_timestamp.cpp tests/test_bar_aggregator.cpp tests/test_market_engine.cpp tests/test_id_set.cpp tests/test_itch.cpp tests/test_order_book.cpp tests/test_itch_book.cpp tests/test_book_stats.cpp)
   target_link_libraries(hftcore_tests PRIVATE hftcore_core Catch2::Catch2WithMain)
   target_compile_options(hftcore_tests PRIVATE ${HFTCORE_WARNINGS})
   include(CTest)
@@ -93,6 +98,10 @@ if(HFTCORE_BUILD_TESTS AND HFTCORE_BUILD_BENCH)
   add_executable(hftcore_bench_itch_check tests/bench_itch_check.cpp)
   target_compile_options(hftcore_bench_itch_check PRIVATE ${HFTCORE_WARNINGS})
   add_dependencies(hftcore_bench_itch_check hftcore_bench_itch)
+  if(HFTCORE_BOOK_STATS)
+    # The check does not link hftcore_core; it expects BOOK_STATS lines from the bench.
+    target_compile_definitions(hftcore_bench_itch_check PRIVATE HFTCORE_BOOK_STATS=1)
+  endif()
   add_test(NAME bench_itch_check
            COMMAND hftcore_bench_itch_check $<TARGET_FILE:hftcore_bench_itch>
                    ${CMAKE_CURRENT_BINARY_DIR}/bench_itch_check.bin)

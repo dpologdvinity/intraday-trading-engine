@@ -4,6 +4,8 @@
 // on several levels per side), runs the bench binary (given as argv[1]) and checks the
 // machine-readable lines: BENCH, RESULT, SELFCHECK and DIGEST, the --in-ram copy (its
 // digest must equal the mmap digest), --prefix-messages, --passes and the exit codes.
+// Built with HFTCORE_BOOK_STATS (as the bench then is), it also checks the BOOK_STATS
+// lines; otherwise it checks that there are none.
 // No real exchange data is used.
 #include <sys/wait.h>
 
@@ -180,6 +182,55 @@ std::string digest_line(const std::string& out) {
   return out.substr(at + 1, end == std::string::npos ? std::string::npos : end - at - 1);
 }
 
+#if HFTCORE_BOOK_STATS
+// Number of occurrences of text in out.
+std::size_t occurrences(const std::string& out, const std::string& text) {
+  std::size_t n = 0;
+  for (std::size_t at = out.find(text); at != std::string::npos; at = out.find(text, at + 1)) ++n;
+  return n;
+}
+
+// Position of text in out (npos if absent).
+std::size_t where(const Run& r, const std::string& text) { return r.out.find(text); }
+
+// The rest of the line after the first occurrence of prefix ("" if there is none).
+std::string line_after(const std::string& out, const std::string& prefix) {
+  const std::size_t at = out.find(prefix);
+  if (at == std::string::npos) return "";
+  const std::size_t from = at + prefix.size(), end = out.find('\n', from);
+  return out.substr(from, end == std::string::npos ? std::string::npos : end - from);
+}
+
+// Checks the body of a "BOOK_STATS <name> count=<n> sum=<n> max=<n> log2=<k>:<c>,..." line:
+// the buckets are ascending, at most 64, nonzero, and add up to the count.
+bool histogram_line_ok(const std::string& body) {
+  unsigned long long count = 0, sum = 0, max = 0;
+  int used = 0;
+  if (std::sscanf(body.c_str(), "count=%llu sum=%llu max=%llu log2=%n", &count, &sum, &max,
+                  &used) != 3 ||
+      used == 0) {
+    return false;
+  }
+  std::string rest = body.substr(static_cast<std::size_t>(used));
+  unsigned long long total = 0;
+  long last = -1;
+  while (!rest.empty()) {
+    unsigned long k = 0, n = 0;
+    int got = 0;
+    if (std::sscanf(rest.c_str(), "%lu:%lu%n", &k, &n, &got) != 2) return false;
+    if (static_cast<long>(k) <= last || k > 64 || n == 0) return false;
+    last = static_cast<long>(k);
+    total += n;
+    rest = rest.substr(static_cast<std::size_t>(got));
+    if (!rest.empty()) {
+      if (rest[0] != ',') return false;
+      rest = rest.substr(1);
+    }
+  }
+  return total == count && (count == 0 || max <= sum);
+}
+#endif
+
 // Checks one full run of passes a, b and c with two repeats and the digest.
 void check_full_run(const Run& r, const std::string& input, std::size_t messages,
                     std::size_t frames, std::size_t span, std::size_t checkpoints) {
@@ -288,6 +339,39 @@ int main(int argc, char** argv) {
   expect_status(reordered, 0, "--passes c,a");
   expect(reordered, "passes=a,c ", "--passes c,a");
   expect(reordered, "SELFCHECK c_matches_b=n/a a_matches_b=n/a", "--passes c,a");
+
+  // Order book counters: printed once, after pass (b)'s last run, only in a counters build.
+  const Run ab = run(cmd + " --passes a,b --repeat 2");
+  expect_status(ab, 0, "--passes a,b");
+#if HFTCORE_BOOK_STATS
+  const char* histograms[] = {"level_search_insert", "level_search_erase", "level_search_reduce",
+                              "level_insert_from_back", "level_erase_from_back",
+                              "level_memmove_bytes", "map_probe_find", "map_probe_insert",
+                              "map_probe_erase", "map_shift_erase", "ref_age_find",
+                              "free_reuse_age"};
+  for (const char* name : histograms) {
+    const std::string prefix = std::string("BOOK_STATS ") + name + " ";
+    if (occurrences(ab.out, prefix) != 1) fail(prefix + "should appear once", ab);
+    if (!histogram_line_ok(line_after(ab.out, prefix))) fail(prefix + "malformed", ab);
+  }
+  for (const char* name : {"map_grow", "pool_growth"}) {
+    const std::string prefix = std::string("BOOK_STATS ") + name + " ";
+    if (occurrences(ab.out, prefix) != 1) fail(prefix + "should appear once", ab);
+  }
+  if (!(where(ab, "RESULT pass=b run=2") < where(ab, "BOOK_STATS level_search_insert "))) {
+    fail("BOOK_STATS should follow pass (b)'s last run", ab);
+  }
+  // 12 adds, 1 replace and 1 more add per stock and round: 3 * 4 * 14 = 168 insertions.
+  expect(ab, "BOOK_STATS level_search_insert count=168 ", "BOOK_STATS");
+  expect(ab, "BOOK_STATS map_probe_insert count=168 ", "BOOK_STATS");
+  expect(ab, "BOOK_STATS map_grow grows=0 slots_rehashed=0\n", "BOOK_STATS");
+  expect(ab, "BOOK_STATS pool_growth appended=", "BOOK_STATS");
+  expect(ab, " reallocations=", "BOOK_STATS");
+  expect(ab, " bytes_copied=", "BOOK_STATS");
+  expect_not(none, "BOOK_STATS", "--passes none --digest");
+#else
+  expect_not(ab, "BOOK_STATS", "a build without HFTCORE_BOOK_STATS");
+#endif
 
   // Cachegrind markers: only with --passes b --repeat 1.
   const Run cg = run(cmd + " --passes b --repeat 1 --cg-start 10 --cg-count 20");
