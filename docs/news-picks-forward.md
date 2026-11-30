@@ -9,6 +9,10 @@ broker; results over a few days cannot establish an edge.
 | 2026-10-19 | INTC, NBIS, CRWV | CRWV | 64.16 | 61.18 | -45.68 | -464 |
 | 2026-10-19 | INTC, NBIS, CRWV | INTC | 94.83 | 92.22 | -27.17 | -274 |
 | 2026-10-19 | INTC, NBIS, CRWV | NBIS | 172.79 | 170.88 | -10.81 | -111 |
+| 2026-10-20 | bot not running | - | | | | |
+| 2026-10-21 | bot not running | - | | | | |
+| 2026-10-22 | bot not running | - | | | | |
+| 2026-10-23 | bot not running | - | | | | |
 | 2026-10-26 | LITE, TSLA, MS | LITE | 760.33 | 817.80 | +74.44 | +756 |
 | 2026-10-26 | LITE, TSLA, MS | MS | 181.92 | 183.77 | +10.05 | +102 |
 | 2026-10-26 | LITE, TSLA, MS | TSLA | 388.38 | 391.16 | +7.10 | +72 |
@@ -19,11 +23,16 @@ broker; results over a few days cannot establish an edge.
 | 2026-10-29 | - | AMAT | - | 418.59 | +39.94 | +406 |
 | 2026-10-29 | - | AVGO | - | 342.61 | -17.98 | -182 |
 | 2026-10-29 | - | TSLA | - | 406.21 | -5.56 | -56 |
+| 2026-10-30 | bot not running | - | | | | |
+| 2026-11-02 | bot not running | - | | | | |
+| 2026-11-03 | bot not running | - | | | | |
+| 2026-11-04 | bot not running | - | | | | |
 | 2026-11-05 | BAC, BA, CRM | - | | | | |
 | 2026-11-06 | LITE, LRCX, SNDK | LITE | 537.74 | 537.23 | -0.98 | -9 |
 | 2026-11-06 | LITE, LRCX, SNDK | LRCX | 202.72 | 200.60 | -10.12 | -105 |
 | 2026-11-06 | LITE, LRCX, SNDK | SNDK | 858.29 | 834.45 | -26.32 | -278 |
 | 2026-11-09 | WDC, STX, SNDK | SNDK | 841.16 | 896.00 | +62.28 | +652 |
+| 2026-11-10 | bot not running | - | | | | |
 | 2026-11-11 | NBIS, WDC, STX | NBIS | 151.07 | 154.09 | +19.23 | +200 |
 | 2026-11-11 | NBIS, WDC, STX | STX | 542.15 | 550.70 | +15.54 | +158 |
 | 2026-11-11 | NBIS, WDC, STX | WDC | 307.84 | 311.81 | +12.72 | +129 |
@@ -38,6 +47,14 @@ broker; results over a few days cannot establish an edge.
 | 2026-11-17 | ORCL, INTC, CSCO | AMZN | - | 258.25 | -14.21 | -144 |
 | 2026-11-17 | ORCL, INTC, CSCO | TSLA | - | 380.86 | -10.93 | -111 |
 | 2026-11-17 | ORCL, INTC, CSCO | TXN | - | 295.67 | +15.16 | +154 |
+| 2026-11-18 | bot not running | - | | | | |
+| 2026-11-19 | bot not running | - | | | | |
+| 2026-11-20 | bot not running | - | | | | |
+| 2026-11-23 | bot not running | - | | | | |
+| 2026-11-24 | bot not running | - | | | | |
+| 2026-11-25 | bot not running | - | | | | |
+| 2026-11-27 | bot not running | - | | | | |
+| 2026-11-30 | bot not running | - | | | | |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
