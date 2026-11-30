@@ -7,6 +7,21 @@ broker; results over a few days cannot establish an edge.
 | Session | Picks | Stock | Bought | Sold | Net $ | bp |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | 2026-11-06 | SNDK, LITE, MU, STX, DELL, WDC, INTC, AMD, AMAT, LRCX | - | | | | |
+| 2026-11-09 | - | - | | | | |
+| 2026-11-10 | bot not running | - | | | | |
+| 2026-11-11 | - | - | | | | |
+| 2026-11-12 | - | - | | | | |
+| 2026-11-13 | - | - | | | | |
+| 2026-11-16 | - | - | | | | |
+| 2026-11-17 | - | - | | | | |
+| 2026-11-18 | bot not running | - | | | | |
+| 2026-11-19 | - | - | | | | |
+| 2026-11-20 | bot not running | - | | | | |
+| 2026-11-23 | - | - | | | | |
+| 2026-11-24 | - | - | | | | |
+| 2026-11-25 | - | - | | | | |
+| 2026-11-27 | bot not running | - | | | | |
+| 2026-11-30 | - | - | | | | |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
