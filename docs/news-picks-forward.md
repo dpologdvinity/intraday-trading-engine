@@ -59,6 +59,12 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-02 | bot not running | - | | | | |
 | 2026-12-03 | bot not running | - | | | | |
 | 2026-12-04 | bot not running | - | | | | |
+| 2026-12-07 | AMD, CRWV, TSLA | AMD | 424.60 | 428.08 | +8.06 | +82 |
+| 2026-12-07 | AMD, CRWV, TSLA | CRWV | 45.20 | 45.06 | -2.89 | -31 |
+| 2026-12-07 | AMD, CRWV, TSLA | CSCO | - | 111.32 | +152.04 | +1541 |
+| 2026-12-07 | AMD, CRWV, TSLA | INTC | - | 54.84 | +1.07 | +11 |
+| 2026-12-07 | AMD, CRWV, TSLA | ORCL | - | 93.01 | -226.51 | -2287 |
+| 2026-12-07 | AMD, CRWV, TSLA | TSLA | 360.84 | 368.71 | +21.15 | +218 |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
@@ -71,5 +77,6 @@ broker; results over a few days cannot establish an edge.
 | 2026-11-11 | +47.48 | +1.62% | +94.12 |
 | 2026-11-13 | -13.66 | -0.23% | +80.46 |
 | 2026-11-17 | -9.98 | -0.34% | +70.49 |
+| 2026-12-07 | -47.08 | -0.81% | +23.41 |
 
-Total +70.49 over 28 trades on 9 sessions.
+Total +23.41 over 34 trades on 10 sessions.
