@@ -341,6 +341,25 @@ def test_fees_posted_before_a_run_started_are_not_counted_again(tmp_path):
         broker.close()
 
 
+def test_fee_rows_that_round_differently_from_the_cash_change_are_still_booked(tmp_path):
+    """news-picks stopped 2026-11-18: three fee rows (-0.01, -0.01, -0.07) summed to -0.09
+    while cash fell -0.08 (the broker rounds each row), and with no fills since the last
+    anchor the tolerance was zero, so a cent of rounding stopped the run."""
+    exchange = Exchange()
+    broker = portfolio(tmp_path, exchange)
+    try:
+        assert broker.reconcile()
+        exchange.cash -= Decimal("0.08")
+        exchange.activities = [
+            {"id": "f1", "activity_type": "FEE", "date": "2026-10-09", "net_amount": "-0.01"},
+            {"id": "f2", "activity_type": "FEE", "date": "2026-10-09", "net_amount": "-0.01"},
+            {"id": "f3", "activity_type": "FEE", "date": "2026-10-09", "net_amount": "-0.07"},
+        ]
+        assert broker.reconcile()
+    finally:
+        broker.close()
+
+
 def test_fees_on_days_the_run_sold_are_split_by_sale_proceeds(tmp_path):
     exchange = Exchange()
     broker = portfolio(tmp_path, exchange)

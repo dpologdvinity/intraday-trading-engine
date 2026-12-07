@@ -234,7 +234,8 @@ class PortfolioBroker:
             )
         ]
         total = sum((decimal(r["net_amount"]) for r in new), Decimal(0))
-        if not new or abs(difference - total) > tolerance:
+        # The broker rounds every activity row to the cent, so allow a cent per row.
+        if not new or abs(difference - total) > tolerance + Decimal("0.01") * len(new):
             return None
         booked = Decimal(0)
         external = self.extra.setdefault("external_fees", [])
