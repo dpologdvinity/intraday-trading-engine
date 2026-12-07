@@ -63,3 +63,31 @@ before costs.
   trading costs. Any strategy must beat that, on data it never saw.
 - Live paper trading finds bugs that tests miss: in the first session, an opening
   burst, cent rounding, REST latency and auction-order handling.
+
+## 2026-12-07: paper bots down for weeks (news-picks and momentum)
+
+**Problem.** The forward records showed "bot not running" for every market day from
+2026-11-24 to 2026-12-04, and `momentum` had never completed a session. Three causes:
+
+1. **`.venv` was missing from the checkout.** The cron watchdog and `@reboot` entries
+   ran `.venv/bin/python` and failed with `nice: '.venv/bin/python': No such file or
+   directory`, so nothing restarted. Fix: `uv venv --python 3.12 .venv`, then
+   `uv pip install --index-strategy unsafe-best-match -r requirements-train.txt` (the
+   PyTorch CPU index lacks some pinned versions, so the default strategy fails) and
+   `uv pip install --no-deps -e .`.
+2. **news-picks stopped on `broker cash mismatch` (2026-11-18) and re-stopped on every
+   restart.** Alpaca booked three fee rows for 11-16 and 11-17 (-0.01, -0.01, -0.07,
+   sum -0.09) while cash fell -0.08, because the broker rounds each row. With no fills
+   since the last cash anchor the tolerance was zero, so `_book_income` rejected the
+   fees. Fix: `PortfolioBroker._book_income` allows one cent of rounding per fee row
+   (regression test `test_fee_rows_that_round_differently_from_the_cash_change_are_still_booked`).
+3. **momentum stops on `broker inventory mismatch: SNDK` (open).** Its ledger holds 1.55
+   SNDK while the second paper account holds 12.38 (and nine other stocks). The ledger
+   and the broker have diverged; this is not rounding. The run stays down until the
+   owner decides: liquidate the second account and start `momentum` fresh (loses its
+   state), or reconstruct the ledger from broker fills.
+
+**Result.** news-picks restarted on the fixed code. Momentum has no completed session.
+**Lesson.** The watchdog only checks that the process exists; it cannot tell a missing
+interpreter or a latched stop from a healthy run. A check on the run's last-heartbeat
+or the `.out` tail would catch both.
