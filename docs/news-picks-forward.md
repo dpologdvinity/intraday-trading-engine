@@ -73,6 +73,9 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-10 | TSLA, CRM, AVGO | INTC | - | 56.31 | +6.75 | +70 |
 | 2026-12-10 | TSLA, CRM, AVGO | NBIS | - | 95.58 | +1.23 | +12 |
 | 2026-12-10 | TSLA, CRM, AVGO | TSLA | 351.06 | 349.28 | -5.07 | -51 |
+| 2026-12-11 | NBIS, AMD, SNDK | AMD | 407.33 | 421.39 | +34.15 | +345 |
+| 2026-12-11 | NBIS, AMD, SNDK | NBIS | 89.81 | 84.48 | -58.77 | -594 |
+| 2026-12-11 | NBIS, AMD, SNDK | SNDK | 86.76 | 86.22 | -6.39 | -62 |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
@@ -87,5 +90,6 @@ broker; results over a few days cannot establish an edge.
 | 2026-11-17 | -9.98 | -0.34% | +70.49 |
 | 2026-12-07 | -47.08 | -0.81% | +23.41 |
 | 2026-12-10 | -54.45 | -0.93% | -31.04 |
+| 2026-12-11 | -31.01 | -1.03% | -62.05 |
 
-Total -31.04 over 40 trades on 11 sessions.
+Total -62.05 over 43 trades on 12 sessions.
