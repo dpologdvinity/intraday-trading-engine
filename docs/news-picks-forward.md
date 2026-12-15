@@ -76,6 +76,8 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-11 | NBIS, AMD, SNDK | AMD | 407.33 | 421.39 | +34.15 | +345 |
 | 2026-12-11 | NBIS, AMD, SNDK | NBIS | 89.81 | 84.48 | -58.77 | -594 |
 | 2026-12-11 | NBIS, AMD, SNDK | SNDK | 86.76 | 86.22 | -6.39 | -62 |
+| 2026-12-14 | - | - | | | | |
+| 2026-12-15 | - | - | | | | |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
