@@ -78,6 +78,9 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-11 | NBIS, AMD, SNDK | SNDK | 86.76 | 86.22 | -6.39 | -62 |
 | 2026-12-14 | - | - | | | | |
 | 2026-12-15 | - | - | | | | |
+| 2026-12-16 | SNDK, STX, NBIS | NBIS | 88.18 | 93.66 | +57.05 | +622 |
+| 2026-12-16 | SNDK, STX, NBIS | SNDK | 88.75 | 92.12 | +38.51 | +380 |
+| 2026-12-16 | SNDK, STX, NBIS | STX | 556.00 | 566.88 | +19.62 | +196 |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
@@ -93,5 +96,6 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-07 | -47.08 | -0.81% | +23.41 |
 | 2026-12-10 | -54.45 | -0.93% | -31.04 |
 | 2026-12-11 | -31.01 | -1.03% | -62.05 |
+| 2026-12-16 | +115.18 | +3.93% | +53.13 |
 
-Total -62.05 over 43 trades on 12 sessions.
+Total +53.13 over 46 trades on 13 sessions.
