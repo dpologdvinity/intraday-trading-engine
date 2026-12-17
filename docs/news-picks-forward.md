@@ -81,6 +81,8 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-16 | SNDK, STX, NBIS | NBIS | 88.18 | 93.66 | +57.05 | +622 |
 | 2026-12-16 | SNDK, STX, NBIS | SNDK | 88.75 | 92.12 | +38.51 | +380 |
 | 2026-12-16 | SNDK, STX, NBIS | STX | 556.00 | 566.88 | +19.62 | +196 |
+| 2026-12-17 | INTC, AMAT, DELL | AMAT | 321.56 | 324.15 | +8.25 | +81 |
+| 2026-12-17 | INTC, AMAT, DELL | INTC | 55.89 | 58.08 | +38.04 | +392 |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
@@ -97,5 +99,6 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-10 | -54.45 | -0.93% | -31.04 |
 | 2026-12-11 | -31.01 | -1.03% | -62.05 |
 | 2026-12-16 | +115.18 | +3.93% | +53.13 |
+| 2026-12-17 | +46.29 | +2.32% | +99.42 |
 
-Total +53.13 over 46 trades on 13 sessions.
+Total +99.42 over 48 trades on 14 sessions.
