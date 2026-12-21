@@ -162,3 +162,106 @@ Status: the IBKR article could not be read (HTTP 403 on WebFetch; not retried or
 
 1. Walk-forward next-day long/flat rule on a broad set of US stocks with a 5 bp per side cost and a holding-the-same-stocks benchmark.
 2. High-volatility regime filter using expanding-window GMM, compared against the unfiltered strategy on the same test years.
+
+## Web articles batch 2: Alister Scott (Medium), Alpaca Learn, GeeksforGeeks
+
+Fetched 2026-12-21 with WebFetch. Two of four pages returned HTTP 403 and were not
+circumvented: they are recorded as unread.
+
+### 1. Alister Scott, "Best Machine Learning Models for Algorithmic Trading Explained Simply"
+
+URL: https://medium.com/@alister.scott/best-machine-learning-models-for-algorithmic-trading-explained-simply-6c7fbe874fa5
+
+Status: UNREAD (HTTP 403 on first attempt). Author/date, content and ideas unknown. No
+claims from this article are used anywhere in this repo.
+
+### 2. Stephen Coley, "Trader to Trader: How to Get Started with Machine Learning in Trading" (Alpaca Learn)
+
+URL: https://alpaca.markets/learn/how-to-get-started-with-machine-learning-in-trading
+Author/date: Stephen Coley (financial mathematics master's student), 2025-03-11.
+
+Summary: a proof-of-concept that predicts AAPL returns and paper-trades them through
+Alpaca. Data: 1-minute AAPL bars (about a year for training), pulled each minute live.
+Features: Bollinger Bands, SMAs and RSI, normalized by distance from the last close
+divided by EWMA volatility, plus price/volume features (code not shared). Label:
+15-minute forward return, top 25% = buy, bottom 25% = sell, middle = hold. Model:
+CatBoost classifier (optional GPU), saved with joblib. Validation: forward-chaining
+(walk-forward) with ROC/AUC and confusion matrices. Execution: market orders, one
+symbol, size from account value with a 2x margin assumption. Claimed results: none
+(no return, Sharpe, drawdown or accuracy figures); the author calls it rudimentary.
+
+New testable ideas (candidates for the ledger, none pre-registered):
+- **Volatility-normalized indicator features (medium).** Express RSI, Bollinger and SMA
+  distances as (close - indicator) / EWMA vol so features are scale-free across the 69
+  symbols. D or M. Check the existing feature set for this before building; likely
+  cheap and only a feature-quality improvement.
+- **Tail-quantile ternary label with abstain class (medium).** Label = top 25% buy,
+  bottom 25% (flat for long-only), middle = no trade, on 15-60 minute or 1-day
+  horizons; train CatBoost and trade only the buy tail. Rule: enter at the next bar
+  open when P(buy) exceeds a cost-derived threshold. M or D. Related to stub 10 and 5
+  above but adds a middle class to teach the model to abstain.
+- **CatBoost with native categorical symbol and sector (low).** Symbol and sector as
+  categorical features instead of one model per symbol or one-hot, with ordered target
+  statistics (leak-safe inside folds). D. Pairs with stub 13.
+- **Pooled 15-minute horizon test on the 69 stocks (low).** The article's own setup,
+  pooled; expect a loss to costs (our spread-crossing hurdle at 5 s to 30 min is
+  already documented), so it is useful mainly as a cheap null result.
+
+Alpaca capabilities mentioned that the project may not use yet: `StockQuotesRequest`
+and `StockTradesRequest` for historical quotes/trades; `CorporateActionsRequest`
+(splits and dividends, relevant to adjusted data and dividend booking); bracket,
+stop, stop-limit and trailing-stop order requests (`StopLossRequest`,
+`TakeProfitRequest`, `TrailingStopOrderRequest`) usable for server-side exits that
+survive a host sleep, which has killed the bots before; `GetAssetsRequest` for
+tradable/fractionable filters; account buying-power and margin multiplier fields (our
+system is long-only cash, so not needed). It mentions `feed='sip'` for historical
+pulls; whether the free plan allows that must be checked against Alpaca's current
+docs before relying on it (we use IEX). The article does not mention the news API or
+fractional orders.
+
+Evidence assessment: educational demo, no reported numbers, so there is no
+out-of-sample or cost evidence to weigh; walk-forward is stated but not shown.
+Market orders and one share per signal imply costs were ignored; look-ahead status
+cannot be checked because the feature code is not shared.
+
+### 3. GeeksforGeeks, "Machine Learning in Trading: Revolutionizing the Financial Markets"
+
+URL: https://www.geeksforgeeks.org/machine-learning/machine-learning-in-trading-revolutionizing-the-financial-markets
+Author/date: not stated (GeeksforGeeks staff content), last updated 2024-08-08.
+
+Summary: a conceptual overview with no experiments. Data named: historical prices,
+news, social media and financial reports for sentiment, economic indicators, real-time
+market data. Features and labels are not defined. Models listed: linear regression,
+SVR, decision trees, ARIMA, LSTM, CNN, NLP sentiment, clustering of similar stocks,
+reinforcement learning in simulated markets. Validation: none described, only a
+warning about overfitting. Claimed results: qualitative only (unnamed funds
+"outperform traditional approaches", sentiment gives "early warnings").
+
+New testable ideas:
+- **Cluster-neutral relative strength (low).** Cluster the 69 stocks on rolling
+  60-day return correlation (not sector labels), rank momentum within cluster, hold the
+  top of each cluster. D. Overlaps stub 13; the difference is data-driven clusters
+  re-fit inside each fold.
+- **Downturn-probability exposure scaler (low).** Classifier for P(index drawdown over
+  the next 10 days exceeds 5%), scale the sleeve's gross exposure down as P rises. D.
+  Overlaps survey item 8 (regime overlay); treat it as a variant of it, not new.
+- Nothing else is concrete enough to test; RL and LSTM are already covered by our RL
+  search and prior grids.
+
+Evidence assessment: marketing-style survey, no data, no validation, no costs, no
+numbers; zero evidential value for any strategy claim.
+Alpaca capabilities: none mentioned.
+
+### 4. Retry: Analytics Vidhya, "How I'm using machine learning to trade in the stock market"
+
+URL: https://medium.com/analytics-vidhya/how-im-using-machine-learning-to-trade-in-the-stock-market-3ba981a2ffc2
+Status: blocked again (HTTP 403 on the plain retry). Unread.
+
+### Most testable ideas overall
+
+1. Tail-quantile ternary label with abstain class and cost-derived threshold (builds on
+   stubs 5 and 10), cheap on existing daily and minute data.
+2. Volatility-normalized indicator features with CatBoost and native symbol/sector
+   categoricals inside purged folds (with stub 13).
+3. Server-side bracket/stop orders for exits (infrastructure, not a signal): removes
+   the missed-sell failure mode when the host sleeps; needs owner OK before paper use.
