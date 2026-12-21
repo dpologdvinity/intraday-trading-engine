@@ -9,10 +9,16 @@ that timing, so a sleeve never touches future bars: `SleeveView` only exposes sl
 `edge_gate` drops targets whose claimed edge does not clear a multiple of the round-trip
 cost, using the shared cost model (`hft.ml.fills`): the estimated half-spread with its
 half-cent floor plus slippage, paid on entry and exit.
+
+`SeriesSleeve` wraps a precomputed out-of-sample daily return series (a trained model's
+`oos-daily.npy`) as a sleeve. It holds no book and issues no targets. A series sleeve's
+costs are those baked into the series, and the backtester adds none: it contributes the
+series value for each date as that sleeve's sub-portfolio return.
 """
 
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import pairwise
 from typing import Protocol, runtime_checkable
 
 import numpy as np
@@ -109,6 +115,48 @@ class Sleeve(Protocol):
     def targets(self, view: SleeveView) -> list[Target]:
         """Target weights decided after the close of `view.row`; `[]` means hold."""
         ...
+
+
+class SeriesSleeve:
+    """A sleeve that is a precomputed daily return series rather than a book of positions.
+
+    `dates` are `YYYY-MM-DD` strings, strictly increasing, and `daily[i]` is the return
+    earned on `dates[i]`. The backtester detects this class by its `daily_return`
+    attribute and uses `daily_return(date)` as the sleeve's return for that row, so the
+    allocator sees the series only up to the current row, like any other sleeve. The
+    series carries its own costs; nothing is charged on top. Dates the series does not
+    cover return 0.0, and the allocator's evidence starts at the first covered date.
+    """
+
+    hold = 1
+    exempt_from_edge_gate = True
+
+    def __init__(self, name: str, horizon: Horizon, dates: np.ndarray, daily: np.ndarray) -> None:
+        dates_list = [str(d) for d in np.asarray(dates).ravel()]
+        values = np.asarray(daily, float).ravel()
+        if len(dates_list) != len(values):
+            raise ValueError(
+                f"dates and daily must have the same length: {len(dates_list)} != {len(values)}"
+            )
+        if not np.isfinite(values).all():
+            raise ValueError("daily returns must be finite")
+        if any(a >= b for a, b in pairwise(dates_list)):
+            raise ValueError("dates must be strictly increasing")
+        self.name = name
+        self.horizon = horizon
+        self._by_date = dict(zip(dates_list, (float(v) for v in values), strict=True))
+
+    def targets(self, view: SleeveView) -> list[Target]:
+        """A series sleeve holds no positions."""
+        return []
+
+    def covers(self, date: str) -> bool:
+        """True when the series has a value on `date`."""
+        return str(date) in self._by_date
+
+    def daily_return(self, date: str) -> float:
+        """The series value on `date`, or 0.0 when the series does not cover it."""
+        return self._by_date.get(str(date), 0.0)
 
 
 def round_trip_cost_bps(half_spread_bps_estimate: float, price: float) -> float:

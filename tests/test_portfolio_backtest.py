@@ -6,9 +6,10 @@ import pytest
 from hft.ideas.harness import per_row_costs
 from hft.ideas.signals import Bars
 from hft.ml.evaluate import TRADING_DAYS, deflated_sharpe
+from hft.portfolio import backtest
 from hft.portfolio.allocator import AllocatorConfig
 from hft.portfolio.backtest import BacktestConfig, BacktestResult, simulate, success_report
-from hft.portfolio.sleeve import Horizon, SleeveView, Target
+from hft.portfolio.sleeve import Horizon, SeriesSleeve, SleeveView, Target
 from hft.portfolio.sleeves.fallback import FallbackSleeve
 
 
@@ -447,3 +448,103 @@ def test_success_report_stress_year_is_independent_of_the_criteria_window():
     assert report["months_total"] == 24
     missing = success_report(result, years=(2023, 2024), stress_year=2021, trials=125)
     assert np.isnan(missing["stress_year_pct"])  # a year with no rows is not a number
+
+
+def test_series_sleeve_returns_zero_for_missing_dates():
+    sleeve = SeriesSleeve(
+        "model",
+        Horizon.DAYS,
+        np.array(["2020-01-02", "2020-01-03", "2020-01-06"]),
+        np.array([0.001, -0.002, 0.003]),
+    )
+    assert sleeve.daily_return("2020-01-03") == pytest.approx(-0.002)
+    assert sleeve.daily_return("2020-01-04") == 0.0
+    assert sleeve.daily_return("1999-01-01") == 0.0
+    assert sleeve.exempt_from_edge_gate is True
+    assert sleeve.hold == 1
+    assert sleeve.targets(SleeveView(_bars(np.full((3, 1), 50.0)), 1)) == []
+    with pytest.raises(ValueError, match="length"):
+        SeriesSleeve("m", Horizon.DAYS, np.array(["2020-01-02"]), np.array([0.1, 0.2]))
+    with pytest.raises(ValueError, match="finite"):
+        SeriesSleeve("m", Horizon.DAYS, np.array(["2020-01-02"]), np.array([np.nan]))
+    with pytest.raises(ValueError, match="increasing"):
+        SeriesSleeve(
+            "m", Horizon.DAYS, np.array(["2020-01-03", "2020-01-02"]), np.array([0.1, 0.2])
+        )
+
+
+def test_simulate_blends_series_sleeve_by_weight():
+    rows = 120
+    bars = _bars(np.full((rows, 1), 50.0))
+    rng = np.random.default_rng(3)
+    series = 0.001 + 0.0005 * rng.standard_normal(rows)  # about 10 bp a day, mild noise
+    sleeve = SeriesSleeve("model", Horizon.DAYS, bars.dates, series)
+    spreads = {"S0": 2.0}
+    result = simulate(
+        bars,
+        [sleeve],
+        _cash_fallback(spreads),
+        spreads,
+        BacktestConfig(first_allocation_rows=30, rebalance_every=5),
+    )
+    np.testing.assert_array_equal(result.sleeve_daily["model"], series)
+    date_row = {d: r for r, d in enumerate(result.dates)}
+    weight = np.zeros(rows)  # weight applied at each row, as decided on an earlier date
+    for date, weights, _ in result.weights_by_date:
+        weight[date_row[date] + 1 :] = weights["model"]
+    assert weight[-1] > 0.0  # the allocator did fund the sleeve
+    # The cash fallback earns nothing, so the portfolio is exactly weight * series: the
+    # backtester adds no cost or book accounting of its own to a series sleeve.
+    np.testing.assert_allclose(result.portfolio_daily, weight * series, atol=1e-15)
+    assert result.unresolved_positions == {}
+
+
+def test_series_sleeve_allocator_sees_only_past():
+    rows, late = 120, 20
+    bars = _bars(np.full((rows, 1), 50.0))
+    series = np.zeros(rows)
+    series[rows - late :] = 0.02  # positive only in the final rows
+    sleeve = SeriesSleeve("late", Horizon.DAYS, bars.dates, series)
+    spreads = {"S0": 2.0}
+    result = simulate(
+        bars,
+        [sleeve],
+        _cash_fallback(spreads),
+        spreads,
+        BacktestConfig(first_allocation_rows=10, rebalance_every=1),
+    )
+    date_row = {d: r for r, d in enumerate(result.dates)}
+    weight_at = {date_row[d]: w["late"] for d, w, _ in result.weights_by_date}
+    first_gain = rows - late
+    assert all(weight_at[r] == 0.0 for r in weight_at if r < first_gain)
+    assert weight_at[first_gain] > 0.0  # funded the moment the gain has been realised
+    assert np.all(result.portfolio_daily[: first_gain + 1] == 0.0)
+
+
+def test_series_sleeve_evidence_starts_at_first_covered_date(monkeypatch):
+    rows, start = 120, 60
+    bars = _bars(np.full((rows, 1), 50.0))
+    rng = np.random.default_rng(5)
+    series = 0.001 + 0.0005 * rng.standard_normal(rows - start)
+    sleeve = SeriesSleeve("short", Horizon.DAYS, bars.dates[start:], series)
+    seen: list[np.ndarray] = []
+    real_allocate = backtest.allocate
+
+    def spy(evidence, config, seed):
+        seen.append(np.array(evidence["short"].validation_daily))
+        return real_allocate(evidence, config, seed=seed)
+
+    monkeypatch.setattr(backtest, "allocate", spy)
+    spreads = {"S0": 2.0}
+    result = simulate(
+        bars,
+        [sleeve],
+        _cash_fallback(spreads),
+        spreads,
+        BacktestConfig(first_allocation_rows=10, rebalance_every=1),
+    )
+    assert np.all(result.sleeve_daily["short"][:start] == 0.0)
+    np.testing.assert_array_equal(result.sleeve_daily["short"][start:], series)
+    for row, evidence in zip(range(10, rows - 1), seen, strict=True):
+        # No zeros before the series exists; entries start at the first covered row.
+        np.testing.assert_array_equal(evidence, series[: max(row - start + 1, 0)])
