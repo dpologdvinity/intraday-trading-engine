@@ -654,3 +654,22 @@ def test_backtest_costs_match_harness_on_split_bars(monkeypatch):
         assert prices["S0"] == pytest.approx(ADJUSTED * bars.factors[row, 0])
         gate_cost = round_trip_cost_bps(0.0, prices["S0"]) / 1e4
         assert gate_cost == pytest.approx(2 * costs[row])
+
+
+def test_round_trip_held_across_the_split_costs_each_leg_at_its_own_factor():
+    bars = split_bars(rows=9, split_row=4)  # factor 4 (traded 100) on rows 0-3, 1 from row 4
+    spreads = {"S0": 0.0}  # the half-cent floor sets the whole spread
+    # Decide after row 2 (fill at row 3, before the split) and sell after row 3 (fill at row
+    # 4, the split session): the position is held across the split.
+    sleeve = _RoundTrips(buys={2}, sells={3})
+    config = BacktestConfig(first_allocation_rows=2)
+    result = simulate(bars, [sleeve], _cash_fallback(spreads), spreads, config)
+    entry = (floor_bp(100.0) + 1.0) / 1e4  # row 3: factor 4
+    exit_ = (floor_bp(25.0) + 1.0) / 1e4  # row 4: factor 1
+    assert bars.factors[3, 0] == 4.0 and bars.factors[4, 0] == 1.0
+    daily = result.sleeve_daily["trips"]
+    realised = 1 - (1 + daily[3]) * (1 + daily[4])  # flat adjusted prices: all of it is cost
+    assert realised == pytest.approx(1 - (1 - exit_) / (1 + entry), abs=1e-15)
+    # Neither the entry's factor nor the exit's priced both legs.
+    assert realised != pytest.approx(1 - (1 - entry) / (1 + entry), abs=1e-9)
+    assert realised != pytest.approx(1 - (1 - exit_) / (1 + exit_), abs=1e-9)
