@@ -166,8 +166,9 @@ paper money. **Method.** `scripts/portfolio_backtest.py` runs the nested walk-fo
 backtester (`hft/portfolio/backtest.py`) on 68 symbols, bars 2016-01-04 to 2022-12-30,
 open-to-open with half-spread plus 1 bp slippage per side, at 1x and 3x costs (the 3x run
 reprices the same decisions; transfers between sleeves are cost-free). Success rule: at
-least 20 positive calendar months over 2021-2022, a positive 2022 and a deflated Sharpe
-above 0.5 (125 trials). **Result.** FAIL at both cost levels. Total return 2021-2022 +1.3%
+1x costs at least 20 positive calendar months over 2021-2022, a positive 2022 and a
+deflated Sharpe above 0.5 (125 trials), and the 3x-cost run must have a positive total
+return. **Result.** FAIL at both cost levels. Total return 2021-2022 +1.3%
 at 1x and +1.1% at 3x, against +12.8% for holding the same symbols and +0.5% for the
 fallback alone; 10 of 24 months positive; 2022 -21.7%; maximum drawdown 25.0%; deflated
 Sharpe 0.01. The 2022 loss is mostly the fallback itself: it held its five names through

@@ -428,3 +428,22 @@ def test_position_that_never_prices_again_stays_unresolved():
     assert np.all(np.isfinite(daily))
     report = success_report(result, years=(2020, 2020), trials=125)
     assert report["unresolved_positions"] == 1
+
+
+def test_success_report_stress_year_is_independent_of_the_criteria_window():
+    """A holdout-style report (2023-2024) still measures 2022 from the full series."""
+    sizes = {year: len(_sessions(year)) for year in (2022, 2023, 2024)}
+    stress = np.full(sizes[2022], -0.001)
+    result = _report_result(
+        {
+            2022: stress,
+            2023: np.full(sizes[2023], 0.001),
+            2024: np.full(sizes[2024], 0.001),
+        }
+    )
+    report = success_report(result, years=(2023, 2024), stress_year=2022, trials=125)
+    assert report["stress_year_pct"] == pytest.approx((np.prod(1 + stress) - 1) * 100)
+    assert report["stress_year_pct"] < 0 < report["total_pct"]
+    assert report["months_total"] == 24
+    missing = success_report(result, years=(2023, 2024), stress_year=2021, trials=125)
+    assert np.isnan(missing["stress_year_pct"])  # a year with no rows is not a number

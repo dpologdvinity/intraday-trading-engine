@@ -239,7 +239,6 @@ The development dry run (2016-2022 bars, criteria over 2021-2022) fails: +1.3% t
 
 ```bash
 .venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development --out docs/portfolio-backtest-results.md
-.venv/bin/python scripts/try_idea.py --signal momentum --param lookback=252 --param skip=21 --param top=10 --hold 21
 ```
 
 ## Documentation

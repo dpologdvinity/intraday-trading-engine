@@ -90,12 +90,45 @@ def test_cli_default_split_never_loads_holdout(monkeypatch, tmp_path):
     assert "2022-12-30" in text and "2023-01" not in text  # bars stop with the development years
 
 
-def test_cli_holdout_flag_is_the_only_way_to_request_holdout_bars(monkeypatch, tmp_path):
+def test_cli_holdout_flag_is_the_only_way_to_request_holdout_bars(monkeypatch, tmp_path, capsys):
     module = _module()
     requested: list[str] = []
     _patch(module, monkeypatch, requested)
-    assert module.main(["--root", str(tmp_path), "--out", str(tmp_path / "h.md"), "--holdout"]) == 0
+    results = []
+    real_simulate = module.simulate
+
+    def recording_simulate(*args, **kwargs):
+        results.append(real_simulate(*args, **kwargs))
+        return results[-1]
+
+    monkeypatch.setattr(module, "simulate", recording_simulate)
+    out = tmp_path / "h.md"
+    assert module.main(["--root", str(tmp_path), "--out", str(out), "--holdout"]) == 0
     assert requested == ["development", "holdout"]
+    assert "holdout is spent" in capsys.readouterr().err
+    one_x = results[0]
+    assert one_x.dates[0] == "2016-01-04" and one_x.dates[-1] >= "2024-12-01"
+    expected_stress = (
+        np.prod(1 + one_x.portfolio_daily[np.char.startswith(one_x.dates, "2022")]) - 1
+    ) * 100
+    report = module.success_report(one_x, years=(2023, 2024), stress_year=2022, trials=125)
+    assert report["months_total"] == 24
+    assert np.isfinite(report["stress_year_pct"])
+    assert report["stress_year_pct"] == pytest.approx(expected_stress)
+    text = out.read_text()
+    assert "Stress year 2022" in text and f"{expected_stress:+.1f}%" in text
+    assert "Total return 2023-2024" in text
+
+
+def test_concat_refuses_overlapping_or_reversed_dates():
+    module = _module()
+    early = _synthetic_bars("2016-01-04", "2017-01-01")
+    late = _synthetic_bars("2017-01-02", "2018-01-01")
+    assert len(module._concat(early, late).dates) == len(early.dates) + len(late.dates)
+    with pytest.raises(ValueError, match="strictly increase"):
+        module._concat(late, early)
+    with pytest.raises(ValueError, match="strictly increase"):
+        module._concat(early, early)
 
 
 def test_cli_refuses_the_test_split(monkeypatch, tmp_path, capsys):
@@ -128,6 +161,14 @@ def test_render_leads_with_percent_and_pass_line():
 def test_render_shows_pass_and_only_the_last_twelve_allocation_rows():
     module = _module()
     text = module.render(_report(True), _report(True), _weights(15))
-    assert "PASS" in text and "FAIL" not in text
+    assert "**Result: PASS.**" in text and "FAIL" not in text
     assert "2022-12-15" in text and "2022-12-04" in text
     assert "2022-12-03" not in text
+
+
+def test_render_verdict_needs_a_positive_3x_run():
+    module = _module()
+    text = module.render(_report(True), _report(True, total=-0.5), _weights(3))
+    assert "**Result: FAIL.**" in text
+    assert "3x-cost run must have a positive total return" in text
+    assert "**Result: PASS.**" in module.render(_report(True), _report(True), _weights(3))

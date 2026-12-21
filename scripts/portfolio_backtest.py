@@ -73,6 +73,8 @@ def _concat(first: Bars, second: Bars) -> Bars:
     """`second` appended below `first`; both must hold the same symbols in the same order."""
     if first.symbols != second.symbols:
         raise ValueError("the two bar sets cover different symbols")
+    if len(first.dates) and len(second.dates) and str(first.dates[-1]) >= str(second.dates[0]):
+        raise ValueError("bar sets overlap or are out of order; dates must strictly increase")
     return Bars(
         np.concatenate([first.dates, second.dates]),
         np.concatenate([first.opens, second.opens]),
@@ -105,8 +107,9 @@ def _count(report: dict) -> str:
     return f"{report['months_positive']} / {report['months_total']}"
 
 
-def _verdict(report: dict) -> str:
-    return "PASS" if report["passed"] else "FAIL"
+def _passes(report_1x: dict, report_3x: dict) -> bool:
+    """The full rule: the 1x run passes its criteria and the 3x-cost run is positive."""
+    return bool(report_1x["passed"] and report_3x["total_pct"] > 0)
 
 
 def render(
@@ -177,10 +180,13 @@ def render(
         ),
         "",
         (
-            f"**Result: {_verdict(report_1x)}** at 1x costs ({_verdict(report_3x)} at 3x). "
-            f"The rule needs at least {MONTHS_POSITIVE_MIN} positive calendar months, a "
-            f"positive {scope.stress_year} return and a deflated Sharpe above {DSR_MIN}, all "
-            f"over {first}-{last}."
+            f"**Result: {'PASS' if _passes(report_1x, report_3x) else 'FAIL'}.** "
+            f"The rule needs, at 1x costs, at least {MONTHS_POSITIVE_MIN} positive calendar "
+            f"months over {first}-{last}, a positive {scope.stress_year} return and a "
+            f"deflated Sharpe above {DSR_MIN}, and the 3x-cost run must have a positive "
+            f"total return. At 1x costs the criteria give "
+            f"{'PASS' if report_1x['passed'] else 'FAIL'}; the 3x run returns "
+            f"{_pct(report_3x['total_pct'])}."
         ),
         "",
         "References over the same sessions (reference, not a gate):",

@@ -19,7 +19,7 @@ This is the development dry run of the portfolio core: the momentum sleeve and a
 | Deflated Sharpe | 0.01 | 0.01 |
 | Unresolved positions | 0 | 0 |
 
-**Result: FAIL** at 1x costs (FAIL at 3x). The rule needs at least 20 positive calendar months, a positive 2022 return and a deflated Sharpe above 0.5, all over 2021-2022.
+**Result: FAIL.** The rule needs, at 1x costs, at least 20 positive calendar months over 2021-2022, a positive 2022 return and a deflated Sharpe above 0.5, and the 3x-cost run must have a positive total return. At 1x costs the criteria give FAIL; the 3x run returns +1.1%.
 
 References over the same sessions (reference, not a gate):
 
