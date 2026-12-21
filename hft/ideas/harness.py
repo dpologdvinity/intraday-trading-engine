@@ -20,7 +20,16 @@ import numpy as np
 from ..ml.download import read_bars
 from ..ml.evaluate import TRADING_DAYS, deflated_sharpe
 from ..ml.features import _aligned, _day
-from ..ml.rule_tests import SPLITS, block_interval, drift, in_split, side_costs, summarize
+from ..ml.fills import TICK
+from ..ml.rule_tests import (
+    LEVEL,
+    SLIPPAGE_BPS,
+    SPLITS,
+    block_interval,
+    drift,
+    in_split,
+    summarize,
+)
 from .signals import REGISTRY, Bars
 
 
@@ -38,16 +47,16 @@ class IdeaSpec:
 
 @dataclass(frozen=True)
 class IdeaResult:
-    """Per-idea outcome. Basis-point figures are means of daily entry cohorts."""
+    """Per-idea outcome. Every statistic is on the entry-day cohort basis."""
 
     spec: IdeaSpec
     n_trades: int
     net_bp: float
     ci_low_bp: float
     ci_high_bp: float
-    positive_share: float  # share of individual trades with a positive net return
+    positive_share: float  # share of entry-day cohorts with a positive net return
     net_bp_3x: float
-    excess_bp: float  # mean per-trade net minus the cost-free equal-weight benchmark
+    excess_bp: float  # net_bp minus the cost-free equal-weight benchmark's mean
     sharpe: float
     deflated_sharpe: float
     trials: int
@@ -116,7 +125,23 @@ def _subset(
     return sliced, half_spreads[cols]
 
 
-def _daily_means(trades: list[dict], key: str = "net") -> np.ndarray:
+def per_row_costs(bars: Bars, half_spreads: np.ndarray, multiple: float) -> np.ndarray:
+    """Cost of one buy or sell as a fraction, shape (D, S), at each row's open price.
+
+    The symbol's estimated half-spread is raised to half a cent at that row's price
+    (`hft.ml.fills.TICK`), because quotes move in whole cents. The floor is per row
+    since prices are split-adjusted, so one price per symbol would misstate it. Slippage
+    is added, then the sum is scaled by `multiple`. NaN opens give NaN costs; those
+    rows never trade.
+    """
+    with np.errstate(divide="ignore", invalid="ignore"):
+        floor = TICK / 2 / bars.opens * 1e4
+    spread = np.maximum(np.asarray(half_spreads, float)[None, :], floor)
+    spread = np.where(np.isnan(bars.opens), np.nan, spread)
+    return (spread + SLIPPAGE_BPS) * multiple / 1e4
+
+
+def _daily_means(trades: list[dict], key: str) -> np.ndarray:
     """Mean of `key` over the trades entered on each date, in date order."""
     if not trades:
         return np.empty(0)
@@ -131,7 +156,9 @@ def run_idea(
 ) -> IdeaResult:
     """Backtest `spec` on `bars` (cut again to the spec's split) and judge it.
 
-    `half_spreads` are per-symbol half-spreads in bp, aligned with `bars.symbols`.
+    `half_spreads` are per-symbol estimates in bp, aligned with `bars.symbols`; the
+    half-cent floor is applied per row (see `per_row_costs`). Net, excess, interval,
+    positive share and Sharpe all use entry-day cohort means.
     `trials` is how many ideas were tried in total and deflates the Sharpe ratio.
     """
     _guard(spec.split)
@@ -142,35 +169,38 @@ def run_idea(
         raise ValueError(f"unknown signal {spec.signal!r}")
     bars, half_spreads = _subset(_cut(bars, spec.split), half_spreads, spec.symbols)
     signal = REGISTRY[spec.signal](bars, spec.params)
-    trades = drift(bars.dates, bars.opens, signal, side_costs(half_spreads, 1.0), spec.hold)
-    trades_3x = drift(bars.dates, bars.opens, signal, side_costs(half_spreads, 3.0), spec.hold)
-
-    daily = _daily_means(trades)
-    stats = summarize(
-        "net return per entry day",
-        daily,
-        # Holds overlap, so neighbouring entry days are correlated: block over a full hold.
-        block_interval(daily, np.random.default_rng(seed), block=max(3, spec.hold)),
+    trades = drift(
+        bars.dates, bars.opens, signal, per_row_costs(bars, half_spreads, 1.0), spec.hold
     )
-    low, high = next(v for k, v in stats.items() if k.startswith("ci"))
+    trades_3x = drift(
+        bars.dates, bars.opens, signal, per_row_costs(bars, half_spreads, 3.0), spec.hold
+    )
+
+    # Every statistic below is on one basis: the mean over the trades entered each day.
+    net = _daily_means(trades, "net")
+    excess = _daily_means(trades, "excess")
+    net_3x = _daily_means(trades_3x, "net")
+    # Holds overlap, so neighbouring entry days are correlated: block over a full hold.
+    interval = block_interval(net, np.random.default_rng(seed), block=max(3, spec.hold))
+    stats = summarize("net return per entry day", net, interval)
+    low, high = stats[f"ci{LEVEL}_bp"]
     sharpe = 0.0
-    if len(daily) > 1 and daily.std(ddof=1) > 0:
+    if len(net) > 1 and net.std(ddof=1) > 0:
         # Cohort returns span `hold` sessions, so annualize by sessions per hold.
-        sharpe = float(daily.mean() / daily.std(ddof=1) * np.sqrt(TRADING_DAYS / spec.hold))
-    net = np.array([t["net"] for t in trades], float)
-    net_3x = _daily_means(trades_3x)
-    net_bp_3x = float(net_3x.mean() * 1e4) if len(net_3x) else float("nan")
+        sharpe = float(net.mean() / net.std(ddof=1) * np.sqrt(TRADING_DAYS / spec.hold))
+    nan = float("nan")
+    net_bp_3x = float(net_3x.mean() * 1e4) if len(net_3x) else nan
     return IdeaResult(
         spec=spec,
         n_trades=len(trades),
         net_bp=stats["mean_bp"],
         ci_low_bp=float(low),
         ci_high_bp=float(high),
-        positive_share=float((net > 0).mean()) if len(net) else float("nan"),
+        positive_share=stats["positive_share"],
         net_bp_3x=net_bp_3x,
-        excess_bp=float(np.mean([t["excess"] for t in trades]) * 1e4) if trades else float("nan"),
+        excess_bp=float(excess.mean() * 1e4) if len(excess) else nan,
         sharpe=sharpe,
-        deflated_sharpe=deflated_sharpe(sharpe, trials, len(daily)),
+        deflated_sharpe=deflated_sharpe(sharpe, trials, len(net)),
         trials=trials,
         passed=bool(low > 0 and net_bp_3x > 0),
     )

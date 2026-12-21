@@ -7,9 +7,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from hft.ideas.harness import IdeaResult, IdeaSpec, load_bars, result_row, run_idea
+from hft.ideas.harness import IdeaResult, IdeaSpec, load_bars, per_row_costs, result_row, run_idea
 from hft.ideas.signals import REGISTRY, Bars
 from hft.ml.download import SCHEMA
+from hft.ml.rule_tests import drift
 
 
 def _business_days(start: str, count: int) -> np.ndarray:
@@ -215,3 +216,49 @@ def test_result_row_is_single_line():
     assert "\n" not in row and row.startswith("| 2026-12-21 |") and row.endswith("|")
     assert row.replace("\\|", "").count("|") == 15  # 14 cells, escaped pipe is text
     assert "pass" in row.lower()
+
+
+def test_half_cent_floor_binds_on_low_priced_symbol():
+    bars = _bars([0.0, 0.0], days=50, noise=0.0)
+    flat = bars._replace(opens=np.full_like(bars.opens, 2.0), closes=np.full_like(bars.closes, 2.0))
+    flat.opens[:, 1] = 200.0
+    costs = per_row_costs(flat, np.array([0.5, 0.5]), 1.0)
+    # Half a cent at $2.00 is 25 bp, above the 0.5 bp estimate; at $200 the estimate wins.
+    assert costs[0, 0] == pytest.approx((25.0 + 1.0) / 1e4)
+    assert costs[0, 1] == pytest.approx((0.5 + 1.0) / 1e4)
+    assert per_row_costs(flat, np.array([0.5, 0.5]), 3.0)[0, 0] == pytest.approx(78.0 / 1e4)
+    spec = IdeaSpec("cheap", "always", {}, hold=1, symbols=("S0",))
+    result = run_idea(spec, flat, half_spreads=np.array([0.5, 0.5]), trials=1)
+    assert result.net_bp == pytest.approx(-52.0)  # flat price: buy and sell cost 26 bp each
+    assert result.excess_bp == pytest.approx(-52.0)
+
+
+def test_per_row_costs_use_each_rows_price_and_skip_missing_opens():
+    bars = _bars([0.0], days=10, noise=0.0)
+    opens = bars.opens.copy()
+    opens[:5, 0], opens[5, 0] = 2.0, np.nan  # a split-style jump: cheap, then expensive
+    opens[6:, 0] = 100.0
+    costs = per_row_costs(bars._replace(opens=opens), np.array([0.5]), 1.0)
+    assert costs[0, 0] == pytest.approx(26.0 / 1e4) and costs[7, 0] == pytest.approx(1.5 / 1e4)
+    assert np.isnan(costs[5, 0])
+    assert costs[1, 0] == pytest.approx(26.0 / 1e4)  # floor from this row's price, not row 7's
+
+
+def test_run_idea_statistics_share_one_cohort_basis():
+    bars = _bars([0.001, 0.0005, 0.0, 0.0008, 0.002], days=300)
+    spec = IdeaSpec("m", "momentum", {"lookback": 20, "skip": 0, "top": 2}, hold=3)
+    result = run_idea(spec, bars, half_spreads=np.full(5, 1.5), trials=1)
+    signal = REGISTRY["momentum"](bars, spec.params)
+    trades = drift(bars.dates, bars.opens, signal, per_row_costs(bars, np.full(5, 1.5), 1.0), 3)
+    entries = np.array([t["entry"] for t in trades])
+    benchmark_bp = (
+        np.mean(
+            [
+                np.mean([t["benchmark"] for t in trades if t["entry"] == e])
+                for e in np.unique(entries)
+            ]
+        )
+        * 1e4
+    )
+    assert result.excess_bp == pytest.approx(result.net_bp - benchmark_bp)
+    assert result.ci_low_bp < result.net_bp < result.ci_high_bp
