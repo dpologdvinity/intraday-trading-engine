@@ -149,7 +149,11 @@ def render(
     scope = scope or Scope()
     first, last = scope.years
     kind = "holdout run" if scope.holdout else "development dry run"
-    sleeve_names = ", ".join(scope.sleeves)
+    sleeve_names = (
+        ", ".join(scope.sleeves[:-1]) + " and " + scope.sleeves[-1]
+        if len(scope.sleeves) > 1
+        else ", ".join(scope.sleeves)
+    )
     lines = [
         "# Portfolio backtest: results",
         "",
@@ -275,7 +279,8 @@ def render(
                 "- Series sleeves replay precomputed out-of-sample returns (2019-2022) with the "
                 "costs of the sleeve search at 1x. The 3x run does not reprice them, so its "
                 "stress applies only to the momentum sleeve and the fallback; the series' own "
-                "3x result is in the sleeve search results."
+                "3x result and whether the variant is frozen are in the "
+                "[sleeve search results](sleeve-search-results.md)."
             ),
         ]
     lines += [

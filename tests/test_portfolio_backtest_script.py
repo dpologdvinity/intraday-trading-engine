@@ -241,3 +241,5 @@ def test_cli_series_sleeve_appears_in_the_allocation_rows_and_the_command(monkey
     assert "--series" in text and "/home/" not in text
     assert "counts 127 trials" in text  # 124 prior + no ledger rows + momentum + 2 series
     assert "does not reprice them" in text
+    assert "momentum, sleeve-aaa111aaa111 and sleeve-bbb222bbb222 sleeves" in text
+    assert "sleeve-search-results.md" in text
