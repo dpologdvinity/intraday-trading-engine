@@ -41,8 +41,10 @@ def adjustment_factors(
     positive. Any other session borrows the factor of the nearest EARLIER session that
     has one, never a later one, and is 1.0 when none precedes it (a symbol without a
     `1DayRaw` directory is 1.0 throughout, i.e. priced as adjusted). The returned dict
-    counts those fallback sessions per symbol, including sessions before a symbol's
-    first bar. Only `<YEAR>.parquet` files up to `until_year` are opened.
+    counts those fallback sessions per symbol, but only sessions with a finite adjusted
+    close: a session where the symbol has no bar (before its listing, a halt) is never
+    traded or costed, so it is not a fallback. Only `<YEAR>.parquet` files up to
+    `until_year` are opened.
     """
     index = np.asarray(dates).astype("datetime64[D]")
     names = list(symbols)
@@ -71,7 +73,7 @@ def adjustment_factors(
         last = np.maximum.accumulate(np.where(known, np.arange(len(index)), -1))
         filled = np.where(last >= 0, ratio[np.maximum(last, 0)], 1.0)
         factors[:, col] = filled
-        fallback[name] = int((~known).sum())
+        fallback[name] = int((np.isfinite(adjusted[:, col]) & ~known).sum())
     return factors, fallback
 
 

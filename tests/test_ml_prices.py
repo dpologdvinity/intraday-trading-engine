@@ -86,7 +86,17 @@ def test_unusable_rows_fall_back(tmp_path):
         tmp_path, ["AAA"], np.array(DATES), adjusted, until_year=2022
     )
     np.testing.assert_allclose(factors[:, 0], [4.0, 4.0, 1.0, 1.0])
-    assert fallback == {"AAA": 2}
+    # Only the zero close counts: the NaN row has no bar, so it is never traded or costed.
+    assert fallback == {"AAA": 1}
+
+
+def test_sessions_without_an_adjusted_bar_are_not_fallbacks(tmp_path):
+    adjusted = np.array([[np.nan], [np.nan], [30.0], [31.0]])  # listed in 2017
+    factors, fallback = adjustment_factors(
+        tmp_path, ["LATE"], np.array(DATES), adjusted, until_year=2022
+    )
+    np.testing.assert_allclose(factors[:, 0], 1.0)
+    assert fallback == {"LATE": 2}  # the two traded sessions, not the two before listing
 
 
 def test_factors_never_open_files_after_until_year(tmp_path):

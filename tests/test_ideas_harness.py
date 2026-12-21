@@ -8,7 +8,15 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from hft.ideas.harness import IdeaResult, IdeaSpec, load_bars, per_row_costs, result_row, run_idea
+from hft.ideas.harness import (
+    IdeaResult,
+    IdeaSpec,
+    factor_fallbacks,
+    load_bars,
+    per_row_costs,
+    result_row,
+    run_idea,
+)
 from hft.ideas.signals import REGISTRY, Bars
 from hft.ml.download import SCHEMA
 from hft.ml.rule_tests import drift
@@ -369,6 +377,22 @@ def test_load_bars_fills_factors_and_floor_uses_traded_price(tmp_path):
     assert without[0, 0] == pytest.approx((floor_bp + 1.0) / 1e4)
     assert with_floor[0, 0] == pytest.approx((floor_bp / 4.0 + 1.0) / 1e4)
     assert with_floor[0, 0] < without[0, 0]
+
+
+def test_factor_fallbacks_count_traded_sessions_without_a_raw_close(tmp_path):
+    dates = _business_days("2016-01-04", 20)
+    _write_symbol(tmp_path, "AAA", dates)
+    _write_symbol(tmp_path, "BBB", dates[5:])  # listed later: 15 traded sessions
+    bars = load_bars(tmp_path, ["AAA", "BBB"], "development")
+    # No 1DayRaw at all: every traded session is priced as adjusted, none before listing.
+    assert factor_fallbacks(tmp_path, bars) == {"AAA": 20, "BBB": 15}
+    scratch = tmp_path / "scratch"
+    _write_raw(scratch, "AAA", dates[:12], 4.0)  # raw rows stop after 12 sessions
+    (scratch / "1DayRaw").rename(tmp_path / "1DayRaw")
+    assert factor_fallbacks(tmp_path, load_bars(tmp_path, ["AAA", "BBB"], "development")) == {
+        "AAA": 8,
+        "BBB": 15,
+    }
 
 
 def test_load_bars_without_raw_directory_has_no_factors(tmp_path):

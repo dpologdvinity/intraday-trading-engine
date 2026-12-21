@@ -186,6 +186,23 @@ def load_bars(root: Path, symbols: Sequence[str], split: str) -> Bars:
     return Bars(index.astype(str), o, h, low, c, v, tuple(names), factors)
 
 
+def factor_fallbacks(root: Path, bars: Bars) -> dict[str, int]:
+    """Per symbol, the traded sessions of `bars` whose cost floor has no raw factor.
+
+    A session counts when the symbol has a finite adjusted close there but no usable
+    `1DayRaw` close, so its factor is borrowed from an earlier session or is 1.0 (see
+    `hft.ml.prices.adjustment_factors`). Without a `1DayRaw` directory every traded
+    session counts. Only year files up to the last year in `bars.dates` are opened, so a
+    development `Bars` never makes this read a later year. For reports (issue #21).
+    """
+    dates = np.asarray(bars.dates).astype(str)
+    if not len(dates):
+        return {name: 0 for name in bars.symbols}
+    last_year = int(dates[-1][:4])
+    _, fallback = adjustment_factors(root, bars.symbols, dates, bars.closes, until_year=last_year)
+    return fallback
+
+
 def _subset(
     bars: Bars, half_spreads: np.ndarray, names: tuple[str, ...] | None
 ) -> tuple[Bars, np.ndarray]:
