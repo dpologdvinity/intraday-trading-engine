@@ -11,7 +11,8 @@ Guards, checked in this order (any failure exits 2 with one line, nothing is wri
 2. `<artifacts>/holdout.json` does not exist (the holdout is spent once);
 3. an empty frozen set exits 0 with "frozen set is empty; nothing to run" and writes nothing,
    so a later grid that does freeze something can still spend the holdout;
-4. the grid's `pbo` in `summary.json` is below 0.5 (or absent);
+4. the grid's `pbo` in `summary.json` is a number below 0.5 (missing, 0.5 or higher, or a
+   `frozen_blocked_by_pbo` flag all refuse);
 5. every frozen variant's `config.json` still names its variant id and every
    `fold-<year>.txt` hashes to the sha256 `summary.json` recorded.
 
@@ -21,7 +22,9 @@ the grid's `threads` and `rounds`, scored on 2023-2024 only with `hft.ml.sleeve_
 `select` and `score_rows` (1x and 3x costs), and compared with holding the same names.
 The refit weights are saved as `<artifacts>/<variant>/holdout-model.txt`. Prices before
 2023 are warmup history only; bars after 2024 are never opened. `holdout.json` is written
-exclusively and last, so a crash before the end spends nothing.
+exclusively and last, so a crash before the end writes nothing. A crashed run has still
+observed holdout prices in-process, so a rerun after a crash is a re-observation of the
+holdout, not a fresh one; record it as such.
 """
 
 import argparse
@@ -65,9 +68,12 @@ class HoldoutRefused(Exception):
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False
-    )
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False
+        )
+    except OSError as error:  # git missing or not executable
+        raise HoldoutRefused(f"cannot run git to check the pre-registration: {error}") from error
 
 
 def committed_hash(prereg: Path) -> str:
@@ -78,8 +84,8 @@ def committed_hash(prereg: Path) -> str:
     """
     if not prereg.is_file():
         raise HoldoutRefused(f"pre-registration {prereg} does not exist")
-    repo = prereg.resolve().parent
-    name = prereg.name
+    resolved = prereg.resolve()
+    repo, name = resolved.parent, resolved.name
     logged = _git(repo, "log", "-1", "--format=%H", "--", name)
     commit = logged.stdout.strip()
     if logged.returncode != 0 or not commit:
@@ -98,9 +104,17 @@ def load_summary(artifacts: Path) -> dict:
 
 
 def check_overfitting(summary: dict) -> None:
-    """Refuse a grid whose PBO is 0.5 or higher (None means no estimate and is allowed)."""
+    """Fail closed: refuse unless the grid PBO is a number below 0.5.
+
+    A missing estimate (None or absent) or a summary flagged `frozen_blocked_by_pbo` is
+    refused too, because the pre-registration freezes nothing without an estimate below 0.5.
+    """
     overfit = summary.get("pbo")
-    if overfit is not None and overfit >= PBO_LIMIT:
+    if overfit is None:
+        raise HoldoutRefused("grid pbo is missing; the registered freeze rule needs one below 0.5")
+    if summary.get("frozen_blocked_by_pbo") is True:
+        raise HoldoutRefused("summary.json says the freeze was blocked by pbo")
+    if overfit >= PBO_LIMIT:
         raise HoldoutRefused(f"grid pbo {overfit:.2f} is not below {PBO_LIMIT}; nothing may freeze")
 
 
@@ -218,7 +232,9 @@ def format_table(results: dict[str, dict]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     """Command-line interface."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(
+        description="Spend the one-time 2023-2024 holdout on the frozen sleeve variants."
+    )
     parser.add_argument("--root", type=Path, default=Path("data/ml"), help="daily bar store")
     parser.add_argument("--artifacts", type=Path, default=Path("artifacts/sleeves"))
     parser.add_argument("--prereg", type=Path, default=ROOT / DEFAULT_PREREG)

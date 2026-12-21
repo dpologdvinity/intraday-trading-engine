@@ -57,7 +57,7 @@ def prereg(tmp_path) -> Path:
     return path
 
 
-def _artifacts(tmp_path: Path, *, frozen=(VARIANT,), pbo=0.3, spec=SPEC) -> Path:
+def _artifacts(tmp_path: Path, *, frozen=(VARIANT,), pbo=0.3, spec=SPEC, blocked=None) -> Path:
     """Fake `summary.json`, a variant folder with config and two fold files, matching hashes."""
     out = tmp_path / "sleeves"
     out.mkdir()
@@ -88,6 +88,8 @@ def _artifacts(tmp_path: Path, *, frozen=(VARIANT,), pbo=0.3, spec=SPEC) -> Path
         "threads": 2,
         "rounds": ROUNDS,
     }
+    if blocked is not None:
+        summary["frozen_blocked_by_pbo"] = blocked
     (out / "summary.json").write_text(json.dumps(summary))
     return out
 
@@ -193,6 +195,30 @@ def test_holdout_refuses_a_high_pbo(tmp_path, prereg, capsys):
     assert "pbo" in _refusal(module, out, prereg, tmp_path, capsys)
 
 
+def test_holdout_refuses_a_missing_pbo_with_a_frozen_set(tmp_path, prereg, capsys):
+    module = _script()
+    out = _artifacts(tmp_path, pbo=None)
+    assert "pbo is missing" in _refusal(module, out, prereg, tmp_path, capsys)
+    assert not (out / "holdout.json").exists()
+
+
+def test_holdout_refuses_a_summary_flagged_as_blocked_by_pbo(tmp_path, prereg, capsys):
+    module = _script()
+    out = _artifacts(tmp_path, blocked=True)
+    assert "blocked by pbo" in _refusal(module, out, prereg, tmp_path, capsys)
+
+
+def test_holdout_refuses_cleanly_when_git_is_unavailable(tmp_path, prereg, monkeypatch, capsys):
+    module = _script()
+    out = _artifacts(tmp_path)
+
+    def no_git(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(module.subprocess, "run", no_git)
+    assert "cannot run git" in _refusal(module, out, prereg, tmp_path, capsys)
+
+
 def test_holdout_refuses_a_config_that_names_another_variant(tmp_path, prereg, capsys):
     module = _script()
     other = SleeveSpec("other", SleeveHorizon.INTRADAY, margin_multiple=2.0, params=TINY)
@@ -207,6 +233,20 @@ def test_holdout_guards_run_prereg_first_then_spent_then_pbo(tmp_path, capsys):
     loose = tmp_path / "loose.md"
     loose.write_text("x")
     assert "not committed" in _refusal(module, out, loose, tmp_path, capsys)
+
+
+def test_holdout_spent_beats_a_high_pbo_when_the_prereg_is_committed(tmp_path, prereg, capsys):
+    module = _script()
+    out = _artifacts(tmp_path, pbo=0.9)
+    (out / "holdout.json").write_text("{}")
+    assert "already spent" in _refusal(module, out, prereg, tmp_path, capsys)
+
+
+def test_holdout_help_works_without_a_module_docstring(capsys):
+    with pytest.raises(SystemExit) as raised:
+        _script().main(["--help"])
+    assert raised.value.code == 0
+    assert "holdout" in capsys.readouterr().out
 
 
 def test_holdout_empty_frozen_exits_cleanly(tmp_path, prereg, capsys):
