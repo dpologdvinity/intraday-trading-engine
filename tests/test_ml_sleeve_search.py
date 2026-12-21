@@ -167,7 +167,16 @@ def test_run_grid_writes_runs_jsonl_and_summary(tmp_path, patched):
     assert runs[0]["mean_daily_difference"] == 0.0001
     on_disk = json.loads((out / "summary.json").read_text())
     assert on_disk == summary
-    assert set(on_disk) == {"trials", "pbo", "best", "frozen", "weights", "threads", "rounds"}
+    assert set(on_disk) == {
+        "trials",
+        "pbo",
+        "best",
+        "frozen",
+        "frozen_blocked_by_pbo",
+        "weights",
+        "threads",
+        "rounds",
+    }
     assert (on_disk["threads"], on_disk["rounds"]) == (3, 50)
     assert 0.0 <= on_disk["pbo"] <= 1.0
 
@@ -197,6 +206,39 @@ def test_frozen_contains_only_passed_specs(tmp_path, patched):
     assert summary["weights"][variant_id(specs[3])] == {
         "fold-2019.txt": f"sha-{variant_id(specs[3])}"
     }
+
+
+def test_frozen_is_empty_when_pbo_is_too_high(tmp_path, patched, monkeypatch):
+    """The registered freeze rule: PBO >= 0.5 blocks every freeze, whatever passed."""
+    specs = _specs(4)
+    patched.passed = {s.name: True for s in specs}
+    monkeypatch.setattr(sleeve_search, "pbo", lambda matrix, blocks: 0.6)
+    summary = run_grid(specs, tmp_path, tmp_path / "out", ledger=_ledger(tmp_path))
+    assert summary["pbo"] == 0.6
+    assert summary["frozen"] == []
+    assert summary["weights"] == {}
+    assert summary["frozen_blocked_by_pbo"] is True
+    on_disk = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert on_disk["frozen_blocked_by_pbo"] is True
+
+
+def test_frozen_is_empty_without_a_pbo_estimate(tmp_path, patched):
+    """No estimate (one spec) cannot freeze: the pre-registration requires one below 0.5."""
+    specs = _specs(1)
+    patched.passed = {specs[0].name: True}
+    summary = run_grid(specs, tmp_path, tmp_path / "out", ledger=_ledger(tmp_path))
+    assert summary["pbo"] is None
+    assert summary["frozen"] == []
+    assert summary["frozen_blocked_by_pbo"] is True
+
+
+def test_frozen_not_blocked_flag_is_false_when_pbo_is_low(tmp_path, patched, monkeypatch):
+    specs = _specs(4)
+    patched.passed = {s.name: True for s in specs}
+    monkeypatch.setattr(sleeve_search, "pbo", lambda matrix, blocks: 0.2)
+    summary = run_grid(specs, tmp_path, tmp_path / "out", ledger=_ledger(tmp_path))
+    assert len(summary["frozen"]) == 3
+    assert summary["frozen_blocked_by_pbo"] is False
 
 
 def test_run_grid_refuses_an_empty_spec_list(tmp_path, patched):

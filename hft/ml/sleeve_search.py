@@ -8,7 +8,8 @@ loads development bars and the daily feature frame once, trains each spec with
     runs.jsonl    one JSON line per spec, appended as it finishes: the `run_sleeve`
                   summary without its per-fold dicts, plus a `spec` object (name,
                   horizon, margin_multiple, top, params, seed). Reruns append more lines.
-    summary.json  `trials`, `pbo`, `best`, `frozen`, `weights`, `threads`, `rounds`
+    summary.json  `trials`, `pbo`, `best`, `frozen`, `frozen_blocked_by_pbo`,
+                  `weights`, `threads`, `rounds`
                   (see `run_grid`). Task 7 reruns the frozen variants with the same
                   `threads` and `rounds` because LightGBM weight hashes depend on them.
     <variant>/    the per-variant artifacts of `run_sleeve`.
@@ -39,6 +40,7 @@ from hft.ml.universe import UNIVERSE
 
 LEDGER = Path("docs/research/idea-ledger.md")
 PBO_BLOCKS = 16
+PBO_LIMIT = 0.5  # a freeze needs a grid PBO below this (pre-registered freeze rule)
 FROZEN_COUNT = 3  # top variants (by mean daily difference) that also passed
 SMALL_LEAVES = {"num_leaves": 15, "min_data_in_leaf": 400}
 PARAM_SETS: tuple[tuple[str, dict | None], ...] = (
@@ -195,7 +197,9 @@ def run_grid(
     Returns the `summary.json` dict: `trials`; `pbo` (CSCV over the specs' out-of-sample
     daily returns, 16 blocks, None with fewer than two specs or fewer days than blocks);
     `best` (variant with the highest `mean_daily_difference`); `frozen` (up to three
-    variants, highest `mean_daily_difference` among those that `passed`; may be empty);
+    variants, highest `mean_daily_difference` among those that `passed`; empty when the
+    grid PBO is 0.5 or higher or could not be estimated, as the pre-registration requires);
+    `frozen_blocked_by_pbo` (True in that case, whatever passed);
     `weights` (per frozen variant, the weight-file sha256 dict from its summary);
     `threads`; `rounds`.
     """
@@ -230,12 +234,15 @@ def run_grid(
         if len(matrix) >= PBO_BLOCKS:
             overfit = float(pbo(matrix, blocks=PBO_BLOCKS))
     ranked = sorted(summaries, key=lambda s: s["mean_daily_difference"], reverse=True)
-    frozen = [s for s in ranked if s["passed"]][:FROZEN_COUNT]
+    # Registered freeze rule: no PBO estimate, or one at 0.5 or above, freezes nothing.
+    blocked = overfit is None or overfit >= PBO_LIMIT
+    frozen = [] if blocked else [s for s in ranked if s["passed"]][:FROZEN_COUNT]
     result = {
         "trials": trials,
         "pbo": overfit,
         "best": ranked[0]["variant"],
         "frozen": [s["variant"] for s in frozen],
+        "frozen_blocked_by_pbo": blocked,
         "weights": {s["variant"]: s["weights"] for s in frozen},
         "threads": threads,
         "rounds": rounds,
