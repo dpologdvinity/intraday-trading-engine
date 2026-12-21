@@ -206,12 +206,16 @@ positive validation-year return at 3x costs in every fold and a deflated Sharpe 
 best overnight -1.41 bp/day), none is positive at 3x in all four years, the best deflated
 Sharpe is 0.08, and the PBO of the grid is 0.34. The best overnight variant earned +46.5%
 in 2020 against +29.0% for holding but -1.3% in 2021 against +31.3%. The portfolio dry
-run with that variant as a series sleeve also fails: +0.7% total return at 1x costs over
-2021-2022 against +1.3% without it, 11 of 24 months positive, 2022 at -21.1%. The
+run with that variant as a series sleeve also fails: +0.6% total return at 1x costs over
+2021-2022 against +1.3% without it, 11 of 24 months positive, 2022 at -21.1%. A review
+found that the first version booked each series value on the row of its own date, before
+it was realised; the backtester now books it on the next row, and these are the corrected
+numbers (the first version showed +0.7%). The
 pre-registration described the 3x run as not re-choosing trades; the code does re-choose
 them at the 3x margin, and the results doc records that deviation. **Decision.** No sleeve
-is frozen; holdout run: Task 7, once, and only on a frozen set, so it has nothing to run
-now. Results in [docs/sleeve-search-results.md](sleeve-search-results.md). **Next.** Any
+is frozen; the one-time holdout script runs once, and only on a frozen set, so it has
+nothing to run now. It now records its run in `.state/sleeve-holdout.json` before reading
+any holdout bar. Results in [docs/sleeve-search-results.md](sleeve-search-results.md). **Next.** Any
 further search needs its own pre-registration and counts the 36 new trials.
 
 

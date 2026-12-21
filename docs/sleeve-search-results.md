@@ -9,13 +9,15 @@ Evaluation of the [pre-registered sleeve search](specs/2026-12-22-sleeve-search-
 
 The probability of backtest overfitting (PBO) of the grid is 0.34, below the 0.5 freeze limit, which is moot because nothing passed. The deflated Sharpe (DSR) counts 161 trials. The best DSR of any variant is 0.08, against the 0.5 needed.
 
+The pre-registration file is dated 2026-12-22 in its name, but it was committed on 2026-12-21 (commit a190b2c), before the run.
+
 ```bash
 .venv/bin/python scripts/sleeve_search.py --root data/ml --out artifacts/sleeves --threads 4
 ```
 
 ## Scope
 
-Development years only (2016-01-04 to 2022-12-30, 68 symbols, daily bars); the holdout and test years are never opened. Four walk-forward folds validate 2019, 2020, 2021 and 2022. Each fold trains on all earlier sessions minus a 21-session embargo and scores its year once, so the pooled out-of-sample series has 1008 sessions. Each variant is a LightGBM model on the 21 daily features plus a horizon flag, refit every year, predicting the return net of round-trip costs. It buys every name whose predicted net return clears a multiple of its decision cost (optionally only the top 5 or 10 names that day) and holds each for one session, equal weight. Holding is the equal-weight return of the whole universe over the same horizon. The run took 3 minutes 25 seconds of wall time on CPU cores 0-3 and 6-9 with 4 LightGBM threads, and the log is complete (36 of 36).
+Development years only (2016-01-04 to 2022-12-30, 68 symbols, daily bars); the holdout and test years are never opened. Four walk-forward folds validate 2019, 2020, 2021 and 2022. Each fold trains on all earlier sessions minus a 21-session embargo and scores its year once, so the pooled out-of-sample series has 1008 sessions. Each variant is a LightGBM model on the 21 daily features plus a horizon flag, refit every year, predicting the return net of round-trip costs. It buys every name whose predicted net return clears a multiple of its decision cost (optionally only the top 5 or 10 names that day) and holds each for one session, equal weight. Holding is the equal-weight return of the whole universe over the same horizon, before costs. The run took 3 minutes 25 seconds of wall time on CPU cores 0-3 and 6-9 with 4 LightGBM threads, and the log is complete (36 of 36).
 
 ## Grid
 
@@ -49,7 +51,7 @@ overnight-m1-top10-default (`7905787292cb`): -1.41 bp/day, mean Sharpe 0.24, DSR
 | 2021 | 50 | -26.4 | -11.5 | -1.3% | +31.3% | +0.0% | 0 |
 | 2022 | 1439 | -15.2 | +1.8 | -14.2% | -17.7% | -12.5% | 10 |
 
-It earned +16.3 and +12.4 bp per trade net in 2019 and 2020 and beat holding in 2020 (+46.5% against +29.0%) and in 2022 (-14.2% against -17.7%, a year both lost). It trailed holding in 2019 (+16.4% against +20.7%) and in 2021, where 50 trades at -26.4 bp each left it at -1.3% while holding gained +31.3%. It also lost 15.2 bp per trade in 2022. Over 2021-2022 its pooled return is -15.3%. It traded on 395 of 1008 sessions. The 10 unresolved positions, all in 2022, are names with no next open; they stay in the book at 0%.
+It earned +16.3 and +12.4 bp per trade net in 2019 and 2020 and beat holding in 2020 (+46.5% against +29.0%) and in 2022 (-14.2% against -17.7%, a year both lost). It trailed holding in 2019 (+16.4% against +20.7%) and in 2021, where 50 trades at -26.4 bp each left it at -1.3% while holding gained +31.3%. It also lost 15.2 bp per trade in 2022. Over 2021-2022 its pooled return is -15.3%. It traded on 395 of 1008 sessions. The 10 unresolved positions are not halts. They are the ten entries of the final row, 2022-12-30, whose exit open falls in 2023, past the development year cap. They stay in the book at 0.0%, and that convention also drops the entry cost they paid.
 
 ## All 36 variants
 
@@ -96,24 +98,26 @@ Across the grid, 0 of 36 variants have a positive mean daily difference, 0 are p
 
 ## Portfolio dry run with and without the series sleeve
 
-No variant is frozen, so this run uses the single best variant by mean daily difference, `7905787292cb` (overnight-m1-top10-default), as a series sleeve. It is a development-years diagnostic. It is not a frozen candidate and its holdout is not run. The same development dry run of the [portfolio core](portfolio-backtest-results.md) (momentum sleeve and trend-filtered fallback, criteria over 2021-2022, $5,000 budget, 68 symbols) was repeated with and without it.
+No variant is frozen, so this run uses the single best variant by mean daily difference, `7905787292cb` (overnight-m1-top10-default), as a series sleeve. It is a development-years diagnostic. It is not a frozen candidate and its holdout is not run. The same development dry run of the [portfolio core](portfolio-backtest-results.md) (momentum sleeve and trend-filtered fallback, criteria over 2021-2022, $5,000 budget, 68 symbols) was repeated with and without it. The with-series run has its own [results document](portfolio-backtest-series-results.md), so it does not overwrite the main dry run.
 
 ```bash
-.venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development --out docs/portfolio-backtest-results.md
-.venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development --series artifacts/sleeves/7905787292cb --out docs/portfolio-backtest-results.md
+.venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development
+.venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development --series artifacts/sleeves/7905787292cb
 ```
+
+Each series value is booked on the bar row after its date. An overnight return dated d is realised at the open of the next session, so the allocator deciding at the open of d must not see it. The first version of this diagnostic booked it on the row of d itself and reported +0.7% at 1x; the numbers below are from the corrected backtester.
 
 | Measure | Without series (1x / 3x) | With series (1x / 3x) |
 | --- | ---: | ---: |
-| Total return 2021-2022 | +1.3% / +1.1% | +0.7% / +0.5% |
+| Total return 2021-2022 | +1.3% / +1.1% | +0.6% / +0.4% |
 | Months positive / total | 10 of 24 / 10 of 24 | 11 of 24 / 10 of 24 |
 | Stress year 2022 | -21.7% / -21.8% | -21.1% / -21.3% |
-| Maximum drawdown | 25.0% / 25.1% | 24.3% / 24.3% |
+| Maximum drawdown | 25.0% / 25.1% | 24.3% / 24.4% |
 | Sharpe | 0.13 / 0.12 | 0.11 / 0.10 |
 | Deflated Sharpe | 0.01 / 0.01 | 0.01 / 0.01 |
 | Result | FAIL | FAIL |
 
-In the last 12 allocation rows the allocator gives the series sleeve its 5% probation weight, so it moved the portfolio by little: total return fell from +1.3% to +0.7%, one more month was positive, and 2022 improved by 0.6 percentage points. Both runs fail the rule (20 positive months, a positive 2022, a deflated Sharpe above 0.5). The without-series numbers are the earlier dry run repeated; only the trial count changed, from 126 to 162, because the ledger now holds the 36 sleeve rows. The 3x run does not reprice the series, whose costs are the sleeve search's own 1x costs (its 3x result is in the tables above).
+In the last 12 allocation rows the allocator gives the series sleeve its 5% probation weight, so it moved the portfolio by little: total return fell from +1.3% to +0.6%, one more month was positive at 1x costs, and 2022 improved by 0.6 percentage points. Both runs fail the rule (20 positive months, a positive 2022, a deflated Sharpe above 0.5). The without-series numbers are the earlier dry run repeated; only the trial count changed, from 126 to 162, because the ledger now holds the 36 sleeve rows. The 3x run does not reprice the series, whose costs are the sleeve search's own 1x costs (its 3x result is in the tables above).
 
 ## Limitations
 
@@ -121,7 +125,7 @@ In the last 12 allocation rows the allocator gives the series sleeve its 5% prob
 - The overnight cost is the `scripts/overnight_auction.py` convention: 1 bp slippage plus $0.005 per share per side, no spread. It is an assumption of this study, not a measured fill cost.
 - Trees only. Early stopping can end a fit after very few boosting rounds (5 in the 2019 fold of the best overnight variant). Neural variants belong to a later plan.
 - Transfers between sleeves and the daily blend of weights are cost-free in the portfolio dry run.
-- Unresolved exits (a selected name with no next open) stay in the book at 0%, which neither profits nor loses on a halt or delisting.
+- Unresolved exits (a selected name with no next open) stay in the book at 0.0%. In this grid they are all final-row entries on 2022-12-30, cut off by the development year cap, not halts. The 0.0 convention drops the entry cost those trades paid, so it flatters them slightly.
 - The deflated Sharpe uses the mean fold Sharpe and the pooled number of out-of-sample days, not the Sharpe of the pooled series. It counts the 161 ledger and grid trials; the dry run adds one trial per portfolio sleeve on top of the ledger rows, which already include the grid, a slight double count.
 - Four validation years, one of them 2020, are a short sample, and folds that share training years are not independent.
 - The comparison is against holding all 68 names, which gained over most of these years; a sleeve that is in cash on most sessions falls behind that by construction, so the test is demanding for low-turnover variants.
@@ -129,8 +133,8 @@ In the last 12 allocation rows the allocator gives the series sleeve its 5% prob
 
 ## Decision
 
-Nothing is frozen and the holdout (2023-2024) is not run for these sleeves. The result goes to the [idea ledger](research/idea-ledger.md) as 36 sleeve rows. Under the registered freeze rule the frozen set is empty, so the one-time holdout run (Task 7) has no sleeves to run.
+Nothing is frozen and the holdout (2023-2024) is not run for these sleeves. The result goes to the [idea ledger](research/idea-ledger.md) as 36 sleeve rows. Under the registered freeze rule the frozen set is empty, so the one-time holdout script has no sleeves to run.
 
 ## Holdout
 
-The 2023-2024 holdout was not spent. The frozen set is empty, so `scripts/sleeve_holdout.py` printed "frozen set is empty; nothing to run", exited 0 and wrote no `holdout.json`. The script is ready for a future grid that freezes a variant. It refuses to run unless the pre-registration is committed and unmodified, the holdout has not been spent, the grid PBO is below 0.5 and every frozen fold file matches its recorded hash. It then refits each frozen variant on 2016-2022 (minus the 21-session embargo), scores 2023-2024 once at 1x and 3x costs and writes `holdout.json` last. `run_grid` also now enforces the registered PBO rule itself: a PBO of 0.5 or higher, or no estimate, leaves the frozen set empty and sets `frozen_blocked_by_pbo`. This grid's PBO was 0.34, so the rule did not change its outcome. Momentum's 2023-2024 holdout was already observed in experiment 19, so any portfolio holdout that includes it is not fresh for that sleeve.
+The 2023-2024 holdout was not spent. The frozen set is empty, so `scripts/sleeve_holdout.py` printed "frozen set is empty; nothing to run", exited 0 and wrote no `holdout.json`. The script is ready for a future grid that freezes a variant. It refuses to run unless the pre-registration is committed and unmodified, the holdout has not been spent, the grid PBO is below 0.5 and every frozen fold file matches its recorded hash. "Spent" means either `artifacts/sleeves/holdout.json` or the registry entry `.state/sleeve-holdout.json` exists. The script writes that entry before it reads any holdout bar and stamps it finished after `holdout.json` is written, so the one-time property does not rest on git-ignored artifacts alone. It then refits each frozen variant on 2016-2022 (minus the 21-session embargo), scores 2023-2024 once at 1x and 3x costs and writes `holdout.json` last. `run_grid` also now enforces the registered PBO rule itself: a PBO of 0.5 or higher, or no estimate, leaves the frozen set empty and sets `frozen_blocked_by_pbo`. This grid's PBO was 0.34, so the rule did not change its outcome. `artifacts/sleeves/summary.json` predates that flag, because the grid ran before commit 198f114, so the flag is absent from it. The holdout script checks the PBO value itself and refuses a missing estimate. Momentum's 2023-2024 holdout was already observed in experiment 19, so any portfolio holdout that includes it is not fresh for that sleeve.
