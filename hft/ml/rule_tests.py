@@ -23,7 +23,12 @@ def drift(dates, opens, signal, costs, hold):
     """One record per trade: buy at the open of every row d where `signal[d, s]`, sell
     at the open of row d + hold. Records hold the entry and exit dates, symbol index,
     net return, the equal-weight benchmark over the same window (every symbol with both
-    opens, without costs) and the excess. Trades without both opens are skipped."""
+    opens, without costs) and the excess. Trades without both opens are skipped.
+
+    `costs` is one cost per symbol, shape (S,), or one per row and symbol, shape (D, S);
+    the buy pays the entry row's cost and the sell the exit row's."""
+    costs = np.asarray(costs, float)
+    per_row = costs.ndim == 2
     trades = []
     for d, s in zip(*np.nonzero(signal), strict=True):
         if d + hold >= len(dates):
@@ -33,7 +38,8 @@ def drift(dates, opens, signal, costs, hold):
             continue
         both = np.isfinite(entry) & np.isfinite(exit_)
         benchmark = float(np.mean(exit_[both] / entry[both]) - 1.0)
-        net = float(exit_[s] / entry[s] - 1.0) - 2 * costs[s]
+        buy, sell = (costs[d, s], costs[d + hold, s]) if per_row else (costs[s], costs[s])
+        net = float(exit_[s] / entry[s] - 1.0) - (buy + sell)  # c + c == 2 * c exactly
         trades.append(
             {
                 "entry": str(dates[d]),
