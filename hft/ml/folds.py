@@ -28,12 +28,14 @@ def yearly_folds(
 ) -> list[Fold]:
     """Build one fold per year in `first..last` over rows with ISO `dates` ('YYYY-MM-DD').
 
-    Rows are assumed to be in date order. Raises ValueError if any date is on or after
-    2023-01-01, or if `embargo` is negative.
+    Rows must be in non-decreasing date order. Raises ValueError if they are not, if any
+    date is on or after 2023-01-01, or if `embargo` is negative.
     """
     if embargo < 0:
         raise ValueError("embargo must be non-negative")
     dates = np.asarray(dates).astype(str)
+    if dates.size > 1 and (dates[1:] < dates[:-1]).any():
+        raise ValueError("dates must be in non-decreasing date order")
     if dates.size and (dates >= HOLDOUT_START).any():
         raise ValueError(
             f"dates on or after {HOLDOUT_START} are reserved holdout data; "

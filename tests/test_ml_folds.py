@@ -8,7 +8,7 @@ from hft.ml.folds import Fold, yearly_folds
 
 def _dates(first="2016-01-01", last="2022-12-31"):
     """One ISO date string per calendar day (weekends included, which is fine for masks)."""
-    return np.arange(np.datetime64(first), np.datetime64(last) + 1).astype(str)
+    return np.arange(np.datetime64(first), np.datetime64(last) + np.timedelta64(1, "D")).astype(str)
 
 
 def _years(dates):
@@ -52,3 +52,9 @@ def test_validate_mask_is_exactly_the_fold_year():
 def test_folds_refuse_holdout_dates():
     with pytest.raises(ValueError, match="2023"):
         yearly_folds(_dates(last="2023-01-01"))
+
+
+def test_unsorted_dates_raise():
+    dates = _dates("2018-01-01", "2020-12-31")
+    with pytest.raises(ValueError, match="date order"):
+        yearly_folds(dates[::-1])
