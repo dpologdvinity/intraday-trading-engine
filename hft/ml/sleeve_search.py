@@ -140,14 +140,16 @@ def _params_tag(spec: SleeveSpec) -> str:
 def ledger_row(spec: SleeveSpec, summary: dict, trials: int, day: date) -> str:
     """One idea-ledger row (`LEDGER_COLUMNS` order) for a finished sleeve variant.
 
-    Units: `net bp` is the per-trade net return after costs in bp, the fold means of
-    `per_trade` weighted by each fold's trades; `98.75% CI bp` holds the mean of the folds'
-    95% bootstrap bounds on the daily difference to holding, in bp per day (the column
-    heading's level is the single-idea harness's); `positive share` is the trade-weighted
-    hit rate; `3x net bp` is the mean fold total return at triple costs, in percent per
-    validation year (marked `%`); `excess bp` is the mean daily difference to holding, in
-    bp per day; `Sharpe` is the mean fold Sharpe. Hold is 1 session; the split is
-    development (the only split `run_sleeve` reads).
+    Every unit is written into its cell, because these rows share columns with
+    `hft.ideas.harness.result_row` rows that mean other things: `net bp` is the
+    per-trade net return after costs ("bp/trade"), the fold means of `per_trade` weighted
+    by each fold's trades; the CI cell is the mean of the folds' 95% bootstrap bounds on
+    the daily difference to holding ("95%/day", the column heading's 98.75% belongs to
+    harness rows); `positive share` is the trade-weighted hit rate; `3x net bp` is the
+    mean over folds of the validation-year total return at triple costs ("%/yr");
+    `excess bp` is the mean daily difference to holding ("bp/day"); `Sharpe` is the mean
+    fold Sharpe; the verdict is the sleeve rule (mean daily difference > 0, every fold
+    positive at 3x, DSR > 0.5). Hold is 1 session; the split is development.
     """
     folds = list(summary["folds"].values())
     weights = np.array([f["trades"] for f in folds], float)
@@ -172,14 +174,14 @@ def ledger_row(spec: SleeveSpec, summary: dict, trials: int, day: date) -> str:
         params,
         1,
         summary["trades"],
-        f"{weighted('per_trade') * 1e4:+.1f}",
-        f"{low:+.1f} to {high:+.1f}",
+        f"{weighted('per_trade') * 1e4:+.1f} bp/trade",
+        f"95%/day: {low:+.1f} .. {high:+.1f} bp",
         f"{weighted('hit_rate'):.2f}",
-        f"{at_3x:+.1f}%",
-        f"{summary['mean_daily_difference'] * 1e4:+.1f}",
+        f"{at_3x:+.1f}%/yr",
+        f"{summary['mean_daily_difference'] * 1e4:+.1f} bp/day",
         f"{summary['mean_sharpe']:.2f}",
         f"{summary['deflated_sharpe']:.2f} ({trials} trials)",
-        "pass" if summary["passed"] else "fail",
+        "pass (sleeve rule)" if summary["passed"] else "fail (sleeve rule)",
     ]
     return "| " + " | ".join(str(c) for c in cells) + " |"
 

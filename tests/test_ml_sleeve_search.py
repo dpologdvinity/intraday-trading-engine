@@ -224,14 +224,14 @@ def test_ledger_row_follows_the_ledger_columns(tmp_path, patched):
     assert row["signal"] == "sleeve"
     assert row["hold"] == "1"
     assert row["n"] == "40"
-    assert row["net bp"] == "+10.0"  # per_trade 0.001 in every fold
-    assert row["98.75% CI bp"] == "-1.0 to +5.0"
+    assert row["net bp"] == "+10.0 bp/trade"  # per_trade 0.001 in every fold
+    assert row["98.75% CI bp"] == "95%/day: -1.0 .. +5.0 bp"
     assert row["positive share"] == "0.60"
-    assert row["3x net bp"] == "+2.0%"
-    assert row["excess bp"] == "+1.0"
+    assert row["3x net bp"] == "+2.0%/yr"
+    assert row["excess bp"] == "+1.0 bp/day"
     assert row["Sharpe"] == "1.25"
     assert row["DSR"] == "0.80 (130 trials)"
-    assert row["verdict"] == "pass"
+    assert row["verdict"] == "pass (sleeve rule)"
     assert "horizon=overnight" in row["params"] and "top=5" in row["params"]
     assert "margin=1.5" in row["params"] and "params=nl15-md400" in row["params"]
 
@@ -245,7 +245,7 @@ def test_ledger_row_weights_per_trade_by_fold_trades(tmp_path, patched):
     }
     summary["trades"] = 40
     row = ledger_row(spec, summary, 1, date(2026, 12, 21))
-    assert "| +10.0 |" in row  # (30 * 20 + 10 * -20) / 40 = 10 bp
+    assert "| +10.0 bp/trade |" in row  # (30 * 20 + 10 * -20) / 40 = 10 bp
 
 
 def test_ledger_row_handles_a_variant_with_no_trades(tmp_path, patched):
@@ -253,7 +253,7 @@ def test_ledger_row_handles_a_variant_with_no_trades(tmp_path, patched):
     summary = patched(spec, None, None, None, out=tmp_path, threads=4, trials=1, rounds=1)
     summary["folds"] = {"2019": _fold(2019, trades=0, per_trade=0.0)}
     summary["trades"] = 0
-    assert "| 0 | +0.0 |" in ledger_row(spec, summary, 1, date(2026, 12, 21))
+    assert "| 0 | +0.0 bp/trade |" in ledger_row(spec, summary, 1, date(2026, 12, 21))
 
 
 def test_development_view_links_only_development_years(tmp_path):
@@ -344,3 +344,24 @@ def test_notebook_runs_the_grid_and_zips_results():
     assert "run_grid(GRID" in grid and 'ledger=work / "idea-ledger.md"' in grid
     assert "threads=4" in grid
     assert "search-results.zip" in package
+
+
+def test_sleeve_rows_label_their_own_units(tmp_path, patched):
+    spec = GRID[0]
+    summary = patched(spec, None, None, None, out=tmp_path, threads=4, trials=1, rounds=1)
+    for passed, verdict in ((True, "pass (sleeve rule)"), (False, "fail (sleeve rule)")):
+        summary["passed"] = passed
+        row = ledger_row(spec, summary, 1, date(2026, 12, 21))
+        for unit in ("bp/trade", "/day", "%/yr", "(sleeve rule)"):
+            assert unit in row
+        assert row.endswith(f"| {verdict} |")
+
+
+def test_a_fresh_ledger_explains_sleeve_rows(tmp_path):
+    from hft.ideas.harness import append_ledger_row
+
+    path = tmp_path / "fresh.md"
+    append_ledger_row(path, "| row |")
+    text = path.read_text()
+    assert "signal = sleeve" in text and "DSR > 0.5" in text
+    assert text.index("signal = sleeve") < text.index(ledger_header())

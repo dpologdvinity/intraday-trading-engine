@@ -314,15 +314,28 @@ def ledger_header() -> str:
     )
 
 
+SLEEVE_NOTE = (
+    "Sleeve rows (`signal = sleeve`) carry their own units in each cell (bp/trade, bp/day, "
+    "%/yr) and use the sleeve pass rule (mean daily difference to holding > 0, every "
+    "validation year positive at 3x costs, DSR > 0.5), not the rule above."
+)
+
+
+def ledger_preamble() -> str:
+    """The note a fresh ledger starts with, newline-terminated, before the table header."""
+    return SLEEVE_NOTE + "\n\n"
+
+
 def append_ledger_row(path: Path, row: str) -> None:
     """Append one table row to the ledger at `path`, newline-terminated.
 
-    A missing or blank file starts with the table header (`ledger_header`); otherwise the
+    A missing or blank file starts with the sleeve-rows note (`ledger_preamble`) and the
+    table header (`ledger_header`); otherwise the
     existing text is kept as is, with a newline added first when it lacks one.
     """
     text = path.read_text() if path.exists() else ""
     if not text.strip():
-        text = ledger_header()
+        text = ledger_preamble() + ledger_header()
     path.write_text(text + ("" if text.endswith("\n") else "\n") + row + "\n")
 
 

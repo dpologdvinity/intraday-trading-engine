@@ -17,6 +17,10 @@ the mean at triple costs; excess bp is net minus the cost-free equal-weight benc
 A verdict of pass needs a positive lower interval end and a positive 3x mean. The test
 years stay reserved. Column meanings are in `hft/ideas/harness.py`.
 
+Sleeve rows (`signal = sleeve`, from `scripts/sleeve_search.py`) carry their own units in
+each cell (bp/trade, bp/day, %/yr) and use the sleeve pass rule (mean daily difference to
+holding > 0, every validation year positive at 3x costs, DSR > 0.5), not the rule above.
+
 Known cost bias: bars are split- and dividend-adjusted, so early prices sit far below
 the prices actually traded, and the half-cent spread floor computed from them is too
 high (NVDA early in 2016 pays over 60 bp per side instead of about 1.6 bp). Costs are

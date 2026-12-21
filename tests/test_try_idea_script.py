@@ -187,7 +187,8 @@ def test_record_into_a_new_ledger_writes_the_header_first(tmp_path, monkeypatch)
     ledger = tmp_path / "new-ledger.md"
     assert module.main(["--signal", "always", "--ledger", str(ledger), "--record"]) == 0
     lines = ledger.read_text().splitlines()
-    assert lines[0] == LEDGER_HEADER.splitlines()[0] and lines[1].startswith("| --- |")
+    start = lines.index(LEDGER_HEADER.splitlines()[0])  # after the sleeve-rows note
+    assert lines[start + 1].startswith("| --- |")
     assert ledger_header() == LEDGER_HEADER
     assert module.ledger_trials(ledger) == 125
 
@@ -199,5 +200,6 @@ def test_record_writes_header_into_empty_ledger(tmp_path, monkeypatch):
     ledger.write_text("")
     assert module.main(["--signal", "always", "--ledger", str(ledger), "--record"]) == 0
     lines = ledger.read_text().splitlines()
-    assert lines[0] == LEDGER_HEADER.splitlines()[0] and lines[1].startswith("| --- |")
+    start = lines.index(LEDGER_HEADER.splitlines()[0])  # after the sleeve-rows note
+    assert lines[start + 1].startswith("| --- |")
     assert module.ledger_trials(ledger) == 125

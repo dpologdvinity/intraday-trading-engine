@@ -318,15 +318,15 @@ def test_signals_name_a_missing_required_param():
 
 
 def test_append_ledger_row_writes_header_for_missing_or_empty_file(tmp_path):
-    from hft.ideas.harness import append_ledger_row, ledger_header
+    from hft.ideas.harness import append_ledger_row, ledger_header, ledger_preamble
 
     missing = tmp_path / "a.md"
     append_ledger_row(missing, "| row |")
-    assert missing.read_text() == ledger_header() + "| row |\n"
+    assert missing.read_text() == ledger_preamble() + ledger_header() + "| row |\n"
     empty = tmp_path / "b.md"
     empty.write_text("\n")
     append_ledger_row(empty, "| row |")
-    assert empty.read_text() == ledger_header() + "| row |\n"
+    assert empty.read_text() == ledger_preamble() + ledger_header() + "| row |\n"
 
 
 def test_append_ledger_row_keeps_existing_text_and_adds_a_newline(tmp_path):
