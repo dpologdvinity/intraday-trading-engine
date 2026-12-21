@@ -3,6 +3,8 @@
 Trains each `hft.ml.sleeve_search.GRID` spec on the walk-forward folds (validation years
 2019-2022), writes artifacts and `summary.json` under `--out`, and appends one row per
 variant to the idea ledger. Development years only; holdout and test prices are never read.
+The last line printed (and `factor_fallbacks` in `summary.json`) counts the traded
+symbol-sessions whose cost floor had no `1DayRaw` factor (`hft.ideas.harness.factor_fallbacks`).
 
 An `--out` that already holds `summary.json` is refused unless `--force` is given: variant
 folders are named by spec alone (not rounds or threads), so a re-run would overwrite them
