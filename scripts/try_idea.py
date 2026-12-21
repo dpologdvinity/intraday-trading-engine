@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT))
 
 from hft.ideas.harness import (
     IdeaSpec,
-    ledger_header,
+    append_ledger_row,
     ledger_trials,
     load_bars,
     result_row,
@@ -137,10 +137,7 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(
                 "error: no trades (check --root, the split and the params); nothing recorded"
             )
-        text = args.ledger.read_text() if args.ledger.exists() else ""
-        if not text.strip():  # missing or empty ledger: start with the table header
-            text = ledger_header()
-        args.ledger.write_text(text + ("" if text.endswith("\n") else "\n") + row + "\n")
+        append_ledger_row(args.ledger, row)
         print(f"recorded in {args.ledger.name}")
     return 0
 

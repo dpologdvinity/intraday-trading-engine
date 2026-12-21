@@ -314,6 +314,18 @@ def ledger_header() -> str:
     )
 
 
+def append_ledger_row(path: Path, row: str) -> None:
+    """Append one table row to the ledger at `path`, newline-terminated.
+
+    A missing or blank file starts with the table header (`ledger_header`); otherwise the
+    existing text is kept as is, with a newline added first when it lacks one.
+    """
+    text = path.read_text() if path.exists() else ""
+    if not text.strip():
+        text = ledger_header()
+    path.write_text(text + ("" if text.endswith("\n") else "\n") + row + "\n")
+
+
 def _cell(text: object) -> str:
     """Markdown-safe table cell: no pipes, no line breaks."""
     return str(text).replace("|", "\\|").replace("\n", " ")

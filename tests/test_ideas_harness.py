@@ -315,3 +315,24 @@ def test_signals_name_a_missing_required_param():
         REGISTRY["momentum"](bars, {"top": 2})
     with pytest.raises(ValueError, match="needs param 'bottom'"):
         REGISTRY["reversal"](bars, {"lookback": 5})
+
+
+def test_append_ledger_row_writes_header_for_missing_or_empty_file(tmp_path):
+    from hft.ideas.harness import append_ledger_row, ledger_header
+
+    missing = tmp_path / "a.md"
+    append_ledger_row(missing, "| row |")
+    assert missing.read_text() == ledger_header() + "| row |\n"
+    empty = tmp_path / "b.md"
+    empty.write_text("\n")
+    append_ledger_row(empty, "| row |")
+    assert empty.read_text() == ledger_header() + "| row |\n"
+
+
+def test_append_ledger_row_keeps_existing_text_and_adds_a_newline(tmp_path):
+    from hft.ideas.harness import append_ledger_row
+
+    path = tmp_path / "ledger.md"
+    path.write_text("# Ledger\n\n| first |")  # no trailing newline
+    append_ledger_row(path, "| second |")
+    assert path.read_text() == "# Ledger\n\n| first |\n| second |\n"
