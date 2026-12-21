@@ -487,7 +487,8 @@ def test_simulate_blends_series_sleeve_by_weight():
         spreads,
         BacktestConfig(first_allocation_rows=30, rebalance_every=5),
     )
-    np.testing.assert_array_equal(result.sleeve_daily["model"], series)
+    booked = np.concatenate([[0.0], series[:-1]])  # each value lands on the next row
+    np.testing.assert_array_equal(result.sleeve_daily["model"], booked)
     date_row = {d: r for r, d in enumerate(result.dates)}
     weight = np.zeros(rows)  # weight applied at each row, as decided on an earlier date
     for date, weights, _ in result.weights_by_date:
@@ -495,7 +496,7 @@ def test_simulate_blends_series_sleeve_by_weight():
     assert weight[-1] > 0.0  # the allocator did fund the sleeve
     # The cash fallback earns nothing, so the portfolio is exactly weight * series: the
     # backtester adds no cost or book accounting of its own to a series sleeve.
-    np.testing.assert_allclose(result.portfolio_daily, weight * series, atol=1e-15)
+    np.testing.assert_allclose(result.portfolio_daily, weight * booked, atol=1e-15)
     assert result.unresolved_positions == {}
 
 
@@ -515,7 +516,7 @@ def test_series_sleeve_allocator_sees_only_past():
     )
     date_row = {d: r for r, d in enumerate(result.dates)}
     weight_at = {date_row[d]: w["late"] for d, w, _ in result.weights_by_date}
-    first_gain = rows - late
+    first_gain = rows - late + 1  # the value dated row `rows - late` lands on the next row
     assert all(weight_at[r] == 0.0 for r in weight_at if r < first_gain)
     assert weight_at[first_gain] > 0.0  # funded the moment the gain has been realised
     assert np.all(result.portfolio_daily[: first_gain + 1] == 0.0)
@@ -543,8 +544,56 @@ def test_series_sleeve_evidence_starts_at_first_covered_date(monkeypatch):
         spreads,
         BacktestConfig(first_allocation_rows=10, rebalance_every=1),
     )
-    assert np.all(result.sleeve_daily["short"][:start] == 0.0)
-    np.testing.assert_array_equal(result.sleeve_daily["short"][start:], series)
+    assert np.all(result.sleeve_daily["short"][: start + 1] == 0.0)
+    np.testing.assert_array_equal(result.sleeve_daily["short"][start + 1 :], series[:-1])
     for row, evidence in zip(range(10, rows - 1), seen, strict=True):
-        # No zeros before the series exists; entries start at the first covered row.
-        np.testing.assert_array_equal(evidence, series[: max(row - start + 1, 0)])
+        # No zeros before the series exists; entries start where the first value lands.
+        np.testing.assert_array_equal(evidence, series[: max(row - start, 0)])
+
+
+def test_series_value_lands_on_the_row_after_its_date(monkeypatch):
+    """A value dated d is realised after open row(d) (close d or open d+1), so it is the
+    return of row(d) + 1 and the allocator deciding at row(d) must not see it."""
+    rows, at = 40, 20
+    bars = _bars(np.full((rows, 1), 50.0))
+    series = np.zeros(rows)
+    series[at] = 0.05  # one overnight-style value dated bars.dates[at]
+    sleeve = SeriesSleeve("night", Horizon.OVERNIGHT, bars.dates, series)
+    seen: dict[int, np.ndarray] = {}
+    real_allocate = backtest.allocate
+    calls = iter(range(5, rows - 1))
+
+    def spy(evidence, config, seed):
+        seen[next(calls)] = np.array(evidence["night"].validation_daily)
+        return real_allocate(evidence, config, seed=seed)
+
+    monkeypatch.setattr(backtest, "allocate", spy)
+    spreads = {"S0": 2.0}
+    result = simulate(
+        bars,
+        [sleeve],
+        _cash_fallback(spreads),
+        spreads,
+        BacktestConfig(first_allocation_rows=5, rebalance_every=1),
+    )
+    daily = result.sleeve_daily["night"]
+    assert daily[at + 1] == pytest.approx(0.05)
+    assert np.count_nonzero(daily) == 1
+    # Evidence starts at the shifted row of the first value (dates[0] maps to row 1).
+    assert len(seen[5]) == 5  # rows 1..5
+    assert not np.any(seen[at])  # deciding at row(d): the value is not yet realised
+    assert seen[at + 1][-1] == pytest.approx(0.05)
+
+
+def test_series_shift_drops_values_outside_the_bar_rows():
+    dates = _dates(5, "2020-01-02")
+    sleeve = SeriesSleeve(
+        "m",
+        Horizon.INTRADAY,
+        np.array(["2019-12-31", dates[1], dates[4]]),
+        np.array([0.3, 0.01, 0.2]),
+    )
+    shifted = sleeve.shift_to_next_row(dates)
+    # Before the first row: no interval to land in. The final row's value has no next row.
+    np.testing.assert_array_equal(np.isnan(shifted), [True, True, False, True, True])
+    assert shifted[2] == pytest.approx(0.01)

@@ -39,13 +39,17 @@ apply from the next row until the next call. The portfolio return is
 ``sum(weight * sleeve_daily) + fallback_weight * fallback_daily``, a blend that rebalances
 the sleeve weights daily. Before the first allocation the portfolio is all fallback.
 
-A series sleeve (``SeriesSleeve``, detected by its ``daily_return`` attribute) is a
+A series sleeve (``SeriesSleeve``, detected by its ``shift_to_next_row`` attribute) is a
 precomputed out-of-sample return series. It has no book, no fills, no edge gate and no
-unresolved positions: its daily return on row ``r`` is ``daily_return(dates[r])``, and
-its costs are those baked into the series (the backtester adds none, and ``cost_multiple``
-does not reprice it). Its allocator evidence starts at the first row whose date the series
-covers, so the zeros before the series exists are not evidence; the allocator still sees
-only entries ``0..r``.
+unresolved positions, and its costs are those baked into the series (the backtester adds
+none, and ``cost_multiple`` does not reprice it). A value dated ``d`` is realised after
+the open of ``d`` (at the close of ``d`` intraday, at the open of ``d + 1`` overnight), so
+it is booked on the next bar row, the first row whose date is later than ``d``. That keeps
+the rule above: entry ``r`` is known by the open of row ``r``, and a decision at row ``r``
+never sees a value realised after that open. The value dated on the last bar row has no
+next row and is dropped, as are values dated before the first row. Allocator evidence
+starts at the row where the first value lands, so the zeros before the series exists are
+not evidence.
 
 Rulings that any results doc built on this module must state:
 
@@ -280,14 +284,19 @@ def simulate(
     if rows:
         weights_by_date.append((str(dates[0]), {name: 0.0 for name in names}, 1.0))
 
+    # Series sleeves are fixed up front: each value moves to the row after its date.
+    series_sleeves = {k for k, r in enumerate(runners) if hasattr(r, "shift_to_next_row")}
+    for k in series_sleeves:
+        booked = runners[k].shift_to_next_row(dates)
+        landed = np.flatnonzero(np.isfinite(booked))
+        daily[k] = np.nan_to_num(booked, nan=0.0)
+        books[k].first_fill = int(landed[0]) if len(landed) else None
+
     for row in range(rows):
         last = row == rows - 1
         prices: dict[str, float] | None = None
         for k, (runner, book) in enumerate(zip(runners, books, strict=True)):
-            if hasattr(runner, "daily_return"):  # series sleeve: no book, costs are in the series
-                daily[k, row] = runner.daily_return(str(dates[row]))
-                if book.first_fill is None and runner.covers(str(dates[row])):
-                    book.first_fill = row
+            if k in series_sleeves:  # series sleeve: no book, costs are in the series
                 continue
             if row > 0:
                 book.fill(row, bars.opens[row], costs[row], marks[row])

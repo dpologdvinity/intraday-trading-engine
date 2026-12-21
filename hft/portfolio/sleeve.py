@@ -12,8 +12,10 @@ half-cent floor plus slippage, paid on entry and exit.
 
 `SeriesSleeve` wraps a precomputed out-of-sample daily return series (a trained model's
 `oos-daily.npy`) as a sleeve. It holds no book and issues no targets. A series sleeve's
-costs are those baked into the series, and the backtester adds none: it contributes the
-series value for each date as that sleeve's sub-portfolio return.
+costs are those baked into the series, and the backtester adds none. A value dated `d` is
+realised after the open of `d` (an intraday trade at the close of `d`, an overnight hold
+at the open of `d + 1`), so the backtester books it on the next bar row
+(`SeriesSleeve.shift_to_next_row`), never on the row of `d` itself.
 """
 
 from dataclasses import dataclass
@@ -121,11 +123,14 @@ class SeriesSleeve:
     """A sleeve that is a precomputed daily return series rather than a book of positions.
 
     `dates` are `YYYY-MM-DD` strings, strictly increasing, and `daily[i]` is the return
-    earned on `dates[i]`. The backtester detects this class by its `daily_return`
-    attribute and uses `daily_return(date)` as the sleeve's return for that row, so the
-    allocator sees the series only up to the current row, like any other sleeve. The
-    series carries its own costs; nothing is charged on top. Dates the series does not
-    cover return 0.0, and the allocator's evidence starts at the first covered date.
+    the model attributes to session `dates[i]`: for an intraday sleeve it is realised at
+    the close of that session, for an overnight sleeve at the next open. Either way it is
+    not known at the open of `dates[i]`, which is when the backtester's row for that date
+    starts. `daily_return(date)` therefore answers "what was dated `date`", not "what is
+    booked on the bar row of `date`". The backtester detects this class by its
+    `shift_to_next_row` attribute and books each value on the first bar row dated after
+    it, so a decision at row `r` sees only values realised by the open of `r`. The series
+    carries its own costs; nothing is charged on top.
     """
 
     hold = 1
@@ -155,8 +160,28 @@ class SeriesSleeve:
         return str(date) in self._by_date
 
     def daily_return(self, date: str) -> float:
-        """The series value on `date`, or 0.0 when the series does not cover it."""
+        """The series value dated `date` (not the value booked on the row of `date`), or
+        0.0 when the series does not cover it."""
         return self._by_date.get(str(date), 0.0)
+
+    def shift_to_next_row(self, dates: np.ndarray) -> np.ndarray:
+        """The series as returns booked on the bar rows `dates` (sorted `YYYY-MM-DD`).
+
+        The value dated `d` lands on the first row whose date is later than `d`, the
+        first open-to-open interval that ends after the value was realised. Values with
+        no such row (dated on or after the last bar row) are dropped, and so are values
+        dated before `dates[0]`, which land on row 0: row 0 has no interval (its return
+        is 0 by the backtester's convention) and those returns predate the window. Values
+        that land on the same row (dates missing from the bars) are compounded. Rows that
+        receive nothing are NaN, so the first finite row is where evidence starts.
+        """
+        rows = np.asarray(dates).astype(str)
+        out = np.full(len(rows), np.nan)
+        for date, value in self._by_date.items():
+            row = int(np.searchsorted(rows, date, side="right"))
+            if 0 < row < len(rows):
+                out[row] = value if np.isnan(out[row]) else (1 + out[row]) * (1 + value) - 1
+        return out
 
 
 def round_trip_cost_bps(half_spread_bps_estimate: float, price: float) -> float:
