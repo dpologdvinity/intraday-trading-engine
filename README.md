@@ -227,6 +227,21 @@ so the deflated Sharpe ratio counts every attempt. The test years are refused.
 .venv/bin/python scripts/try_idea.py --signal momentum --param lookback=252 --param skip=21 --param top=10 --hold 21 --record
 ```
 
+**Portfolio core.** `hft/portfolio/` blends scheduled daily-horizon sleeves (a momentum
+sleeve and a trend-filtered, lowest-spread fallback basket) with an evidence-based
+allocator: a sleeve with a positive validation mean but weak evidence gets a 5% probation
+weight, funded sleeves get a fractional Kelly weight capped at 40%, and whatever is not
+allocated goes to the fallback basket. A nested walk-forward backtester
+replays the sleeves and the allocator on daily bars with the idea harness's cost model.
+The development dry run (2016-2022 bars, criteria over 2021-2022) fails: +1.3% total at
+1x costs against +12.8% for holding, 10 of 24 months positive, 2022 at -21.7%
+([results](docs/portfolio-backtest-results.md)). The holdout run is deferred.
+
+```bash
+.venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development --out docs/portfolio-backtest-results.md
+.venv/bin/python scripts/try_idea.py --signal momentum --param lookback=252 --param skip=21 --param top=10 --hold 21
+```
+
 ## Documentation
 
 - [Operations guide](docs/operations.md): commands and operating contracts.

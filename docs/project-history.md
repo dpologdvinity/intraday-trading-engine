@@ -156,3 +156,23 @@ peak within 20, 60 and 120 sessions. **Result.** Derived limits: equal-weight un
 Deep rows rest on 3 to 9 episodes. **Decision.** The limits are inputs for the
 multi-day guard; the daily 2% halt and the intraday 5% latch are unchanged. Results in
 [docs/recovery-study-results.md](recovery-study-results.md).
+
+
+## 2026-12-21: portfolio backtest, development dry run
+
+**Idea.** Blend a monthly momentum sleeve with a trend-filtered, lowest-spread fallback
+basket through an evidence-based allocator, and test the combination before it goes near
+paper money. **Method.** `scripts/portfolio_backtest.py` runs the nested walk-forward
+backtester (`hft/portfolio/backtest.py`) on 68 symbols, bars 2016-01-04 to 2022-12-30,
+open-to-open with half-spread plus 1 bp slippage per side, at 1x and 3x costs (the 3x run
+reprices the same decisions; transfers between sleeves are cost-free). Success rule: at
+least 20 positive calendar months over 2021-2022, a positive 2022 and a deflated Sharpe
+above 0.5 (125 trials). **Result.** FAIL at both cost levels. Total return 2021-2022 +1.3%
+at 1x and +1.1% at 3x, against +12.8% for holding the same symbols and +0.5% for the
+fallback alone; 10 of 24 months positive; 2022 -21.7%; maximum drawdown 25.0%; deflated
+Sharpe 0.01. The 2022 loss is mostly the fallback itself: it held its five names through
+January to March and April before the 200-session trend filter turned to cash (fallback
+-22.6% in 2022, momentum sleeve -3.9%). The allocator stayed on the 5% probation weight
+for momentum. **Decision.** Holdout run deferred to plan 2; it is spent once per frozen
+sleeve set and the fallback rule is not tuned on this result. Results in
+[docs/portfolio-backtest-results.md](portfolio-backtest-results.md).

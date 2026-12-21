@@ -102,6 +102,17 @@ requires no credentials for existing artifacts, and binds to loopback. Runtime
 broker commands are separate entry points. Real paper evidence and deliberate
 operator activation remain prerequisites for the live path.
 
+### Portfolio core and idea harness
+
+- `hft/portfolio/`: the sleeve interface and edge gate (`sleeve.py`), the momentum and
+  fallback sleeves (`sleeves/`), the evidence-based allocator (`allocator.py`) and the
+  nested walk-forward daily backtester (`backtest.py`). Daily horizon only; no live orders.
+- `hft/ideas/`: the idea harness (`harness.py`) and registered daily-bar signals
+  (`signals.py`). Shared half-spread plus slippage costs, entry-day block bootstrap and
+  deflated Sharpe; the reserved test years are refused before any bar is read.
+- Entry points: `scripts/try_idea.py` (ledger in `docs/research/idea-ledger.md`) and
+  `scripts/portfolio_backtest.py` (results in `docs/portfolio-backtest-results.md`).
+
 ## C++ engine and the ITCH order book
 
 `hftcore` (`cpp/`) is one static library with two independent groups of units.
