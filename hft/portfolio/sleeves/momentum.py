@@ -6,10 +6,16 @@ Picks come from `hft.trading.momentum.choose`, the same rule the paper bot runs.
 from ...trading.momentum import choose
 from ..sleeve import Horizon, SleeveView, Target
 
-# Validation-period lead of the momentum rule, bp per month, from
-# docs/longer-horizons-results.md (+75 bp/mo). It failed its confidence interval, so the
-# edge gate treats it as a claim to be tested, not a proven edge.
-MOMENTUM_EDGE_BPS = 75.0
+# Claimed gross edge per round trip before costs, in the units of
+# `Target.expected_edge_bps`. Source: experiment 19, docs/longer-horizons-results.md,
+# rule 1, DEVELOPMENT years 2017-2022 only (the 2023-2024 holdout figure is not used):
+# +61 bp a month net excess over the equal-weight benchmark. Each monthly holding is one
+# round trip, and that study charged each symbol's half-spread plus 1 bp slippage per
+# side with no half-cent floor; the mean half-spread over its 68 symbols is 2.0 bp, so
+# the mean round trip costs 2 * (2.0 + 1.0) = 6.0 bp. Gross edge = 61 + 6 = 67 bp.
+# The development interval (-48 to +166 bp) includes zero, so the edge gate treats this
+# as a claim to be tested, not a proven edge.
+MOMENTUM_EDGE_BPS = 67.0
 
 
 class MomentumSleeve:

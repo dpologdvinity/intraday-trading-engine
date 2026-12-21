@@ -100,7 +100,7 @@ def test_momentum_sleeve_weights_sum_to_one():
     targets = sleeve.targets(SleeveView(bars, row))
     assert len(targets) == 4
     assert sum(t.weight for t in targets) == pytest.approx(1.0)
-    assert all(t.expected_edge_bps == MOMENTUM_EDGE_BPS == 75.0 for t in targets)
+    assert all(t.expected_edge_bps == MOMENTUM_EDGE_BPS == 67.0 for t in targets)
     assert all(t.symbol in bars.symbols for t in targets)
 
 
