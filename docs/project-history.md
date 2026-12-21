@@ -91,3 +91,39 @@ before costs.
 **Lesson.** The watchdog only checks that the process exists; it cannot tell a missing
 interpreter or a latched stop from a healthy run. A check on the run's last-heartbeat
 or the `.out` tail would catch both.
+
+## 2026-12-21: momentum "zero fills" and the SNDK restart loop
+
+**Problem.** The momentum forward record showed picks on 2026-12-09 and nothing after,
+which read as zero fills. **Idea.** Find out whether entries fail. **Method.** Read the
+journals, `.state/trade/momentum` and the watchdog log without touching the live bot.
+**Result.**
+
+1. **Entries worked; the report did not show them.** Ten entry orders (all allowed) were
+   placed on 12-09 and filled (MU on the next day, its first limit was passed). The
+   ledger holds all ten and the equity rows mark them. `scripts/paper_report.py` listed
+   only completed round trips, and a hold-the-month book has none. It now prints an
+   "Open positions" table (entry date, sessions in position, quantity, entry, last,
+   unrealised percent first, then dollars), and the session table marks days with buys
+   as `open`.
+2. **The November book died of an unhandled stock split.** SNDK split while the run held
+   1.547708 shares (bought 11-06 at 869.47). The broker then showed 12.38, eight times
+   the ledger, and `PortfolioBroker.reconcile` compared quantities exactly, so the run
+   stopped on 12-01 (`reconcile retry: broker inventory mismatch: SNDK`) and each of
+   about 250 watchdog restarts to 12-08 failed on the same line. The `must be flat`
+   and `budgets exceed` errors that follow in `tmp/momentum.out` came from 12-08, after
+   the old state was set aside and the account was being liquidated: the fresh-start
+   checks working as designed (a fresh run needs a flat account and enough settled cash).
+3. **Fix.** `PortfolioBroker` now books a split instead of stopping, but only when the
+   broker quantity is an exact ratio of whole numbers up to 100 of the ledger quantity,
+   the broker has posted a new `SPLIT` activity for the stock (activities already in the
+   account when the run started do not count) and no order is in flight. The ledger
+   quantity and entry price scale, cost basis and equity do not change, and the split is
+   saved with its activity id. Any other quantity disagreement still stops the run.
+
+**Decision.** Splits are handled; other corporate actions stay manual. **Limitation.**
+The `SPLIT` activity layout was not seen on a real paper account, so the check relies
+only on its symbol and id; if Alpaca reports splits differently the run still stops
+for review, as before. The bot restarted at 05:13 ET on 12-21 is healthy (one process,
+state saved), but it runs the code before this fix until it is restarted.
+

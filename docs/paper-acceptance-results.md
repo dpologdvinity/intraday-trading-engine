@@ -126,3 +126,14 @@ treated SNDK as a leftover from an earlier day. Entries now cancel when their wi
 ends (news-picks after 10 minutes, momentum after an hour), and today's buys are read
 from the ledger (5dc6f00). The momentum run, on its own paper account since 11-06,
 holds its ten November picks.
+
+## 2026-12-21: momentum entries were fine; the November book died on a split
+
+The momentum run's ten December picks were bought and filled on 12-09/12-10 and are held;
+the forward record only lacked an open-positions view (added to `scripts/paper_report.py`).
+The earlier restart failures (`broker inventory mismatch: SNDK`, about 250 watchdog
+attempts from 12-01 to 12-08) came from a split of SNDK that multiplied the broker's
+quantity by eight while the ledger kept 1.547708; reconcile now books a split confirmed
+by a `SPLIT` activity. The `must be flat` and `budgets exceed` errors on 12-08 were the
+fresh-start checks during manual liquidation, not a defect.
+

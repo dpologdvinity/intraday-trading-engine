@@ -44,3 +44,18 @@ def test_cash_flows_are_not_trading_pnl():
     assert a.cash == a.initial_cash == 600 and a.realized_pnl == 0
     a.record_cash_flow(-50, 2)
     assert a.cash == a.initial_cash == 550 and not a.completed_trades
+
+
+def test_apply_split_scales_quantity_and_entry_price_and_survives_a_restart():
+    account = Account(1000)
+    account.execute(D(2), D(100), 0, 1)
+    account.apply_split(10, 1, 2, "SPLIT:s1")
+    assert (account.position, account.entry_price) == (D(20), D(10))
+    restored = Account.from_state(account.to_state())
+    assert restored.splits == account.splits
+    assert restored.unrealized(D(11)) == D(20)
+    with pytest.raises(ValueError, match="split ratio"):
+        restored.apply_split(0, 1, 3, "bad")
+    flat = Account(1000)
+    with pytest.raises(ValueError, match="held position"):
+        flat.apply_split(2, 1, 3, "flat")

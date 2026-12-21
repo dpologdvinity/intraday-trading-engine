@@ -288,8 +288,14 @@ reconciliation. A second process cannot own the same account by choosing a new
 log or state path.
 
 Actual broker regulatory fees not exposed on an order, external transfers and
-corporate actions currently require operator reconciliation: cash differences
-beyond one cent halt entries rather than being silently treated as trading PnL.
+corporate actions other than stock splits currently require operator reconciliation:
+cash differences beyond one cent halt entries rather than being silently treated as
+trading PnL. A stock split on a held stock is booked automatically (`PortfolioBroker`
+scales the ledger quantity and entry price) only when the broker quantity is an exact
+ratio of whole numbers up to 100, the broker posted a new `SPLIT` activity for that
+stock, and no order is in flight for it. Anything else stays a `broker inventory
+mismatch` and stops the run. The `SPLIT` activity's field layout has not been seen on
+a real paper account; the check uses only its symbol and id.
 Fractional limit order acceptance and fee/settlement behavior still need a real
 paper-account integration run. Broker rules and entitlements are checked through
 account/API responses; the code does not embed an obsolete universal $25,000

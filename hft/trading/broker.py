@@ -8,6 +8,7 @@ configured stock plus the account cash.
 """
 
 from decimal import Decimal
+from fractions import Fraction
 from urllib.parse import urlencode
 
 from ..account import Account, decimal
@@ -16,6 +17,8 @@ from ..risk import RiskDecision
 from ..state import AccountStateStore
 
 MAX_REJECTIONS_PER_SESSION = 3
+# Largest numerator or denominator of a split ratio the ledger adopts (e.g. 20-for-1, 3-for-2).
+MAX_SPLIT_TERM = 100
 
 
 class SymbolBook(AlpacaBroker):
@@ -98,6 +101,7 @@ class PortfolioBroker:
                 self.remote_initial_cash = decimal(state["remote_initial_cash"])
                 self.cash_anchor = state.get("cash_anchor")
                 self.income_ids = set(state.get("income_ids", []))
+                self.split_ids = set(state.get("split_ids", []))
                 for symbol, saved in state["books"].items():
                     book = book_class(
                         self, symbol, Account.from_state(saved["account"]), risk_factory(symbol)
@@ -128,6 +132,8 @@ class PortfolioBroker:
                 self.cash_anchor = None
                 # Activities posted before the run are already in its starting cash.
                 self.income_ids = {r.get("id") for r in self._cash_activities()}
+                # Likewise splits already in the account's history cannot explain a later change.
+                self.split_ids = {r.get("id") for r in self._split_activities()}
                 for symbol, budget in self.budgets.items():
                     self.books[symbol] = book_class(
                         self, symbol, Account(budget, costs), risk_factory(symbol)
@@ -184,7 +190,9 @@ class PortfolioBroker:
                 raise RuntimeError(f"unexpected broker position: {p['symbol']}")
             held[p["symbol"]] = decimal(p["qty"])
         for symbol, book in self.books.items():
-            if held.get(symbol, Decimal(0)) != book.account.position:
+            if held.get(symbol, Decimal(0)) != book.account.position and not self._book_split(
+                symbol, book, held.get(symbol, Decimal(0))
+            ):
                 raise RuntimeError(f"broker inventory mismatch: {symbol}")
         pending = {b.pending.intent.client_order_id: s for s, b in self.books.items() if b.pending}
         for order in self.client.request("GET", "/v2/orders?status=open&limit=500"):
@@ -212,6 +220,46 @@ class PortfolioBroker:
         self.cash_anchor = {"broker": str(broker_cash), "ledger": str(ledger), "fills": fills}
         self.account_snapshot = snapshot
         return True
+
+    def _book_split(self, symbol, book, broker_quantity):
+        """Scale the ledger to a stock split the broker has applied; False when it is not one.
+
+        A held stock that splits changes the broker's quantity with no fill: the SNDK
+        8-for-1 split left a ledger of 1.547708 against 12.381664, and every restart
+        stopped on the mismatch until the book was liquidated by hand. A change counts as
+        a split only when all of these hold, so every other disagreement still stops the
+        run for review:
+
+        - the ledger holds the stock and has no order in flight (a fill would be misread);
+        - the broker/ledger quantity is an exact ratio of small whole numbers (at most
+          `MAX_SPLIT_TERM`), so no fractional share was cashed out or traded;
+        - the broker posted a SPLIT activity for the stock that is not already booked,
+          or in the account's history when the run started.
+        """
+        position = book.account.position
+        if position <= 0 or broker_quantity <= 0 or book.pending:
+            return False
+        ratio = Fraction(broker_quantity) / Fraction(position)
+        if ratio == 1 or max(ratio.numerator, ratio.denominator) > MAX_SPLIT_TERM:
+            return False
+        new = [
+            r
+            for r in self._split_activities()
+            if r.get("symbol") == symbol and r.get("id") not in self.split_ids
+        ]
+        if not new:
+            return False
+        book.account.apply_split(
+            ratio.numerator, ratio.denominator, self.clock(), f"SPLIT:{new[0]['id']}"
+        )
+        self.split_ids.update(r["id"] for r in new)
+        self.save()  # the adjusted ledger and its activity id are one fact: persist them together
+        return True
+
+    def _split_activities(self):
+        """The latest stock split activities on the account."""
+        query = urlencode({"direction": "desc", "page_size": 100})
+        return self.client.request("GET", f"/v2/account/activities/SPLIT?{query}") or []
 
     def _book_income(self, difference, tolerance):
         """Broker cash activities that explain a cash difference, booked once each.
@@ -292,6 +340,7 @@ class PortfolioBroker:
                 "remote_initial_cash": str(self.remote_initial_cash),
                 "cash_anchor": getattr(self, "cash_anchor", None),
                 "income_ids": sorted(getattr(self, "income_ids", set())),
+                "split_ids": sorted(getattr(self, "split_ids", set())),
                 "extra": getattr(self, "extra", {}),
                 "books": {
                     s: {
