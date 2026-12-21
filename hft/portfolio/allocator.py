@@ -17,6 +17,20 @@ returns as fractions, 0.001 = 10 bp). Tiers are evaluated in this order:
 
 Whatever is not allocated goes to the fallback sleeve. Nothing here reads prices; it
 only sees return series, so it cannot touch reserved final-test data.
+
+Known limitations (no logic change yet; plan 3 addresses them):
+
+* A "funded" sleeve can get weight 0: its Kelly weight is 0 when the pooled
+  validation-plus-paper mean is not positive, while every probation sleeve still gets
+  ``probation`` (5%). Funded is a tier, not a promise of capital.
+* A missing PBO (``pbo is None``) counts as passing the PBO test. Plan 3 must require a
+  PBO estimate before a sleeve gets paper funding.
+* The defund rule reduces in practice to "the last ``defund_window`` (40) paper
+  sessions have a negative mean": when the sample mean is negative, the bootstrap
+  interval's lower end is below zero too. A sleeve at weight 0 builds no paper record,
+  so a defunded sleeve can never recover. Plan 3 adds shadow tracking (evaluating
+  defunded and unfunded sleeves on paper prices without capital) before paper evidence
+  is wired into the allocator.
 """
 
 from __future__ import annotations
