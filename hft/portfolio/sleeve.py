@@ -112,7 +112,11 @@ class Sleeve(Protocol):
 
 
 def round_trip_cost_bps(half_spread_bps_estimate: float, price: float) -> float:
-    """Entry plus exit cost in bp: two times (half-spread with half-cent floor + slippage)."""
+    """Entry plus exit cost in bp: two times (half-spread with half-cent floor + slippage).
+
+    `price` is a split-adjusted bar price, so for names that later split the half-cent
+    floor is overstated (see `hft.ideas.harness.per_row_costs`); the bias is pessimistic.
+    """
     return 2 * (half_spread_bps(half_spread_bps_estimate, price) + SLIPPAGE_BPS)
 
 

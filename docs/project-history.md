@@ -127,7 +127,6 @@ only on its symbol and id; if Alpaca reports splits differently the run still st
 for review, as before. The bot restarted at 05:13 ET on 12-21 is healthy (one process,
 state saved), but it runs the code before this fix until it is restarted.
 
-
 ## 2026-12-21: idea harness + ledger created; first row
 
 **Idea.** Make every new daily-bar idea cheap to test and impossible to forget, so
@@ -136,11 +135,14 @@ registered signal through `hft.ideas` (shared half-spread plus 1 bp slippage cos
 entry-day block bootstrap, deflated Sharpe) and with `--record` appends a row to
 `docs/research/idea-ledger.md`; trials are 124 prior variants plus ledger rows plus one.
 The test split is refused. **First row.** 12-1 momentum, top 10 of 68, 21-session hold,
-development years: +189.4 bp per entry day net (interval +30.9 to +352.3), +174.7 bp at 3x
-costs, +40.8 bp over the equal-weight benchmark, deflated Sharpe 0.36 at 125 trials, so
-the interval gate passes but the deflated Sharpe is weak. **Decision.** Development
-evidence only; no holdout has been spent on it.
-
+development years: the mean 21-session hold return of the names entered each day was
++189.4 bp after costs (98.75% interval +30.9 to +352.3), +174.7 bp at 3x costs and
++40.8 bp over the equal-weight benchmark, with a deflated Sharpe of 0.36 at 125 trials,
+so the interval gate passes but the deflated Sharpe is weak. Costs use split-adjusted
+prices, so the half-cent floor overstates them for names that later split (NVDA early
+in 2016 pays over 60 bp per side instead of about 1.6 bp); the bias is pessimistic.
+**Decision.** Development evidence only. The same rule's 2023-2024 holdout was already
+observed in experiment 19, so a holdout run of it is not a fresh test.
 
 ## 2026-12-21: drawdown recovery study and derived multi-day guard limit
 
@@ -157,7 +159,6 @@ Deep rows rest on 3 to 9 episodes. **Decision.** The limits are inputs for the
 multi-day guard; the daily 2% halt and the intraday 5% latch are unchanged. Results in
 [docs/recovery-study-results.md](recovery-study-results.md).
 
-
 ## 2026-12-21: portfolio backtest, development dry run
 
 **Idea.** Blend a monthly momentum sleeve with a trend-filtered, lowest-spread fallback
@@ -167,13 +168,26 @@ backtester (`hft/portfolio/backtest.py`) on 68 symbols, bars 2016-01-04 to 2022-
 open-to-open with half-spread plus 1 bp slippage per side, at 1x and 3x costs (the 3x run
 reprices the same decisions; transfers between sleeves are cost-free). Success rule: at
 1x costs at least 20 positive calendar months over 2021-2022, a positive 2022 and a
-deflated Sharpe above 0.5 (125 trials), and the 3x-cost run must have a positive total
-return. **Result.** FAIL at both cost levels. Total return 2021-2022 +1.3%
+deflated Sharpe above 0.5 (126 trials: 124 prior variants, the ledger row and the
+sleeve), and the 3x-cost run must have a positive total return. The momentum sleeve
+claims 67 bp gross per round trip: experiment 19's development-years +61 bp a month net
+excess plus that study's mean round trip of 6 bp. **Result.** FAIL: the 1x criteria
+fail; the 3x run is positive. Total return 2021-2022 +1.3%
 at 1x and +1.1% at 3x, against +12.8% for holding the same symbols and +0.5% for the
 fallback alone; 10 of 24 months positive; 2022 -21.7%; maximum drawdown 25.0%; deflated
 Sharpe 0.01. The 2022 loss is mostly the fallback itself: it held its five names through
 January to March and April before the 200-session trend filter turned to cash (fallback
 -22.6% in 2022, momentum sleeve -3.9%). The allocator stayed on the 5% probation weight
-for momentum. **Decision.** Holdout run deferred to plan 2; it is spent once per frozen
-sleeve set and the fallback rule is not tuned on this result. Results in
-[docs/portfolio-backtest-results.md](portfolio-backtest-results.md).
+for momentum. Costs use split-adjusted prices, so the half-cent floor is overstated for
+names that later split, and the edge gate blocks NVDA from January 2016 to May 2017; the
+bias is pessimistic and a repository-wide move to unadjusted cost prices is a follow-up.
+**Decision.** Holdout run deferred to plan 2; it is spent once per frozen sleeve set and
+the fallback rule is not tuned on this result. That holdout is not fresh for the
+momentum sleeve: experiment 19 already evaluated the same rule on 2023-2024, so it is a
+fresh test only of the fallback and the allocator. Results in
+[docs/portfolio-backtest-results.md](portfolio-backtest-results.md). **Next.** Plan 3
+must require a probability of backtest overfitting (PBO) estimate before paper funding,
+because a missing PBO currently counts as a pass. It also adds shadow tracking
+(defunded sleeves evaluated on paper prices without capital) before paper evidence
+reaches the allocator: the defund rule reduces to a negative 40-session mean, and a
+sleeve at weight 0 builds no paper record, so it could never recover.

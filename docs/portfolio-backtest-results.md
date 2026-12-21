@@ -1,6 +1,6 @@
 # Portfolio backtest: results
 
-This is the development dry run of the portfolio core: the momentum sleeve and a trend-filtered fallback (five lowest-spread names, cash below the 200-session trend), blended daily by the evidence-based allocator. Bars run from 2016-01-04 to 2022-12-30 on 68 symbols with open-to-open returns, each symbol's half-spread plus 1 bp slippage per side, and a $5,000 budget (returns are budget-independent with fractional shares). The criteria are measured over 2021-2022, with 2022 as the stress year, and the deflated Sharpe counts 125 trials. The final allocator weights are shown below.
+This is the development dry run of the portfolio core: the momentum sleeve and a trend-filtered fallback (five lowest-spread names, cash below the 200-session trend), blended daily by the evidence-based allocator. Bars run from 2016-01-04 to 2022-12-30 on 68 symbols with open-to-open returns, each symbol's half-spread plus 1 bp slippage per side, and a $5,000 budget (returns are budget-independent with fractional shares). The criteria are measured over 2021-2022, with 2022 as the stress year, and the deflated Sharpe counts 126 trials. The last 12 allocation rows are shown below.
 
 ```bash
 .venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development --out docs/portfolio-backtest-results.md
@@ -48,5 +48,9 @@ References over the same sessions (reference, not a gate):
 - Transfers between sleeves and the daily blend of sleeve weights are cost-free here; only trades inside each sleeve's own book are charged. The real portfolio pays for that rebalancing.
 - The 3x run reprices the same decisions: the edge gate keeps its 1x estimate, so 3x costs stress the realised returns, not the choice of trades.
 - Development years only: the holdout run is deferred to plan 2, after the sleeve set is frozen.
+- The 2023-2024 holdout is not fresh for the momentum sleeve: the same 12-1 momentum rule was already evaluated on those years in experiment 19 ([longer-horizons results](longer-horizons-results.md)). The plan 2 holdout run is a fresh test only for the fallback and the allocator. The sleeve's claimed edge comes from that study's development years only.
+- The momentum sleeve's edge claim failed its own confidence interval in that study; this run measures it, it does not confirm it.
+- Costs use split- and dividend-adjusted prices, so the half-cent spread floor is too high for names that later split (NVDA early in 2016 pays over 60 bp per side instead of about 1.6 bp), and the edge gate blocks NVDA from January 2016 to May 2017 and on one day in December 2018. The bias is pessimistic; the floor moves to unadjusted prices in a repository-wide follow-up.
 - The allocator here sees only backtest returns, never paper results.
-- The momentum sleeve's edge claim failed its own confidence interval ([longer-horizons results](longer-horizons-results.md)); this run measures it, it does not confirm it.
+- A sleeve with no probability of backtest overfitting (PBO) estimate counts as passing the PBO test. Plan 3 must require a PBO estimate before a sleeve gets paper funding.
+- The defund rule reduces to a negative 40-session paper mean, and a sleeve at weight 0 builds no paper record, so a defunded sleeve can never recover. Plan 3 adds shadow tracking, which evaluates defunded sleeves on paper prices without capital, before paper evidence is wired into the allocator.
