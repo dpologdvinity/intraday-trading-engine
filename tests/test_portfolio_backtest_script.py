@@ -279,3 +279,21 @@ def test_cli_holdout_refuses_a_series_outside_the_scored_years(monkeypatch, tmp_
     error = capsys.readouterr().err
     assert "sleeve-abc123def456" in error and "2023-2024" in error
     assert not out.exists() and requested == []  # refused before any holdout bar is read
+
+
+def test_series_label_keeps_a_symlinked_artifact_directory(monkeypatch, tmp_path):
+    """A worktree's `artifacts` is often a symlink to the main checkout's: the label must
+    name the directory the reader passes (`artifacts/sleeves-rawfloor/<variant>`), not the
+    symlink target or a hard-coded `artifacts/sleeves/<variant>`."""
+    module = _module()
+    repo, shared = tmp_path / "repo", tmp_path / "shared"
+    (shared / "sleeves-rawfloor" / "68be0cdc6c93").mkdir(parents=True)
+    repo.mkdir()
+    (repo / "artifacts").symlink_to(shared, target_is_directory=True)
+    monkeypatch.setattr(module, "ROOT", repo)
+    folder = repo / "artifacts" / "sleeves-rawfloor" / "68be0cdc6c93"
+    assert module._series_label(folder) == "artifacts/sleeves-rawfloor/68be0cdc6c93"
+    monkeypatch.chdir(repo)  # a relative argument, as typed from the repository root
+    assert module._series_label(Path("artifacts/sleeves-rawfloor/68be0cdc6c93")) == (
+        "artifacts/sleeves-rawfloor/68be0cdc6c93"
+    )

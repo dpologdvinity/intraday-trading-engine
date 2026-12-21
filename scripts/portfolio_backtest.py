@@ -11,7 +11,7 @@ every idea in docs/research/idea-ledger.md (with its 124 prior variants) plus th
 sleeves.
 
 `--series DIR` (repeatable) adds a model sleeve: DIR is a variant directory written by
-`scripts/sleeve_search.py` (`artifacts/sleeves/<variant>`), whose out-of-sample daily
+`scripts/sleeve_search.py` (e.g. `artifacts/sleeves-rawfloor/<variant>`), whose out-of-sample daily
 returns (`oos-daily.npy`, `oos-dates.npy`) become a `SeriesSleeve` named
 `sleeve-<variant>`. The series carries its own 1x costs, so the 3x run does not reprice it.
 Each series value is booked on the bar row after its date (see `hft.portfolio.backtest`).
@@ -28,6 +28,7 @@ before any bars are loaded.
 import argparse
 import json
 import math
+import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -111,11 +112,14 @@ def load_series_sleeve(folder: Path) -> SeriesSleeve:
 
 
 def _series_label(folder: Path) -> str:
-    """The directory as shown in the report command: repo-relative, never an absolute path."""
-    try:
-        return Path(folder).resolve().relative_to(ROOT).as_posix()
-    except ValueError:
-        return f"artifacts/sleeves/{Path(folder).name}"
+    """The directory as shown in the report command: relative to the repository root.
+
+    Symlinks are deliberately not resolved: a worktree's `artifacts` is often a link to
+    the main checkout's, and the command must name the directory the reader replays
+    (`artifacts/sleeves-rawfloor/<variant>`), not the link target. The label is never an
+    absolute path, so no home directory ends up in the report.
+    """
+    return Path(os.path.relpath(Path(folder).absolute(), ROOT)).as_posix()
 
 
 def load_run_bars(root: Path, symbols: list[str], holdout: bool) -> Bars:
