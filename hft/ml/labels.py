@@ -22,6 +22,12 @@ an adjusted price is overstated in basis points; see `hft.ideas.harness.per_row_
 The labels are therefore pessimistic on cost, never optimistic.
 
 `multiple` scales the whole round-trip cost (for the 2x and 3x stress tests).
+
+Decision cost: a trade is chosen before its exit price exists, so the selection margin
+uses `decision_cost`, which needs only prices known at entry. Intraday it equals
+`round_trip_cost` (both legs are priced at the row's open). Overnight it prices both
+auction legs at `closes[d]`, so the next open never influences which names are bought;
+realised labels and returns keep `round_trip_cost`, with the exit at the actual open.
 """
 
 from enum import StrEnum
@@ -91,3 +97,20 @@ def net_label(
 ) -> np.ndarray:
     """Gross return minus round-trip cost; NaN where either is NaN."""
     return gross_return(bars, horizon) - round_trip_cost(bars, half_spreads, horizon, multiple)
+
+
+def decision_cost(
+    bars: Bars,
+    half_spreads: np.ndarray,
+    horizon: SleeveHorizon,
+    multiple: float = 1.0,
+) -> np.ndarray:
+    """Round-trip cost estimated from prices known at entry, shape (D, S), as a fraction.
+
+    Intraday: identical to `round_trip_cost` (the decision is made at the open of row d).
+    Overnight: both legs priced at `closes[d]`, NaN only where that close is NaN; the next
+    open (unknown at the close) is never read. Use for selection margins, not for labels.
+    """
+    if horizon == SleeveHorizon.INTRADAY:
+        return round_trip_cost(bars, half_spreads, horizon, multiple)
+    return 2.0 * _overnight_side(bars.closes) * multiple

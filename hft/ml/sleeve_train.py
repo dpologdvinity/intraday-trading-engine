@@ -17,7 +17,7 @@ or `frame.valid == False` are never fitted, predicted on or traded.
 
 Per fold: the last 15% of training days (by date) are the early-stopping set, as in
 `hft.ml.train._fit_daily`. Validation-year predictions are turned into trades with
-`select` (predicted net >= `margin_multiple` x cost, then the `top` largest), and the
+`select` (predicted net >= `margin_multiple` x decision cost, then the `top` largest), and the
 sleeve's daily return is the equal-weight mean net return of the traded names
 (`sleeve_daily_returns`, 0.0 on days without trades). Holding is the equal-weight gross
 return of the whole universe over the same horizon. The same predictions are re-scored
@@ -33,10 +33,11 @@ Artifacts, under `out / variant_id(spec)` (git-ignored `artifacts/sleeves/<id>/`
     oos-dates.npy            matching 'YYYY-MM-DD' strings
     summary.json             the dict `run_sleeve` returns
 
-Known limitation: the overnight round-trip cost includes the per-share fee at the next
-open, which is not known at the entry close. The fee is small and moves with the price,
-so the selection margin is nearly the same as one priced at the close; it is not a
-return leak, the realized net return uses the same cost.
+Causality of the margin: `select` compares predictions with
+`hft.ml.labels.decision_cost`, built only from prices known when the trade is chosen
+(the open for intraday, the entry close for both overnight legs). Realised returns and
+training labels use `round_trip_cost`, which prices the overnight exit at the actual
+next open.
 """
 
 import hashlib
@@ -51,7 +52,7 @@ from hft.ideas.signals import Bars
 from hft.ml.evaluate import deflated_sharpe, report
 from hft.ml.features import DAILY_FEATURES, DailyFrame
 from hft.ml.folds import HOLDOUT_START, yearly_folds
-from hft.ml.labels import SleeveHorizon, gross_return, net_label, round_trip_cost
+from hft.ml.labels import SleeveHorizon, decision_cost, gross_return, net_label
 from hft.ml.models import train_lightgbm
 
 HORIZON_FLAG = "horizon_overnight"
@@ -230,8 +231,8 @@ def run_sleeve(
     valid = np.asarray(frame.valid, bool)
     flag = np.full((*frame.x.shape[:2], 1), float(horizon == SleeveHorizon.OVERNIGHT))
     x = np.concatenate([frame.x, flag], axis=-1).astype(np.float32)
-    cost = round_trip_cost(bars, half_spreads, horizon)
-    cost_3x = round_trip_cost(bars, half_spreads, horizon, STRESS_MULTIPLE)
+    cost = decision_cost(bars, half_spreads, horizon)  # margin: prices known at entry only
+    cost_3x = decision_cost(bars, half_spreads, horizon, STRESS_MULTIPLE)
     net = net_label(bars, half_spreads, horizon)
     net_3x = net_label(bars, half_spreads, horizon, STRESS_MULTIPLE)
     target = np.where(valid, net, np.nan)

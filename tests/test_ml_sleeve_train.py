@@ -14,7 +14,7 @@ import pytest
 
 from hft.ideas.signals import Bars
 from hft.ml.features import DAILY_FEATURES, DailyFrame
-from hft.ml.labels import SleeveHorizon
+from hft.ml.labels import SleeveHorizon, decision_cost
 from hft.ml.sleeve_train import (
     SleeveSpec,
     run_sleeve,
@@ -234,3 +234,51 @@ def test_overnight_sleeve_runs(tmp_path):
     config = json.loads((tmp_path / variant_id(spec) / "config.json").read_text())
     assert config["horizon"] == "overnight" and config["features"][-1] == "horizon_overnight"
     assert sorted(summary["folds"]) == ["2019", "2020", "2021", "2022"]
+
+
+def test_overnight_selection_ignores_the_next_open():
+    bars, _ = _synthetic()
+    spec = _spec(horizon=SleeveHorizon.OVERNIGHT)
+    d = 100
+    opens = bars.opens.copy()
+    opens[d + 1] = 0.5  # next open far below the close: its per-share fee is huge
+    rng = np.random.default_rng(1)
+    scrambled = opens.copy()
+    scrambled[d + 1 :] = rng.uniform(0.01, 5000.0, scrambled[d + 1 :].shape)
+    pred = np.full(bars.opens.shape, 0.0004)  # clears a close-priced margin of ~0.3 bp + 2 bp
+    before = select(
+        pred, decision_cost(bars._replace(opens=opens), HALF_SPREADS, spec.horizon), spec
+    )
+    after = select(
+        pred, decision_cost(bars._replace(opens=scrambled), HALF_SPREADS, spec.horizon), spec
+    )
+    assert before[d].all()
+    np.testing.assert_array_equal(before[: d + 1], after[: d + 1])
+
+
+def test_run_sleeve_overnight_trades_ignore_validation_opens(tmp_path):
+    """Fold 2022's model never sees 2022 opens, so poisoning them (a 10 bp per-share fee
+    at a 5.0 open) must leave the selected trades unchanged; only realised returns move."""
+    bars, frame = _synthetic()
+    spec = _spec(horizon=SleeveHorizon.OVERNIGHT)
+    clean = run_sleeve(
+        spec, bars, frame, HALF_SPREADS, out=tmp_path / "clean", threads=1, trials=5, rounds=ROUNDS
+    )
+    opens = bars.opens.copy()
+    opens[bars.dates >= "2022-01-01"] = 5.0
+    dirty = run_sleeve(
+        spec,
+        bars._replace(opens=opens),
+        frame,
+        HALF_SPREADS,
+        out=tmp_path / "dirty",
+        threads=1,
+        trials=5,
+        rounds=ROUNDS,
+    )
+    assert dirty["weights"] == clean["weights"]
+    assert clean["folds"]["2022"]["trades"] > 0
+    for key in ("trades", "days_with_trades"):
+        assert dirty["folds"]["2022"][key] == clean["folds"]["2022"][key]
+    assert dirty["folds"]["2022"]["at_3x"]["trades"] == clean["folds"]["2022"]["at_3x"]["trades"]
+    assert dirty["folds"]["2022"]["per_trade"] != clean["folds"]["2022"]["per_trade"]
