@@ -26,6 +26,7 @@ from ..ml.download import SCHEMA
 from ..ml.evaluate import TRADING_DAYS, deflated_sharpe
 from ..ml.features import _day
 from ..ml.fills import TICK
+from ..ml.prices import adjustment_factors, traded_price
 from ..ml.rule_tests import (
     LEVEL,
     SLIPPAGE_BPS,
@@ -115,6 +116,7 @@ def _cut(bars: Bars, split: str) -> Bars:
         bars.closes[keep],
         bars.volumes[keep],
         bars.symbols,
+        None if bars.factors is None else bars.factors[keep],
     )
 
 
@@ -148,7 +150,9 @@ def load_bars(root: Path, symbols: Sequence[str], split: str) -> Bars:
     Raises `ValueError` for the reserved test split before any parquet is read, and
     `FileNotFoundError` when `root` has no `1Day` directory or no rows for the requested
     symbols in those years (a wrong `--root` must not look like an idea with no trades).
-    Only year files up to the split's last year are opened.
+    Only year files up to the split's last year are opened. When `<root>/1DayRaw` exists,
+    `Bars.factors` holds the per-session adjustment factors from `hft.ml.prices` (raw
+    rows are matched to the adjusted calendar by date); otherwise it is None.
     """
     _guard(split)
     folder = Path(root) / "1Day"
@@ -176,7 +180,10 @@ def load_bars(root: Path, symbols: Sequence[str], split: str) -> Bars:
         for k, field_name in enumerate("ohlcv"):
             cube[k, rows, col] = table.column(field_name).to_numpy()[inside]
     o, h, low, c, v = (cube[k].astype(np.float64) for k in range(5))
-    return Bars(index.astype(str), o, h, low, c, v, tuple(names))
+    factors = None
+    if (Path(root) / "1DayRaw").is_dir():
+        factors, _ = adjustment_factors(root, names, index.astype(str), c, until_year=last_year)
+    return Bars(index.astype(str), o, h, low, c, v, tuple(names), factors)
 
 
 def _subset(
@@ -197,6 +204,7 @@ def _subset(
         bars.closes[:, cols],
         bars.volumes[:, cols],
         tuple(names),
+        None if bars.factors is None else bars.factors[:, cols],
     )
     return sliced, half_spreads[cols]
 
@@ -208,18 +216,17 @@ def per_row_costs(bars: Bars, half_spreads: np.ndarray, multiple: float) -> np.n
     (`hft.ml.fills.TICK`), because quotes move in whole cents. Slippage is added, then
     the sum is scaled by `multiple`. NaN opens give NaN costs; those rows never trade.
 
-    Known bias: the bars are downloaded split- and dividend-adjusted (`adjustment=all`),
-    so early prices of names that later split sit far below the prices actually traded,
-    and a half cent of the adjusted price is far more basis points than a half cent of
-    the real price (NVDA early in 2016: an adjusted open near $0.78 gives a floor over
-    60 bp per side, against about 1.6 bp at the traded price near $32). Evaluating the
-    floor per row keeps it from mixing eras within a symbol, but it does not remove the
-    bias. The costs are overstated, which is pessimistic; `hft.ml.train` and
-    `hft.ml.rl_env` use the same convention, and the fix (floor on unadjusted prices)
-    is a repository-wide follow-up.
+    The bars are downloaded split- and dividend-adjusted, so an adjusted open can sit far
+    below the price actually traded (NVDA early in 2016: about $0.78 adjusted against
+    about $32 traded) and a half cent would look like 60 bp instead of 1.6 bp. When
+    `bars.factors` is set (`load_bars` fills it from `1DayRaw`), the floor uses the
+    traded price `traded_price(bars.opens, bars.factors)`. Opens and closes of one
+    session share the same factor, so one factor array prices both sides of a trade.
+    Without factors the adjusted open stands in, which overstates the cost
+    (pessimistic). `hft.ml.train` and `hft.ml.rl_env` still use the adjusted convention.
     """
     with np.errstate(divide="ignore", invalid="ignore"):
-        floor = TICK / 2 / bars.opens * 1e4
+        floor = TICK / 2 / traded_price(bars.opens, bars.factors) * 1e4
     spread = np.maximum(np.asarray(half_spreads, float)[None, :], floor)
     spread = np.where(np.isnan(bars.opens), np.nan, spread)
     return (spread + SLIPPAGE_BPS) * multiple / 1e4
