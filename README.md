@@ -241,6 +241,19 @@ The development dry run (2016-2022 bars, criteria over 2021-2022) fails: +1.3% t
 .venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development --out docs/portfolio-backtest-results.md
 ```
 
+**Sleeve search.** Cost-aware LightGBM sleeves trade the universe intraday or overnight,
+refit yearly and validated on 2019-2022 against holding the same names. The pre-registered
+36-variant development search finds no passing variant: all trail holding (best -1.41
+bp/day overnight, -2.28 bp/day intraday), none is positive at 3x costs in every year, and
+the grid's PBO is 0.34. Nothing is frozen, so the holdout is not run
+([results](docs/sleeve-search-results.md)). `--series` adds a variant's out-of-sample
+returns to the portfolio dry run as a sleeve.
+
+```bash
+.venv/bin/python scripts/sleeve_search.py --root data/ml --out artifacts/sleeves --threads 4
+.venv/bin/python scripts/portfolio_backtest.py --series artifacts/sleeves/<variant> --out docs/portfolio-backtest-results.md
+```
+
 ## Documentation
 
 - [Operations guide](docs/operations.md): commands and operating contracts.
