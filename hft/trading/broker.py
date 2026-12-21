@@ -234,7 +234,10 @@ class PortfolioBroker:
         - the broker/ledger quantity is an exact ratio of small whole numbers (at most
           `MAX_SPLIT_TERM`), so no fractional share was cashed out or traded;
         - the broker posted a SPLIT activity for the stock that is not already booked,
-          or in the account's history when the run started.
+          or in the account's history when the run started. Alpaca posts two rows per
+          split (REMOVE with the old negative quantity, ADD with the new one); when a
+          single such pair is present its quantities must give the same ratio as the
+          ledger against the broker, or the run stops for review.
         """
         position = book.account.position
         if position <= 0 or broker_quantity <= 0 or book.pending:
@@ -249,12 +252,23 @@ class PortfolioBroker:
         ]
         if not new:
             return False
+        if not self._split_rows_agree(new, ratio):
+            return False
         book.account.apply_split(
             ratio.numerator, ratio.denominator, self.clock(), f"SPLIT:{new[0]['id']}"
         )
         self.split_ids.update(r["id"] for r in new)
         self.save()  # the adjusted ledger and its activity id are one fact: persist them together
         return True
+
+    @staticmethod
+    def _split_rows_agree(rows, ratio):
+        """False when one REMOVE/ADD pair of SPLIT rows gives a ratio other than `ratio`."""
+        removed = [abs(decimal(r["qty"])) for r in rows if r.get("qty") and decimal(r["qty"]) < 0]
+        added = [decimal(r["qty"]) for r in rows if r.get("qty") and decimal(r["qty"]) > 0]
+        if len(removed) != 1 or len(added) != 1:
+            return True  # no single pair to compare (rows without quantities, several splits)
+        return Fraction(added[0]) / Fraction(removed[0]) == ratio
 
     def _split_activities(self):
         """The latest stock split activities on the account."""

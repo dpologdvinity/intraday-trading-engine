@@ -486,6 +486,20 @@ def test_a_quantity_mismatch_without_a_matching_split_still_stops(
         broker.close()
 
 
+def test_split_rows_that_contradict_the_quantities_do_not_explain_the_change(tmp_path):
+    """The rows say 1.547708 became 10, the broker holds 12.381664: not this split."""
+    exchange = Exchange()
+    broker = portfolio(tmp_path, exchange)
+    try:
+        _hold_after_buying(exchange, broker)
+        exchange.positions["NVDA"] = Decimal("12.381664")
+        exchange.activities = split_rows("NVDA", "1.547708", "10")
+        with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
+            broker.reconcile()
+    finally:
+        broker.close()
+
+
 def test_splits_before_the_run_started_do_not_explain_a_later_mismatch(tmp_path):
     exchange = Exchange()
     exchange.activities = SPLIT  # a historical split, already in the run's starting state
