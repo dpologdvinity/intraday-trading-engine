@@ -188,8 +188,9 @@ class SeriesSleeve:
 def round_trip_cost_bps(half_spread_bps_estimate: float, price: float) -> float:
     """Entry plus exit cost in bp: two times (half-spread with half-cent floor + slippage).
 
-    `price` is a split-adjusted bar price, so for names that later split the half-cent
-    floor is overstated (see `hft.ideas.harness.per_row_costs`); the bias is pessimistic.
+    `price` must be the traded (unadjusted) price, `hft.ml.prices.traded_price`, so the
+    half-cent floor matches `hft.ideas.harness.per_row_costs`. A split-adjusted price of a
+    name that later split overstates the floor (pessimistic).
     """
     return 2 * (half_spread_bps(half_spread_bps_estimate, price) + SLIPPAGE_BPS)
 
@@ -202,7 +203,9 @@ def edge_gate(
 ) -> list[Target]:
     """Keep targets whose `expected_edge_bps >= k * round_trip_cost_bps`.
 
-    A target with no price or no half-spread estimate cannot be costed and is dropped.
+    `prices` are traded prices (the backtester passes each close times its session's
+    adjustment factor). A target with no price or no half-spread estimate cannot be
+    costed and is dropped.
     """
     kept: list[Target] = []
     for target in targets:

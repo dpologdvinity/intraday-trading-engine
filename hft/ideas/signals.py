@@ -22,6 +22,10 @@ class Bars(NamedTuple):
     closes: np.ndarray
     volumes: np.ndarray
     symbols: tuple[str, ...]
+    # (D, S) raw close / adjusted close per session (`hft.ml.prices`): multiplying an
+    # adjusted price by it gives the price actually traded. None means unknown, in which
+    # case the adjusted price stands in for it.
+    factors: np.ndarray | None = None
 
 
 SignalFn = Callable[[Bars, dict], np.ndarray]

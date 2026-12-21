@@ -12,6 +12,12 @@ Track B (daily): one symbol over consecutive sessions. A decision at a session's
 (from bars up to the previous close plus today's opening gap) fills at that open;
 positions may be held for 2 to 20 sessions.
 
+Costs: the half-cent tick floor is taken at the traded (unadjusted) price. Track A prices
+minute bars, so it uses the minute-basis factor of the session's row from
+`inputs.minute_factors` (`hft.ml.prices.minute_session_factors`); Track B prices `1Day`
+opens, so it uses the daily-basis `inputs.factors` (`hft.ml.prices.session_factors`).
+The two differ because `1Min` is not on `1Day`'s adjustment basis.
+
 Rewards: the step's change in the slot's log wealth, entry and exit costs included,
 so a day's (or episode's) rewards sum to its net log return; or the differential
 Sharpe ratio of those changes (Moody and Saffell 1998).
@@ -120,15 +126,16 @@ def build_intraday(inputs, days, *, rich, market_symbols=("SPY", "QQQ"), stats=N
     valid = np.zeros((n, 390), bool)
     last = np.zeros(n, np.int64)
     cost = np.zeros(n, np.float32)
-    for j, (s, _, r) in enumerate(picks):
+    for j, (s, i, r) in enumerate(picks):
         data = store[inputs.symbols[s]]
         channels[j] = _finite(data.channels[r] * CHANNEL_SCALE)
         valid[j] = data.valid[r]
         opens[j] = np.nan_to_num(data.open[r])
         last[j] = data.last_minute[r]
         prices = data.open[r][data.valid[r]]
-        # As the ML day trader: the tick floor at the day's first price, both sides.
-        cost[j] = half_spread_bps(inputs.costs_bp[s], float(prices[0]))
+        # As the ML day trader: the tick floor at the day's first traded price, both sides.
+        traded = float(prices[0]) * float(inputs.minute_factors[inputs.symbols[s]][r])
+        cost[j] = half_spread_bps(inputs.costs_bp[s], traded)
     fill = _fill_index(valid)
     fill_open = np.take_along_axis(opens, fill, axis=1)
     seen = np.maximum.accumulate(np.where(valid, np.arange(390), 0), axis=1)
@@ -305,6 +312,7 @@ class DailyData:
     features: np.ndarray  # (D, S, 3) causal per day: return, range, relative volume
     gap: np.ndarray  # (D, S) today's opening gap (known at the open)
     open: np.ndarray  # (D, S)
+    factor: np.ndarray  # (D, S) open times factor is the traded price (tick floor)
     valid: np.ndarray  # (D, S) tradable at this open with a full lookback
     cost_bps: np.ndarray  # (S,)
     news: np.ndarray  # (D, S, F) standardized pre-open news (F may be 0)
@@ -367,6 +375,7 @@ def build_daily(inputs, last_day, *, rich, stats=None):
         _finite(features),
         _finite(gap),
         np.nan_to_num(o).astype(np.float32),
+        np.asarray(inputs.factors[keep], np.float32),
         valid,
         np.asarray(inputs.costs_bp, np.float32),
         news,
@@ -457,7 +466,8 @@ class DailyEnv:
         active = self.alive.clone()
         d = self._day()
         price = self.t["open"][d, self.symbol]
-        floor = 0.005 / price.clamp(min=1e-6) * 1e4
+        traded = price * self.t["factor"][d, self.symbol]  # the floor is per traded share
+        floor = 0.005 / traded.clamp(min=1e-6) * 1e4
         cost = (
             self.cost_multiple
             * (torch.maximum(self.t["cost_bps"][self.symbol], floor) + SLIPPAGE_BPS)

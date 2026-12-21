@@ -8,7 +8,15 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from hft.ideas.harness import IdeaResult, IdeaSpec, load_bars, per_row_costs, result_row, run_idea
+from hft.ideas.harness import (
+    IdeaResult,
+    IdeaSpec,
+    factor_fallbacks,
+    load_bars,
+    per_row_costs,
+    result_row,
+    run_idea,
+)
 from hft.ideas.signals import REGISTRY, Bars
 from hft.ml.download import SCHEMA
 from hft.ml.rule_tests import drift
@@ -327,6 +335,7 @@ def test_append_ledger_row_writes_header_for_missing_or_empty_file(tmp_path):
     empty.write_text("\n")
     append_ledger_row(empty, "| row |")
     assert empty.read_text() == ledger_preamble() + ledger_header() + "| row |\n"
+    assert "traded (unadjusted) price" in ledger_preamble()
 
 
 def test_append_ledger_row_keeps_existing_text_and_adds_a_newline(tmp_path):
@@ -336,3 +345,67 @@ def test_append_ledger_row_keeps_existing_text_and_adds_a_newline(tmp_path):
     path.write_text("# Ledger\n\n| first |")  # no trailing newline
     append_ledger_row(path, "| second |")
     assert path.read_text() == "# Ledger\n\n| first |\n| second |\n"
+
+
+def _write_raw(root: Path, symbol: str, dates: np.ndarray, scale: float) -> None:
+    """`1DayRaw/<symbol>`: the `_write_symbol` bars with every price times `scale`."""
+    _write_symbol(root, symbol, dates)
+    (root / "1DayRaw").mkdir(exist_ok=True)
+    folder = root / "1Day" / symbol
+    folder.rename(root / "1DayRaw" / symbol)
+    for path in (root / "1DayRaw" / symbol).glob("*.parquet"):
+        table = pq.read_table(path)
+        columns = {name: table.column(name).to_numpy() for name in table.column_names}
+        for name in ("o", "h", "l", "c", "vw"):
+            columns[name] = columns[name] * scale
+        pq.write_table(pa.table(columns, schema=SCHEMA), path)
+
+
+def test_load_bars_fills_factors_and_floor_uses_traded_price(tmp_path):
+    dates = _business_days("2016-01-04", 20)
+    adjusted_root = tmp_path / "adj"
+    _write_symbol(adjusted_root, "AAA", dates)
+    scratch = tmp_path / "scratch"
+    _write_raw(scratch, "AAA", dates, 4.0)  # raw twin, built aside, then moved in
+    (scratch / "1DayRaw").rename(adjusted_root / "1DayRaw")
+    bars = load_bars(adjusted_root, ["AAA"], "development")
+    assert bars.factors is not None and bars.factors.shape == bars.opens.shape
+    # Raw closes are 4x the adjusted ones, so the factor is exactly 4.0 on every row.
+    np.testing.assert_allclose(bars.factors, 4.0)
+    with_floor = per_row_costs(bars, np.array([0.0]), 1.0)
+    without = per_row_costs(bars._replace(factors=None), np.array([0.0]), 1.0)
+    floor_bp = (np.array(0.005) / bars.opens[0, 0] * 1e4).item()
+    assert without[0, 0] == pytest.approx((floor_bp + 1.0) / 1e4)
+    assert with_floor[0, 0] == pytest.approx((floor_bp / 4.0 + 1.0) / 1e4)
+    assert with_floor[0, 0] < without[0, 0]
+
+
+def test_factor_fallbacks_count_traded_sessions_without_a_raw_close(tmp_path):
+    dates = _business_days("2016-01-04", 20)
+    _write_symbol(tmp_path, "AAA", dates)
+    _write_symbol(tmp_path, "BBB", dates[5:])  # listed later: 15 traded sessions
+    bars = load_bars(tmp_path, ["AAA", "BBB"], "development")
+    # No 1DayRaw at all: every traded session is priced as adjusted, none before listing.
+    assert factor_fallbacks(tmp_path, bars) == {"AAA": 20, "BBB": 15}
+    scratch = tmp_path / "scratch"
+    _write_raw(scratch, "AAA", dates[:12], 4.0)  # raw rows stop after 12 sessions
+    (scratch / "1DayRaw").rename(tmp_path / "1DayRaw")
+    assert factor_fallbacks(tmp_path, load_bars(tmp_path, ["AAA", "BBB"], "development")) == {
+        "AAA": 8,
+        "BBB": 15,
+    }
+
+
+def test_load_bars_without_raw_directory_has_no_factors(tmp_path):
+    _write_symbol(tmp_path, "AAA", _business_days("2022-01-03", 30))
+    assert load_bars(tmp_path, ["AAA"], "development").factors is None
+
+
+def test_cut_and_subset_keep_factors():
+    bars = _bars([0.0, 0.0], days=10)
+    bars = bars._replace(factors=np.full(bars.opens.shape, 2.0))
+    spec = IdeaSpec("x", "always", {}, hold=1, symbols=("S0",))
+    result = run_idea(spec, bars, half_spreads=np.zeros(2), trials=1)
+    # Opens near $100 at factor 2: floor is 0.5 bp per side at the traded price of $200.
+    plain = run_idea(spec, bars._replace(factors=None), half_spreads=np.zeros(2), trials=1)
+    assert result.net_bp > plain.net_bp

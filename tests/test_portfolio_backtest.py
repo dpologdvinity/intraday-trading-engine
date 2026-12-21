@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from split_bars import ADJUSTED, floor_bp, split_bars
 
 from hft.ideas.harness import per_row_costs
 from hft.ideas.signals import Bars
@@ -9,7 +10,14 @@ from hft.ml.evaluate import TRADING_DAYS, deflated_sharpe
 from hft.portfolio import backtest
 from hft.portfolio.allocator import AllocatorConfig
 from hft.portfolio.backtest import BacktestConfig, BacktestResult, simulate, success_report
-from hft.portfolio.sleeve import Horizon, SeriesSleeve, SleeveView, Target
+from hft.portfolio.sleeve import (
+    Horizon,
+    SeriesSleeve,
+    SleeveView,
+    Target,
+    edge_gate,
+    round_trip_cost_bps,
+)
 from hft.portfolio.sleeves.fallback import FallbackSleeve
 
 
@@ -597,3 +605,71 @@ def test_series_shift_drops_values_outside_the_bar_rows():
     # Before the first row: no interval to land in. The final row's value has no next row.
     np.testing.assert_array_equal(np.isnan(shifted), [True, True, False, True, True])
     assert shifted[2] == pytest.approx(0.01)
+
+
+class _RoundTrips:
+    """Test sleeve: buy S0 after the closes in `buys`, sell it after the closes in `sells`."""
+
+    name = "trips"
+    horizon = Horizon.DAYS
+    hold = 1
+
+    def __init__(self, buys: set[int], sells: set[int]):
+        self.buys, self.sells = buys, sells
+
+    def targets(self, view: SleeveView) -> list[Target]:
+        if view.row in self.buys:
+            return [Target("S0", 1.0, 1e6)]
+        if view.row in self.sells:
+            return [Target("S0", 0.0, 1e6)]
+        return []
+
+
+def test_backtest_costs_match_harness_on_split_bars(monkeypatch):
+    bars = split_bars(rows=9, split_row=4)  # traded 100 on rows 0-3, 25 from row 4
+    spreads = {"S0": 0.0}  # the half-cent floor sets the whole spread
+    gated: list[dict[str, float]] = []  # the prices of every gate call, in order
+
+    def recording_gate(targets, prices, half_spreads, k):
+        gated.append(dict(prices))
+        return edge_gate(targets, prices, half_spreads, k)
+
+    monkeypatch.setattr(backtest, "edge_gate", recording_gate)
+    # Decide after rows 0 and 4, fill at rows 1 and 5; sell after rows 1 and 5.
+    sleeve = _RoundTrips(buys={0, 4}, sells={1, 5})
+    config = BacktestConfig(first_allocation_rows=2)
+    result = simulate(bars, [sleeve], _cash_fallback(spreads), spreads, config)
+    costs = per_row_costs(bars, np.array([0.0]), 1.0)[:, 0]
+    assert costs[1] == pytest.approx((floor_bp(100.0) + 1.0) / 1e4)  # traded, not adjusted
+    assert costs[5] == pytest.approx((floor_bp(25.0) + 1.0) / 1e4)
+    daily = result.sleeve_daily["trips"]
+    for buy, sell in ((1, 2), (5, 6)):
+        realised = 1 - (1 + daily[buy]) * (1 + daily[sell])  # flat prices: all of it is cost
+        assert realised == pytest.approx(1 - (1 - costs[sell]) / (1 + costs[buy]), abs=1e-15)
+        assert realised == pytest.approx(2 * costs[buy], rel=1e-3)  # 2c / (1 + c)
+    # The gate's estimate at each decision equals two harness sides at that session.
+    rows = [0, 1, 4, 5]  # the rows whose targets reached the gate
+    assert len(gated) == len(rows)
+    for row, prices in zip(rows, gated, strict=True):
+        assert prices["S0"] == pytest.approx(ADJUSTED * bars.factors[row, 0])
+        gate_cost = round_trip_cost_bps(0.0, prices["S0"]) / 1e4
+        assert gate_cost == pytest.approx(2 * costs[row])
+
+
+def test_round_trip_held_across_the_split_costs_each_leg_at_its_own_factor():
+    bars = split_bars(rows=9, split_row=4)  # factor 4 (traded 100) on rows 0-3, 1 from row 4
+    spreads = {"S0": 0.0}  # the half-cent floor sets the whole spread
+    # Decide after row 2 (fill at row 3, before the split) and sell after row 3 (fill at row
+    # 4, the split session): the position is held across the split.
+    sleeve = _RoundTrips(buys={2}, sells={3})
+    config = BacktestConfig(first_allocation_rows=2)
+    result = simulate(bars, [sleeve], _cash_fallback(spreads), spreads, config)
+    entry = (floor_bp(100.0) + 1.0) / 1e4  # row 3: factor 4
+    exit_ = (floor_bp(25.0) + 1.0) / 1e4  # row 4: factor 1
+    assert bars.factors[3, 0] == 4.0 and bars.factors[4, 0] == 1.0
+    daily = result.sleeve_daily["trips"]
+    realised = 1 - (1 + daily[3]) * (1 + daily[4])  # flat adjusted prices: all of it is cost
+    assert realised == pytest.approx(1 - (1 - exit_) / (1 + entry), abs=1e-15)
+    # Neither the entry's factor nor the exit's priced both legs.
+    assert realised != pytest.approx(1 - (1 - entry) / (1 + entry), abs=1e-9)
+    assert realised != pytest.approx(1 - (1 - exit_) / (1 + exit_), abs=1e-9)

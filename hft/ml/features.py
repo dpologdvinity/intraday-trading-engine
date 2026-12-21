@@ -185,6 +185,10 @@ class MinuteData:
     valid: np.ndarray  # (n, 390) bool
     last_minute: np.ndarray  # (n,) int: the minute by which positions are flat
     channels: np.ndarray  # (n, 390, len(CHANNELS)) float32, causal per minute
+    # (n,) float64 close of each session's last bar (NaN without bars): the minute series'
+    # own price level, used to put its prices on the traded basis (`hft.ml.prices`). None
+    # in hand-built stores; consumers then fall back to the last valid minute's open.
+    last_close: np.ndarray | None = None
 
 
 def _minute_channels(close, volume, vwap, valid, length, gap):
@@ -257,6 +261,7 @@ def minute_store(root, symbols, sessions) -> dict[str, MinuteData]:
             valid=valid,
             last_minute=length - LAST_MINUTE_BEFORE_CLOSE,
             channels=_minute_channels(values["c"], values["v"], values["vw"], valid, length, gap),
+            last_close=last_close,
         )
     return store
 

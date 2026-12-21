@@ -79,7 +79,15 @@ def patched(monkeypatch):
 
     monkeypatch.setattr(sleeve_search, "load_development", fake_load)
     monkeypatch.setattr(sleeve_search, "run_sleeve", fake)
+    fallbacks: list[tuple] = []
+
+    def fake_fallbacks(root, bars):
+        fallbacks.append((root, bars))
+        return {"AAA": 0, "BBB": 3, "CCC": 2}
+
+    monkeypatch.setattr(sleeve_search, "factor_fallbacks", fake_fallbacks)
     fake.loads = loads
+    fake.fallbacks = fallbacks
     return fake
 
 
@@ -176,6 +184,7 @@ def test_run_grid_writes_runs_jsonl_and_summary(tmp_path, patched):
         "weights",
         "threads",
         "rounds",
+        "factor_fallbacks",
     }
     assert (on_disk["threads"], on_disk["rounds"]) == (3, 50)
     assert 0.0 <= on_disk["pbo"] <= 1.0
@@ -461,3 +470,19 @@ def test_a_fresh_ledger_explains_sleeve_rows(tmp_path):
     text = path.read_text()
     assert "signal = sleeve" in text and "DSR > 0.5" in text
     assert text.index("signal = sleeve") < text.index(ledger_header())
+
+
+def test_run_grid_reports_factor_fallbacks_at_the_end(tmp_path, patched):
+    lines: list[str] = []
+    out = tmp_path / "out"
+    result = sleeve_search.run_grid(
+        _specs(2), tmp_path / "data", out, ledger=_ledger(tmp_path), log=lines.append
+    )
+    assert patched.fallbacks == [(tmp_path / "data", "BARS")]  # on the loaded bars, once
+    expected = {"AAA": 0, "BBB": 3, "CCC": 2}
+    assert result["factor_fallbacks"] == expected
+    assert json.loads((out / "summary.json").read_text())["factor_fallbacks"] == expected
+    assert lines[-1] == (
+        "factor fallbacks: 5 traded symbol-sessions use a borrowed or default cost factor "
+        "(BBB 3, CCC 2)"
+    )

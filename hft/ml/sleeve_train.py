@@ -236,7 +236,11 @@ class SleeveInputs:
 def build_inputs(
     bars: Bars, frame: DailyFrame, half_spreads: np.ndarray, horizon: SleeveHorizon
 ) -> SleeveInputs:
-    """Assemble `SleeveInputs`; `bars` and `frame` must already be aligned by the caller."""
+    """Assemble `SleeveInputs`; `bars` and `frame` must already be aligned by the caller.
+
+    Per-share costs (half-cent floor, overnight fee) use the traded price from
+    `bars.factors`, which `hft.ideas.harness.load_bars` fills from `1DayRaw`.
+    """
     horizon = SleeveHorizon(horizon)
     valid = np.asarray(frame.valid, bool)
     flag = np.full((*frame.x.shape[:2], 1), float(horizon == SleeveHorizon.OVERNIGHT))

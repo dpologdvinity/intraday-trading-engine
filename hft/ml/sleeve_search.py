@@ -9,7 +9,7 @@ loads development bars and the daily feature frame once, trains each spec with
                   summary without its per-fold dicts, plus a `spec` object (name,
                   horizon, margin_multiple, top, params, seed). Reruns append more lines.
     summary.json  `trials`, `pbo`, `best`, `frozen`, `frozen_blocked_by_pbo`,
-                  `weights`, `threads`, `rounds`
+                  `weights`, `threads`, `rounds`, `factor_fallbacks`
                   (see `run_grid`). Task 7 reruns the frozen variants with the same
                   `threads` and `rounds` because LightGBM weight hashes depend on them.
     <variant>/    the per-variant artifacts of `run_sleeve`.
@@ -30,7 +30,7 @@ from pathlib import Path
 
 import numpy as np
 
-from hft.ideas.harness import append_ledger_row, ledger_trials, load_bars
+from hft.ideas.harness import append_ledger_row, factor_fallbacks, ledger_trials, load_bars
 from hft.ml.features import DailyFrame, daily_frame
 from hft.ml.labels import SleeveHorizon
 from hft.ml.rl_train import pbo
@@ -202,7 +202,9 @@ def run_grid(
     grid PBO is 0.5 or higher or could not be estimated, as the pre-registration requires);
     `frozen_blocked_by_pbo` (True in that case, whatever passed);
     `weights` (per frozen variant, the weight-file sha256 dict from its summary);
-    `threads`; `rounds`.
+    `threads`; `rounds`; `factor_fallbacks` (per symbol, the traded sessions of the loaded
+    bars whose cost floor had no `1DayRaw` factor, `hft.ideas.harness.factor_fallbacks`;
+    their total is also the last line logged, so every run states its cost basis).
     """
     if not specs:
         raise ValueError("run_grid needs at least one spec")
@@ -247,7 +249,14 @@ def run_grid(
         "weights": {s["variant"]: s["weights"] for s in frozen},
         "threads": threads,
         "rounds": rounds,
+        "factor_fallbacks": factor_fallbacks(root, bars),
     }
     (out / "summary.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     log(f"best {result['best']}; frozen {result['frozen'] or 'none'}; pbo {overfit}")
+    missing = {name: count for name, count in result["factor_fallbacks"].items() if count}
+    listed = ", ".join(f"{name} {count}" for name, count in sorted(missing.items())) or "none"
+    log(
+        f"factor fallbacks: {sum(missing.values())} traded symbol-sessions use a borrowed or "
+        f"default cost factor ({listed})"
+    )
     return result

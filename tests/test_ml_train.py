@@ -407,3 +407,60 @@ def test_live_picks_match_the_backtest_picks_for_the_same_day(market, tmp_path):
     picker = NewsPicker(variant, live_root)
     picks = picker.pick(day, opens, calendar)
     assert picks == [["AAA", "BBB"][s] for s in expected]
+
+
+def test_train_minute_floor_uses_the_minute_series_basis(market, tmp_path, monkeypatch, capsys):
+    """As SNDK on real data: `1Day` was re-adjusted for a later 4:1 split while `1Min` was
+    not, so the minute bars carry traded prices. The floor must be taken at the minute
+    open itself, not at the minute open times the daily factor (4x too high a price)."""
+    import shutil
+
+    from hft.ml import train
+
+    root = tmp_path / "split"
+    shutil.copytree(market, root)
+    split_day = np.datetime64("2023-03-01")
+    first_opens = {}  # (symbol, session) -> the session's first minute open (traded)
+    for symbol in ("SPY", "QQQ", "AAA", "BBB"):
+        for year in (2022, 2023):
+            table = pq.read_table(root / "1Day" / symbol / f"{year}.parquet")
+            bars = {name: table.column(name).to_numpy() for name in table.column_names}
+            # Restamp at 05:00 UTC so each daily bar's New York date is its minute session.
+            sessions = [datetime.fromtimestamp(t / NS, UTC).date() for t in bars["t"]]
+            bars["t"] = np.array(
+                [
+                    int(datetime(d.year, d.month, d.day, 5, tzinfo=UTC).timestamp()) * NS
+                    for d in sessions
+                ]
+            )
+            days = np.array(sessions, dtype="datetime64[D]")
+            first_opens.update({(symbol, d): o for d, o in zip(days, bars["o"], strict=True)})
+            if symbol == "AAA":  # BBB has no raw bars at all
+                _write(root, symbol, bars, "1DayRaw", year)  # raw = traded = minute basis
+                factor = np.where(days < split_day, 4.0, 1.0)
+                bars = {**bars, **{k: bars[k] / factor for k in ("o", "h", "l", "c", "vw")}}
+            _write(root, symbol, bars, "1Day", year)
+    monkeypatch.setattr(train, "_costs", lambda symbols: np.zeros(len(symbols)))  # floor only
+    calls = []
+
+    def recording_simulate_day(opens, valid, signal, **kwargs):
+        calls.append((float(opens[valid][0]), kwargs["half_spread_bps"]))
+
+    monkeypatch.setattr(train, "simulate_day", recording_simulate_day)
+    inputs = train.load_inputs(root, ["AAA", "BBB"])
+    err = capsys.readouterr().err
+    warnings = [line for line in err.splitlines() if "adjustment basis" in line]
+    assert len(warnings) == 1 and "AAA" in warnings[0]  # once, and only for AAA
+    assert "BBB" in err  # the fallback count is logged
+    dates = inputs.frame.dates
+    # Daily-basis factors (RL Track B) still see the split; minute-basis factors do not.
+    np.testing.assert_allclose(inputs.factors[:, 0], np.where(dates < split_day, 4.0, 1.0))
+    np.testing.assert_allclose(inputs.minute_factors["AAA"], 1.0)
+    np.testing.assert_allclose(inputs.minute_factors["BBB"], 1.0)
+    run_variant({**CONFIG, "minute": {"model": "none"}}, root, tmp_path / "out", inputs=inputs)
+    seen = {"AAA": set(), "BBB": set()}
+    for price, spread in calls:
+        (symbol, day), traded = min(first_opens.items(), key=lambda kv: abs(kv[1] - price))
+        assert spread == pytest.approx(0.005 / traded * 1e4, rel=1e-6)
+        seen[symbol].add(bool(day < split_day))
+    assert seen == {"AAA": {True, False}, "BBB": {True, False}}  # both sides were scored

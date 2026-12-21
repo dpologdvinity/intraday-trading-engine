@@ -11,12 +11,16 @@ import json
 
 import numpy as np
 import pytest
+from split_bars import SPLIT_FACTOR, split_factors
 
 from hft.ideas.signals import Bars
 from hft.ml.features import DAILY_FEATURES, DailyFrame
+from hft.ml.fills import SLIPPAGE_BPS
 from hft.ml.labels import SleeveHorizon, decision_cost
 from hft.ml.sleeve_train import (
+    STRESS_MULTIPLE,
     SleeveSpec,
+    build_inputs,
     run_sleeve,
     select,
     sleeve_daily_returns,
@@ -333,3 +337,31 @@ def test_inputs_reject_bad_half_spreads_and_top(tmp_path):
     for top in (0, -1):
         with pytest.raises(ValueError, match="top"):
             _spec(top=top)
+
+
+def test_sleeve_train_labels_use_traded_price():
+    bars, frame = _synthetic(first="2016-01-01", last="2017-12-31")
+    split = bars._replace(factors=split_factors(bars.dates, len(SYMBOLS), "2017-01-01"))
+    no_spread = np.zeros(len(SYMBOLS))  # only the half-cent floor and the fee remain
+    in_2016 = np.char.startswith(bars.dates.astype(str), "2016")
+    for horizon in (SleeveHorizon.INTRADAY, SleeveHorizon.OVERNIGHT):
+        plain = build_inputs(bars, frame, no_spread, horizon)
+        traded = build_inputs(split, frame, no_spread, horizon)
+        for name, multiple in (("cost", 1.0), ("cost_3x", STRESS_MULTIPLE)):
+            slippage = 2 * SLIPPAGE_BPS * multiple / 1e4  # both sides; price-free
+            per_share = getattr(plain, name) - slippage
+            # Adjusted 100 against traded 400 in 2016: the per-share part is 4x smaller.
+            np.testing.assert_allclose(
+                getattr(traded, name)[in_2016] - slippage, per_share[in_2016] / SPLIT_FACTOR
+            )
+            np.testing.assert_allclose(
+                getattr(traded, name)[~in_2016], getattr(plain, name)[~in_2016]
+            )
+        gain = traded.net - plain.net  # positive: the traded price makes trades cheaper
+        if horizon == SleeveHorizon.INTRADAY:
+            np.testing.assert_allclose(gain, plain.cost - traded.cost)
+        np.testing.assert_array_equal(np.isnan(traded.net), np.isnan(plain.net))
+        known = np.isfinite(gain)  # overnight: the last row has no next open
+        assert np.all(gain[in_2016[:, None] & known] > 0)
+        np.testing.assert_allclose(gain[~in_2016[:, None] & known], 0.0, atol=1e-15)
+        np.testing.assert_array_equal(traded.holding, plain.holding)  # gross: scale-free
