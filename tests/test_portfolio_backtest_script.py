@@ -189,3 +189,93 @@ def test_render_verdict_needs_a_positive_3x_run():
     assert "**Result: FAIL.**" in text
     assert "3x-cost run must have a positive total return" in text
     assert "**Result: PASS.**" in module.render(_report(True), _report(True), _weights(3))
+
+
+def _series_dir(root: Path, variant: str = "abc123def456", horizon: str = "overnight") -> Path:
+    """A variant directory like `artifacts/sleeves/<id>`: config, out-of-sample returns, dates."""
+    folder = root / variant
+    folder.mkdir(parents=True)
+    days = np.arange(np.datetime64("2019-01-02"), np.datetime64("2023-01-01"))
+    days = days[np.is_busday(days)]
+    rng = np.random.default_rng(7)
+    np.save(folder / "oos-daily.npy", rng.normal(0.0004, 0.004, len(days)))
+    np.save(folder / "oos-dates.npy", days.astype("U10"))
+    (folder / "config.json").write_text(
+        f'{{"variant": "{variant}", "horizon": "{horizon}", "name": "{horizon}-m1-topall-default"}}'
+    )
+    return folder
+
+
+def test_load_series_sleeve_names_it_after_the_variant_and_takes_its_horizon(tmp_path):
+    module = _module()
+    folder = _series_dir(tmp_path)
+    sleeve = module.load_series_sleeve(folder)
+    assert sleeve.name == "sleeve-abc123def456"
+    assert sleeve.horizon == "overnight"
+    assert sleeve.covers("2019-01-02") and not sleeve.covers("2018-12-31")
+    saved = np.load(folder / "oos-daily.npy")
+    assert sleeve.daily_return("2019-01-02") == pytest.approx(float(saved[0]))
+
+
+def test_load_series_sleeve_rejects_a_directory_without_the_series(tmp_path):
+    module = _module()
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(FileNotFoundError, match="oos-daily.npy"):
+        module.load_series_sleeve(tmp_path / "empty")
+
+
+def test_cli_series_sleeve_appears_in_the_allocation_rows_and_the_command(monkeypatch, tmp_path):
+    module = _module()
+    _patch(module, monkeypatch, [])
+    first = _series_dir(tmp_path / "sleeves", "aaa111aaa111", "intraday")
+    second = _series_dir(tmp_path / "sleeves", "bbb222bbb222", "overnight")
+    ledger = tmp_path / "ledger.md"
+    ledger.write_text("")
+    out = tmp_path / "r.md"
+    args = ["--out", str(out), "--ledger", str(ledger), "--series", str(first)]
+    assert module.main([*args, "--series", str(second)]) == 0
+    text = out.read_text()
+    header = next(line for line in text.splitlines() if line.startswith("| Date |"))
+    assert "momentum" in header and "sleeve-aaa111aaa111" in header
+    assert "sleeve-bbb222bbb222" in header and header.rstrip().endswith("fallback |")
+    assert "--series" in text and "/home/" not in text
+    assert "counts 127 trials" in text  # 124 prior + no ledger rows + momentum + 2 series
+    assert "does not reprice them" in text
+    assert "momentum, sleeve-aaa111aaa111 and sleeve-bbb222bbb222 sleeves" in text
+    assert "sleeve-search-results.md" in text
+
+
+def test_cli_default_out_separates_the_series_diagnostic(monkeypatch, tmp_path):
+    """Without --out, a --series run must not overwrite the main dry-run document."""
+    module = _module()
+    _patch(module, monkeypatch, [])
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    (tmp_path / "docs").mkdir()
+    ledger = tmp_path / "ledger.md"
+    ledger.write_text("")
+    assert module.main(["--ledger", str(ledger)]) == 0
+    main_doc = tmp_path / "docs" / "portfolio-backtest-results.md"
+    series_doc = tmp_path / "docs" / "portfolio-backtest-series-results.md"
+    assert main_doc.is_file() and not series_doc.exists()
+    before = main_doc.read_text()
+    folder = _series_dir(tmp_path / "sleeves")
+    assert module.main(["--ledger", str(ledger), "--series", str(folder)]) == 0
+    assert main_doc.read_text() == before
+    text = series_doc.read_text()
+    assert "--out docs/portfolio-backtest-series-results.md" in text
+    assert "--out docs/portfolio-backtest-results.md" in before
+
+
+def test_cli_holdout_refuses_a_series_outside_the_scored_years(monkeypatch, tmp_path, capsys):
+    """A 2019-2022 series contributes nothing to 2023-2024; it is refused, not zero-filled."""
+    module = _module()
+    requested: list[str] = []
+    _patch(module, monkeypatch, requested)
+    folder = _series_dir(tmp_path / "sleeves")
+    out = tmp_path / "r.md"
+    with pytest.raises(SystemExit) as exit_info:
+        module.main(["--out", str(out), "--holdout", "--series", str(folder)])
+    assert exit_info.value.code == 2
+    error = capsys.readouterr().err
+    assert "sleeve-abc123def456" in error and "2023-2024" in error
+    assert not out.exists() and requested == []  # refused before any holdout bar is read

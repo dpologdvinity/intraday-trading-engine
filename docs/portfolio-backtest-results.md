@@ -1,6 +1,6 @@
 # Portfolio backtest: results
 
-This is the development dry run of the portfolio core: the momentum sleeve and a trend-filtered fallback (five lowest-spread names, cash below the 200-session trend), blended daily by the evidence-based allocator. Bars run from 2016-01-04 to 2022-12-30 on 68 symbols with open-to-open returns, each symbol's half-spread plus 1 bp slippage per side, and a $5,000 budget (returns are budget-independent with fractional shares). The criteria are measured over 2021-2022, with 2022 as the stress year, and the deflated Sharpe counts 126 trials. The last 12 allocation rows are shown below.
+This is the development dry run of the portfolio core: the momentum sleeve and a trend-filtered fallback (five lowest-spread names, cash below the 200-session trend), blended daily by the evidence-based allocator. Bars run from 2016-01-04 to 2022-12-30 on 68 symbols with open-to-open returns, each symbol's half-spread plus 1 bp slippage per side, and a $5,000 budget (returns are budget-independent with fractional shares). The criteria are measured over 2021-2022, with 2022 as the stress year, and the deflated Sharpe counts 162 trials. The last 12 allocation rows are shown below.
 
 ```bash
 .venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development --out docs/portfolio-backtest-results.md
