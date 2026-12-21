@@ -212,6 +212,97 @@ def _write_json(path: Path, value: dict) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
+@dataclass(frozen=True)
+class SleeveInputs:
+    """Model inputs and realised returns for one horizon, all aligned on (days, symbols).
+
+    `x` (D, S, F + 1) float32 features plus the horizon flag; `valid` (D, S) rows that may
+    be fitted and traded; `cost` / `cost_3x` the decision costs the margin is compared with;
+    `net` / `net_3x` the realised net returns at 1x and 3x costs; `target` is `net` with
+    invalid rows set to NaN (the training label); `holding` the (D,) equal-weight gross
+    return of the whole universe over the horizon.
+    """
+
+    x: np.ndarray
+    valid: np.ndarray
+    cost: np.ndarray
+    cost_3x: np.ndarray
+    net: np.ndarray
+    net_3x: np.ndarray
+    target: np.ndarray
+    holding: np.ndarray
+
+
+def build_inputs(
+    bars: Bars, frame: DailyFrame, half_spreads: np.ndarray, horizon: SleeveHorizon
+) -> SleeveInputs:
+    """Assemble `SleeveInputs`; `bars` and `frame` must already be aligned by the caller."""
+    horizon = SleeveHorizon(horizon)
+    valid = np.asarray(frame.valid, bool)
+    flag = np.full((*frame.x.shape[:2], 1), float(horizon == SleeveHorizon.OVERNIGHT))
+    net = net_label(bars, half_spreads, horizon)
+    return SleeveInputs(
+        x=np.concatenate([frame.x, flag], axis=-1).astype(np.float32),
+        valid=valid,
+        cost=decision_cost(bars, half_spreads, horizon),  # margin: prices known at entry only
+        cost_3x=decision_cost(bars, half_spreads, horizon, STRESS_MULTIPLE),
+        net=net,
+        net_3x=net_label(bars, half_spreads, horizon, STRESS_MULTIPLE),
+        target=np.where(valid, net, np.nan),
+        holding=_holding(gross_return(bars, horizon)),
+    )
+
+
+def score_rows(
+    spec: SleeveSpec,
+    booster: lgb.Booster,
+    inputs: SleeveInputs,
+    rows: np.ndarray,
+    *,
+    threads: int,
+    trials: int,
+) -> tuple[dict, np.ndarray]:
+    """Score `booster` on the boolean day mask `rows`: `(metrics, daily sleeve returns)`.
+
+    Predictions become trades with `select` against the decision cost, the sleeve's daily
+    return is the equal-weight mean net return of the traded names, and `report` compares
+    it with holding. The same predictions are re-selected and re-scored at 3x costs
+    (`at_3x`). Shared by `run_sleeve` (validation years) and the one-time holdout run.
+    """
+    valid = inputs.valid[rows]
+    x_rows = inputs.x[rows]
+    pred = booster.predict(x_rows.reshape(-1, x_rows.shape[-1]), num_threads=threads)
+    pred = np.where(valid, pred.reshape(x_rows.shape[:2]), np.nan)
+    net, net_3x, holding = inputs.net[rows], inputs.net_3x[rows], inputs.holding[rows]
+    chosen = select(pred, inputs.cost[rows], spec)
+    daily = sleeve_daily_returns(chosen, net, valid)
+    traded = chosen & valid  # unresolved exits stay in
+    chosen_3x = select(pred, inputs.cost_3x[rows], spec)
+    daily_3x = sleeve_daily_returns(chosen_3x, net_3x, valid)
+    traded_3x = chosen_3x & valid
+
+    metrics = report(
+        daily,
+        holding,
+        np.where(np.isfinite(net), net, 0.0)[traded],  # unresolved: 0.0
+        trials=trials,
+        resamples=RESAMPLES,
+        seed=spec.seed,
+    )
+    metrics.update(
+        best_iteration=int(booster.best_iteration),
+        days_with_trades=int(traded.any(axis=1).sum()),
+        unresolved=unresolved_positions(chosen, net, valid),
+        at_3x={
+            "total": float(np.prod(1.0 + daily_3x) - 1.0),
+            "trades": int(traded_3x.sum()),
+            "unresolved": unresolved_positions(chosen_3x, net_3x, valid),
+            "daily_difference": float((daily_3x - holding).mean()),
+        },
+    )
+    return metrics, daily
+
+
 def run_sleeve(
     spec: SleeveSpec,
     bars: Bars,
@@ -252,56 +343,22 @@ def run_sleeve(
         },
     )
 
-    valid = np.asarray(frame.valid, bool)
-    flag = np.full((*frame.x.shape[:2], 1), float(horizon == SleeveHorizon.OVERNIGHT))
-    x = np.concatenate([frame.x, flag], axis=-1).astype(np.float32)
-    cost = decision_cost(bars, half_spreads, horizon)  # margin: prices known at entry only
-    cost_3x = decision_cost(bars, half_spreads, horizon, STRESS_MULTIPLE)
-    net = net_label(bars, half_spreads, horizon)
-    net_3x = net_label(bars, half_spreads, horizon, STRESS_MULTIPLE)
-    target = np.where(valid, net, np.nan)
-    holding = _holding(gross_return(bars, horizon))
+    inputs = build_inputs(bars, frame, half_spreads, horizon)
 
     fold_metrics: dict[str, dict] = {}
     weights: dict[str, str] = {}
     oos_returns, oos_dates = [], []
     for fold in folds:
-        booster = fit_fold(spec, x[fold.train], target[fold.train], threads=threads, rounds=rounds)
+        booster = fit_fold(
+            spec, inputs.x[fold.train], inputs.target[fold.train], threads=threads, rounds=rounds
+        )
         weight_file = folder / f"fold-{fold.year}.txt"
         booster.save_model(str(weight_file))
         weights[weight_file.name] = _sha256(weight_file)
 
         rows = fold.validate
-        x_val = x[rows]
-        pred = booster.predict(x_val.reshape(-1, x_val.shape[-1]), num_threads=threads)
-        pred = np.where(valid[rows], pred.reshape(x_val.shape[:2]), np.nan)
-        chosen = select(pred, cost[rows], spec)
-        daily = sleeve_daily_returns(chosen, net[rows], valid[rows])
-        traded = chosen & valid[rows]  # unresolved exits stay in
-        chosen_3x = select(pred, cost_3x[rows], spec)
-        daily_3x = sleeve_daily_returns(chosen_3x, net_3x[rows], valid[rows])
-        traded_3x = chosen_3x & valid[rows]
-
-        metrics = report(
-            daily,
-            holding[rows],
-            np.where(np.isfinite(net[rows]), net[rows], 0.0)[traded],  # unresolved: 0.0
-            trials=trials,
-            resamples=RESAMPLES,
-            seed=spec.seed,
-        )
-        metrics.update(
-            year=fold.year,
-            best_iteration=int(booster.best_iteration),
-            days_with_trades=int(traded.any(axis=1).sum()),
-            unresolved=unresolved_positions(chosen, net[rows], valid[rows]),
-            at_3x={
-                "total": float(np.prod(1.0 + daily_3x) - 1.0),
-                "trades": int(traded_3x.sum()),
-                "unresolved": unresolved_positions(chosen_3x, net_3x[rows], valid[rows]),
-                "daily_difference": float((daily_3x - holding[rows]).mean()),
-            },
-        )
+        metrics, daily = score_rows(spec, booster, inputs, rows, threads=threads, trials=trials)
+        metrics["year"] = fold.year
         metrics = json.loads(json.dumps(metrics))  # plain JSON types, identical on reload
         _write_json(folder / f"fold-{fold.year}-metrics.json", metrics)
         fold_metrics[str(fold.year)] = metrics
