@@ -137,7 +137,9 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(
                 "error: no trades (check --root, the split and the params); nothing recorded"
             )
-        text = args.ledger.read_text() if args.ledger.exists() else ledger_header()
+        text = args.ledger.read_text() if args.ledger.exists() else ""
+        if not text.strip():  # missing or empty ledger: start with the table header
+            text = ledger_header()
         args.ledger.write_text(text + ("" if text.endswith("\n") else "\n") + row + "\n")
         print(f"recorded in {args.ledger.name}")
     return 0

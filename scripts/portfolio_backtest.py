@@ -222,8 +222,8 @@ def render(
             "- Costs use split- and dividend-adjusted prices, so the half-cent spread floor is "
             "too high for names that later split (NVDA early in 2016 pays over 60 bp per side "
             "instead of about 1.6 bp), and the edge gate blocks NVDA from January 2016 to "
-            "May 2017 and on one day in December 2018. The bias is pessimistic; the floor moves to unadjusted prices in a "
-            "repository-wide follow-up."
+            "May 2017 and on one day in December 2018. The bias is pessimistic; the floor moves "
+            "to unadjusted prices in a repository-wide follow-up."
         ),
         "- The allocator here sees only backtest returns, never paper results.",
         (
