@@ -385,3 +385,183 @@ def test_fees_on_days_the_run_sold_are_split_by_sale_proceeds(tmp_path):
         assert charged["NVDA"] > charged["AAPL"] > 0  # NVDA sold more (300 vs 200 budget)
     finally:
         broker.close()
+
+
+def _hold_after_buying(exchange, broker, symbol="NVDA", quantity="1.547708", price="100"):
+    """A held position the ledger and the fake broker agree on (cash included)."""
+    broker.book(symbol).account.execute(Decimal(quantity), Decimal(price), 0, NOW)
+    exchange.positions[symbol] = Decimal(quantity)
+    exchange.cash -= Decimal(quantity) * Decimal(price)
+    assert broker.reconcile()
+
+
+def split_rows(symbol, before, after, key="s1"):
+    """Alpaca posts two SPLIT rows per split, both executed with no cash: REMOVE carries
+    the old quantity as a negative number and ADD the new one (seen on SNDK, 2026-11-30)."""
+    row = {"activity_type": "SPLIT", "symbol": symbol, "net_amount": "0", "status": "executed"}
+    return [
+        {**row, "id": f"20261130000000000::{key}-remove", "qty": f"-{before}"},
+        {**row, "id": f"20261130000000000::{key}-add", "qty": after},
+    ]
+
+
+SPLIT = split_rows("NVDA", "1.547708", "12.381664")
+
+
+def test_a_stock_split_on_a_held_position_is_booked_instead_of_stopping(tmp_path):
+    """SNDK split 8-for-1 while the November momentum book held 1.547708 shares: the
+    broker then showed 12.381664, reconcile raised 'inventory mismatch' on every start
+    (about 250 watchdog restarts, 2026-12-01 to 12-08) and the run never resumed."""
+    exchange = Exchange()
+    broker = portfolio(tmp_path, exchange)
+    try:
+        _hold_after_buying(exchange, broker)
+        account = broker.book("NVDA").account
+        equity = account.mark(Decimal(100))
+        exchange.positions["NVDA"] = Decimal("12.381664")
+        exchange.activities = SPLIT
+        assert broker.reconcile()
+        assert account.position == Decimal("12.381664")
+        assert account.entry_price == Decimal("12.5")  # cost basis is conserved
+        assert account.mark(Decimal("12.5")) == equity  # a split creates no value
+        assert account.splits[0]["source"] == "SPLIT:20261130000000000::s1-remove"
+        assert broker.reconcile()  # booked once
+        assert broker.split_ids == {row["id"] for row in SPLIT}  # both rows consumed
+        exchange.positions["NVDA"] *= 8  # the same two rows cannot explain another change
+        with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
+            broker.reconcile()
+        exchange.positions["NVDA"] /= 8
+    finally:
+        broker.close()
+    # The adjusted ledger is what a restarted run resumes from.
+    exchange.activities = []
+    resumed = portfolio(tmp_path, exchange)
+    try:
+        assert resumed.book("NVDA").account.position == Decimal("12.381664")
+    finally:
+        resumed.close()
+
+
+def test_a_split_closes_the_trade_at_the_adjusted_cost(tmp_path):
+    exchange = Exchange()
+    broker = portfolio(tmp_path, exchange)
+    try:
+        _hold_after_buying(exchange, broker, quantity="2", price="100")
+        exchange.positions["NVDA"] = Decimal(16)
+        exchange.activities = split_rows("NVDA", "2", "16")
+        assert broker.reconcile()
+        account = broker.book("NVDA").account
+        account.execute(Decimal(-16), Decimal(14), 0, NOW)  # sells at 14 after an 8:1 split
+        assert account.realized_pnl == Decimal(24)  # 2 shares bought at 100 now sell for 224
+        assert account.trades[0].opening_notional == Decimal(200)
+    finally:
+        broker.close()
+
+
+@pytest.mark.parametrize(
+    ("broker_quantity", "activities", "pending"),
+    [
+        ("12.381664", [], False),  # same ratio but the broker reports no split: stop for review
+        ("15.48", SPLIT, False),  # not an exact split ratio of the ledger quantity
+        ("12.381664", split_rows("AAPL", "1.547708", "12.381664"), False),  # another stock's
+        ("12.381664", SPLIT, True),  # an order is in flight: its fill would be misread
+    ],
+)
+def test_a_quantity_mismatch_without_a_matching_split_still_stops(
+    tmp_path, broker_quantity, activities, pending
+):
+    exchange = Exchange()
+    broker = portfolio(tmp_path, exchange)
+    try:
+        _hold_after_buying(exchange, broker)
+        if pending:
+            assert buy(broker, "AAPL") is not None
+            broker.book("NVDA").pending = broker.book("AAPL").pending
+        exchange.positions["NVDA"] = Decimal(broker_quantity)
+        exchange.activities = activities
+        with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
+            broker.reconcile()
+        assert broker.book("NVDA").account.position == Decimal("1.547708")
+    finally:
+        broker.close()
+
+
+def test_split_rows_that_contradict_the_quantities_do_not_explain_the_change(tmp_path):
+    """The rows say 1.547708 became 10, the broker holds 12.381664: not this split."""
+    exchange = Exchange()
+    broker = portfolio(tmp_path, exchange)
+    try:
+        _hold_after_buying(exchange, broker)
+        exchange.positions["NVDA"] = Decimal("12.381664")
+        exchange.activities = split_rows("NVDA", "1.547708", "10")
+        with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
+            broker.reconcile()
+    finally:
+        broker.close()
+
+
+def test_splits_before_the_run_started_do_not_explain_a_later_mismatch(tmp_path):
+    exchange = Exchange()
+    exchange.activities = SPLIT  # a historical split, already in the run's starting state
+    broker = portfolio(tmp_path, exchange)
+    try:
+        _hold_after_buying(exchange, broker)
+        exchange.positions["NVDA"] = Decimal("12.381664")
+        with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
+            broker.reconcile()
+    finally:
+        broker.close()
+
+
+def _drop_saved_split_ids(path):
+    """Rewrite the run's state file as a version saved before `split_ids` existed."""
+    import hashlib
+    import json
+
+    (file,) = path.glob("*.json")
+    envelope = json.loads(file.read_text())
+    del envelope["state"]["split_ids"]
+    body = json.dumps(envelope["state"], sort_keys=True, separators=(",", ":"), allow_nan=False)
+    envelope["sha256"] = hashlib.sha256(body.encode()).hexdigest()
+    file.write_text(json.dumps(envelope))
+
+
+def test_legacy_state_without_split_ids_treats_historic_splits_as_booked(tmp_path):
+    """A state file saved before split ids were tracked must not let an old SPLIT row for
+    a held stock explain a later exact-ratio quantity change."""
+    exchange = Exchange()
+    broker = portfolio(tmp_path, exchange)
+    try:
+        _hold_after_buying(exchange, broker)
+        broker.save()
+    finally:
+        broker.close()
+    _drop_saved_split_ids(tmp_path)
+    exchange.activities = SPLIT  # historic, never booked in this ledger
+    resumed = portfolio(tmp_path, exchange)
+    try:
+        assert resumed.split_ids == {row["id"] for row in SPLIT}
+        exchange.positions["NVDA"] = Decimal("12.381664")
+        with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
+            resumed.reconcile()
+        assert resumed.book("NVDA").account.position == Decimal("1.547708")
+    finally:
+        resumed.close()
+
+
+@pytest.mark.parametrize("keep_good_pair", [True, False])
+def test_split_rows_without_an_id_stop_the_run_with_the_mismatch(tmp_path, keep_good_pair):
+    """A row lacking its id cannot be recorded as booked, so it never explains a change
+    (and used to raise a bare KeyError)."""
+    exchange = Exchange()
+    broker = portfolio(tmp_path, exchange)
+    try:
+        _hold_after_buying(exchange, broker)
+        exchange.positions["NVDA"] = Decimal("12.381664")
+        idless = [{k: v for k, v in row.items() if k != "id"} for row in SPLIT]
+        exchange.activities = (SPLIT + idless[:1]) if keep_good_pair else idless
+        with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
+            broker.reconcile()
+        assert broker.split_ids == set()
+    finally:
+        broker.close()

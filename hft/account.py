@@ -73,6 +73,7 @@ class Account:
         self.fills = []
         self.cash_flows = []
         self.income = []
+        self.splits = []
         self._seen = {}
         self._trades = []
         self._roundtrip_pnl = Decimal(0)
@@ -181,6 +182,32 @@ class Account:
             {"amount": str(amount), "timestamp_ns": int(timestamp_ns), "source": str(source)}
         )
 
+    def apply_split(self, numerator, denominator, timestamp_ns, source):
+        """A stock split of `numerator` new shares for `denominator` old ones.
+
+        The held quantity scales by numerator/denominator and the entry price by the
+        inverse, so cost basis, equity and the round trip's opening notional are unchanged.
+        Past fills stay as executed (they are history, not inventory).
+        """
+        numerator, denominator = decimal(numerator), decimal(denominator)
+        if (
+            not (numerator.is_finite() and denominator.is_finite())
+            or min(numerator, denominator) <= 0
+        ):
+            raise ValueError("invalid split ratio")
+        if self.position <= 0:
+            raise ValueError("a split needs a held position")
+        self.position = self.position * numerator / denominator
+        self.entry_price = self.entry_price * denominator / numerator
+        self.splits.append(
+            {
+                "numerator": str(numerator),
+                "denominator": str(denominator),
+                "timestamp_ns": int(timestamp_ns),
+                "source": str(source),
+            }
+        )
+
     def execute(self, delta, price, fee, timestamp):
         execution = Execution(
             f"local-{len(self.fills)}",
@@ -216,6 +243,7 @@ class Account:
             "costs": asdict(self.costs),
             "cash_flows": self.cash_flows,
             "income": self.income,
+            "splits": self.splits,
         }
 
     @classmethod
@@ -232,6 +260,7 @@ class Account:
             setattr(account, field, decimal(state[field]))
         account.cash_flows = list(state.get("cash_flows", []))
         account.income = list(state.get("income", []))
+        account.splits = list(state.get("splits", []))
         account.opened = state["opened"]
         account._roundtrip_pnl = decimal(state["roundtrip_pnl"])
         account._opening_notional = decimal(state["opening_notional"])
