@@ -5,7 +5,9 @@ no leverage. The sleeve decides after the close of row ``r`` and its orders fill
 ``opens[r + 1]``; every buy and sell pays the per-row cost of ``per_row_costs`` at the
 fill row (estimated half-spread with the half-cent floor, plus slippage, times
 ``cost_multiple``). Non-exempt sleeves pass through ``edge_gate`` first, priced at the
-last known close.
+last known close. The gate applies to entries only: a name already held in the
+sleeve's book is kept when the sleeve re-targets it, even if its claimed edge has fallen
+below ``k`` times the cost; only names not yet held must clear it.
 
 Daily returns are open to open. Entry ``t`` of a daily series is the change of value
 from the open of row ``t - 1`` (after that open's trades) to the open of row ``t``
@@ -20,13 +22,15 @@ month starts (``hold = 21`` sessions, about a month), so their books run from on
 start to the next. A fixed ``hold``-row expiry was rejected: months have 19 to 23
 sessions, so it would sell momentum a day or two before the next month start and buy it
 back, charging a round trip that the live sleeve never pays. A target list that the
-edge gate empties also means cash.
+edge gate empties (no held name re-targeted, every new name gated out) also means cash.
 
 Fills: a symbol whose open (or cost) is NaN at the fill row is not traded. An unfilled
 buy is dropped and its weight stays in cash. An unfilled sell is retried at each later
 open until it fills or a new order replaces it. Held positions are marked at the last
-valid open. At the last row every remaining position is liquidated at that open
-(or its last valid open) and pays its exit cost, so no inventory disappears.
+valid open. At the last row every position with a valid open is liquidated there and
+pays its exit cost. A carried price is not an executable quote, so a position whose
+symbol has no open at the last row is not sold: it stays marked at its last valid open
+and is listed in ``BacktestResult.unresolved_positions``; inventory never disappears.
 
 Allocation is nested: from row ``first_allocation_rows``, every ``rebalance_every``
 rows, ``allocate`` sees each sleeve's realised daily returns so far (from the row of its
@@ -35,6 +39,15 @@ apply from the next row until the next call. The portfolio return is
 ``sum(weight * sleeve_daily) + fallback_weight * fallback_daily``, a blend that rebalances
 the sleeve weights daily. Before the first allocation the portfolio is all fallback.
 
+Rulings that any results doc built on this module must state:
+
+* Costs: a ``cost_multiple=3.0`` run reprices the same decisions; the edge gate keeps
+  its 1x estimate, consistent with ``hft.ml.rule_tests`` (3x costs stress the realised
+  returns, not the choice of trades).
+* Transfers between sleeves and the daily weight blend are cost-free here: only trades
+  inside each sleeve's own book are charged. The real portfolio pays for the
+  rebalancing between sleeves that this blend assumes.
+
 Data reaching the reserved final-test years (``RESERVED_FROM`` onward) is refused before
 anything runs.
 """
@@ -42,7 +55,7 @@ anything runs.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -55,7 +68,6 @@ from .sleeve import Sleeve, SleeveView, Target, edge_gate
 from .sleeves.fallback import FallbackSleeve
 
 RESERVED_FROM = "2025-01-01"  # first reserved final-test session date (exclusive bound)
-MONTH_BLOCK = 21  # sessions per "month" block in the success report
 TRADE_EPSILON = 1e-12  # trades smaller than this fraction of book value are skipped
 WEIGHT_TOLERANCE = 1e-9  # slack on a sleeve's weights summing to at most 1
 ALLOCATOR_SEED = 0  # fixed seed keeps `simulate` deterministic
@@ -100,7 +112,9 @@ class BacktestResult:
 
     ``weights_by_date`` lists ``(decision date, sleeve weights, fallback weight)``: first
     the all-fallback start at ``dates[0]``, then every allocator call. Weights decided on
-    a date apply from the next row.
+    a date apply from the next row. ``unresolved_positions`` maps a sleeve (or the
+    fallback) name to the symbols it still held at the end without a valid open to sell
+    at; sleeves without any are left out.
     """
 
     dates: np.ndarray
@@ -109,6 +123,7 @@ class BacktestResult:
     fallback_daily: np.ndarray
     holding_daily: np.ndarray
     weights_by_date: list[tuple[str, dict[str, float], float]]
+    unresolved_positions: dict[str, list[str]] = field(default_factory=dict)
 
 
 class _Book:
@@ -165,10 +180,21 @@ class _Book:
         if traded and self.first_fill is None:
             self.first_fill = row
 
-    def liquidation_value(self, marks: np.ndarray, costs: np.ndarray) -> float:
-        """Value after selling every position at ``marks`` and paying ``costs``."""
-        held = self.shares != 0.0
-        return self.cash + float((self.shares[held] * marks[held]) @ (1 - costs[held]))
+    def sellable(self, opens: np.ndarray, costs: np.ndarray) -> np.ndarray:
+        """Held positions that this row's open and cost would let us sell."""
+        return (self.shares != 0.0) & np.isfinite(opens) & np.isfinite(costs)
+
+    def liquidation_value(self, opens: np.ndarray, costs: np.ndarray, marks: np.ndarray) -> float:
+        """Value after selling every sellable position at ``opens`` net of ``costs``;
+        positions without a valid open stay marked at ``marks`` and are not sold."""
+        sold = self.sellable(opens, costs)
+        kept = (self.shares != 0.0) & ~sold
+        proceeds = float((self.shares[sold] * opens[sold]) @ (1 - costs[sold]))
+        return self.cash + proceeds + float(self.shares[kept] @ marks[kept])
+
+    def held(self) -> np.ndarray:
+        """Mask of columns with a non-zero position."""
+        return self.shares != 0.0
 
 
 def _forward_fill(values: np.ndarray) -> np.ndarray:
@@ -234,7 +260,6 @@ def simulate(
     spreads = np.array([half_spreads.get(s, np.nan) for s in bars.symbols], float)
     costs = per_row_costs(bars, spreads, config.cost_multiple)  # NaN: never traded
     marks = _forward_fill(bars.opens)
-    final_costs = _forward_fill(costs)[-1] if rows else costs
     trials = config.allocator.trials_prior + len(sleeves)
 
     runners: list[Sleeve] = [*sleeves, fallback]
@@ -254,7 +279,9 @@ def simulate(
             if row > 0:
                 book.fill(row, bars.opens[row], costs[row], marks[row])
             now = (
-                book.liquidation_value(marks[row], final_costs) if last else book.value(marks[row])
+                book.liquidation_value(bars.opens[row], costs[row], marks[row])
+                if last
+                else book.value(marks[row])
             )
             if row > 0:
                 daily[k, row] = now / previous[k] - 1
@@ -270,7 +297,11 @@ def simulate(
                         prices = {
                             s: float(closes[i]) for s, i in index.items() if np.isfinite(closes[i])
                         }
-                    targets = edge_gate(targets, prices, half_spreads, config.k)
+                    # Entries only: held names are re-targeted without the gate.
+                    held = book.held()
+                    kept = [t for t in targets if t.symbol in index and held[index[t.symbol]]]
+                    entries = [t for t in targets if t not in kept]
+                    targets = kept + edge_gate(entries, prices, half_spreads, config.k)
                 book.order = _weights(targets, index, symbols)
             elif view.is_month_start:
                 book.order = np.zeros(symbols)  # `[]` on a month start: go to cash
@@ -294,6 +325,12 @@ def simulate(
             fallback_weight[row + 1 :] = allocation.fallback
             weights_by_date.append((str(dates[row]), dict(allocation.weights), allocation.fallback))
 
+    unresolved: dict[str, list[str]] = {}
+    if rows:
+        for runner, book in zip(runners, books, strict=True):
+            stuck = book.held() & ~book.sellable(bars.opens[-1], costs[-1])
+            if stuck.any():
+                unresolved[runner.name] = [bars.symbols[i] for i in np.flatnonzero(stuck)]
     sleeve_daily = {name: daily[k] for k, name in enumerate(names)}
     fallback_daily = daily[-1]
     portfolio = (weights * daily[:-1].T).sum(axis=1) + fallback_weight * fallback_daily
@@ -304,6 +341,7 @@ def simulate(
         fallback_daily=fallback_daily,
         holding_daily=_holding_daily(bars.opens),
         weights_by_date=weights_by_date,
+        unresolved_positions=unresolved,
     )
 
 
@@ -321,13 +359,14 @@ def success_report(
 ) -> dict:
     """Development success criteria of the portfolio over ``years`` (inclusive).
 
-    Months are consecutive non-overlapping 21-session blocks of the rows inside
-    ``years`` (a final partial block is dropped). Drawdown is from the compounded
+    Months are the calendar months (``YYYY-MM``) of the rows inside ``years``, so two
+    full years give 24 whatever the holiday count. Drawdown is from the compounded
     curve; the Sharpe ratio is annualised; the deflated Sharpe uses ``trials`` and the
     number of sessions in ``years``. ``passed`` needs at least 20 positive months, a
     positive ``stress_year`` and a deflated Sharpe above 0.5. Rerun ``simulate`` with
     ``cost_multiple=3.0`` for the 3x-cost report. Raises ``ValueError`` when no row
-    falls inside ``years`` or ``trials`` is below 1.
+    falls inside ``years`` or ``trials`` is below 1. ``unresolved_positions`` counts the
+    symbols left held without a valid final open, summed over sleeves.
     """
     if trials < 1:
         raise ValueError("trials must be at least 1")
@@ -338,8 +377,9 @@ def success_report(
     daily = result.portfolio_daily[inside]
     days = len(daily)
 
-    blocks = days // MONTH_BLOCK
-    block_returns = np.prod(1 + daily[: blocks * MONTH_BLOCK].reshape(blocks, MONTH_BLOCK), 1) - 1
+    months = np.array([str(d)[:7] for d in result.dates[inside]])
+    starts = np.concatenate([[0], np.flatnonzero(months[1:] != months[:-1]) + 1])
+    month_returns = np.multiply.reduceat(1 + daily, starts) - 1  # dates are sorted
     curve = np.concatenate([[1.0], np.cumprod(1 + daily)])
     drawdown = float(np.max(1 - curve / np.maximum.accumulate(curve)))
     std = float(daily.std(ddof=1)) if days > 1 else 0.0
@@ -347,17 +387,18 @@ def success_report(
     dsr = deflated_sharpe(sharpe, trials, days)
     stress = result.portfolio_daily[year_of == stress_year]
     stress_pct = _total_pct(stress) if len(stress) else float("nan")
-    months_positive = int((block_returns > 0).sum())
+    months_positive = int((month_returns > 0).sum())
     return {
         "total_pct": _total_pct(daily),
         "annualized_pct": annualized(daily) * 100,
         "months_positive": months_positive,
-        "months_total": int(blocks),
+        "months_total": len(month_returns),
         "stress_year_pct": stress_pct,
         "sharpe": float(sharpe),
         "deflated_sharpe": float(dsr),
         "max_drawdown_pct": drawdown * 100,
         "holding_total_pct": _total_pct(result.holding_daily[inside]),
         "fallback_total_pct": _total_pct(result.fallback_daily[inside]),
+        "unresolved_positions": sum(len(v) for v in result.unresolved_positions.values()),
         "passed": bool(months_positive >= MONTHS_POSITIVE_MIN and stress_pct > 0 and dsr > DSR_MIN),
     }

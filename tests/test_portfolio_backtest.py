@@ -184,13 +184,51 @@ def test_allocator_only_sees_past_returns():
     assert np.all(result.portfolio_daily[: first_gain + 1] == 0.0)
 
 
+# NYSE full-day closures on weekdays: drops the synthetic calendar to a real-sized year.
+_HOLIDAYS = {
+    2022: ["01-17", "02-21", "04-15", "05-30", "06-20", "07-04", "09-05", "11-24", "12-26"],
+    2023: [
+        "01-02",
+        "01-16",
+        "02-20",
+        "04-07",
+        "05-29",
+        "06-19",
+        "07-04",
+        "09-04",
+        "11-23",
+        "12-25",
+    ],
+    2024: [
+        "01-01",
+        "01-15",
+        "02-19",
+        "03-29",
+        "05-27",
+        "06-19",
+        "07-04",
+        "09-02",
+        "11-28",
+        "12-25",
+    ],
+}
+
+
+def _sessions(year: int) -> list[str]:
+    """Weekdays of `year` without its exchange holidays (250-252 sessions)."""
+    days = np.arange(np.datetime64(f"{year}-01-01"), np.datetime64(f"{year + 1}-01-01"))
+    holidays = [np.datetime64(f"{year}-{d}") for d in _HOLIDAYS[year]]
+    return [str(d) for d in days[np.is_busday(days, holidays=holidays)]]
+
+
 def _report_result(daily_by_year: dict[int, np.ndarray]) -> BacktestResult:
-    """A hand-made result: business days of each year, in order."""
+    """A hand-made result on the holiday-realistic sessions of each year, in order."""
     dates, daily = [], []
     for year, values in daily_by_year.items():
-        year_dates = [d for d in _dates(270, f"{year}-01-01") if d.startswith(str(year))]
-        dates.extend(year_dates[: len(values)])
-        daily.extend(values[: len(year_dates)])
+        sessions = _sessions(year)
+        assert len(values) == len(sessions)
+        dates.extend(sessions)
+        daily.extend(values)
     daily_array = np.asarray(daily, float)
     count = len(daily_array)
     return BacktestResult(
@@ -207,19 +245,19 @@ def test_success_report_month_blocks_and_pass_rule():
     def steady(n: int) -> np.ndarray:
         return 0.001 + 0.0005 * (-1.0) ** np.arange(n)  # all positive, non-constant
 
-    days_2023 = len([d for d in _dates(270, "2023-01-01") if d.startswith("2023")])
-    days_2024 = len([d for d in _dates(270, "2024-01-01") if d.startswith("2024")])
-    good = steady(days_2023 + days_2024)
-    good[50] = -0.10  # inside block 2 (rows 42..62): one losing month, a 10% drawdown
-    stress = steady(260)
+    sessions = _sessions(2023) + _sessions(2024)
+    days_2023 = len(_sessions(2023))
+    assert len(sessions) == 502  # a real two-year length: 21-row blocks would give 23
+    good = steady(len(sessions))
+    good[50] = -0.10  # one losing calendar month (March 2023) and a 10% drawdown
+    stress = steady(len(_sessions(2022)))
     result = _report_result({2022: stress, 2023: good[:days_2023], 2024: good[days_2023:]})
     report = success_report(result, trials=125)
 
-    total_blocks = (days_2023 + days_2024) // 21
-    assert report["months_total"] == total_blocks
-    assert report["months_positive"] == total_blocks - 1
+    assert report["months_total"] == 24  # calendar months
+    assert report["months_positive"] == 23
     assert report["total_pct"] == pytest.approx((np.prod(1 + good) - 1) * 100)
-    years = (days_2023 + days_2024) / TRADING_DAYS
+    years = len(sessions) / TRADING_DAYS
     assert report["annualized_pct"] == pytest.approx((np.prod(1 + good) ** (1 / years) - 1) * 100)
     assert report["stress_year_pct"] == pytest.approx((np.prod(1 + stress) - 1) * 100)
     sharpe = good.mean() / good.std(ddof=1) * np.sqrt(TRADING_DAYS)
@@ -228,6 +266,7 @@ def test_success_report_month_blocks_and_pass_rule():
     assert report["max_drawdown_pct"] == pytest.approx(10.0)
     assert report["holding_total_pct"] == pytest.approx((1.0005 ** len(good) - 1) * 100)
     assert report["fallback_total_pct"] == 0.0
+    assert report["unresolved_positions"] == 0
     assert report["deflated_sharpe"] > 0.5
     assert report["passed"] is True
 
@@ -235,12 +274,15 @@ def test_success_report_month_blocks_and_pass_rule():
     assert success_report(losing_stress, trials=125)["passed"] is False
 
     few_months = good.copy()
-    for block in range(5):  # five losing months leave fewer than 20 positive
-        few_months[block * 21 + 3] = -0.10
+    month_starts = [
+        r for r in range(len(sessions)) if r == 0 or sessions[r][:7] != sessions[r - 1][:7]
+    ]
+    for start in month_starts[3:8]:  # five more losing months leave 18 positive
+        few_months[start] = -0.10
     choppy = _report_result(
         {2022: stress, 2023: few_months[:days_2023], 2024: few_months[days_2023:]}
     )
-    assert success_report(choppy, trials=125)["months_positive"] < 20
+    assert success_report(choppy, trials=125)["months_positive"] == 18
     assert success_report(choppy, trials=125)["passed"] is False
 
     with pytest.raises(ValueError):
@@ -334,3 +376,55 @@ def test_unfilled_sell_is_retried_at_the_next_valid_open():
     moved = opens[retry, 0] / opens[february, 0]
     assert daily[retry] == pytest.approx(moved * (1 - costs[retry]) - 1, abs=1e-12)
     assert np.all(daily[retry + 1 :] == 0.0)
+
+
+class _Fading:
+    """Test sleeve: S0 always; its claimed edge collapses after row 10, when it also
+    starts asking for S1 with the same low edge."""
+
+    horizon = Horizon.DAYS
+    hold = 1
+
+    def __init__(self, name: str, add_s1: bool) -> None:
+        self.name = name
+        self.add_s1 = add_s1
+
+    def targets(self, view: SleeveView) -> list[Target]:
+        edge = 1e6 if view.row < 10 else 1.0
+        targets = [Target("S0", 0.5, edge)]
+        if self.add_s1 and view.row >= 10:
+            targets.append(Target("S1", 0.5, edge))
+        return targets
+
+
+def test_edge_gate_applies_to_entries_only():
+    bars = _bars(_walk(40, 2))
+    spreads = {"S0": 2.0, "S1": 2.0}
+    config = BacktestConfig(first_allocation_rows=10)
+    fading, steady = _Fading("fading", add_s1=True), _Always({"S0": 0.5}, name="steady")
+    result = simulate(bars, [fading, steady], _cash_fallback(spreads), spreads, config)
+    # S0 is held, so its collapsed edge does not force an exit; S1 is a new name, so the
+    # gate keeps it out. The book stays exactly the always-invested half in S0.
+    np.testing.assert_allclose(
+        result.sleeve_daily["fading"], result.sleeve_daily["steady"], rtol=0, atol=1e-15
+    )
+
+
+def test_position_that_never_prices_again_stays_unresolved():
+    rows, gone = 50, 30
+    opens = _walk(rows, 2)
+    opens[gone:, 0] = np.nan  # S0 stops trading while held and never returns
+    bars = _bars(opens)
+    spreads = {"S0": 2.0, "S1": 2.0}
+    result = simulate(
+        bars,
+        [_Always({"S0": 0.5, "S1": 0.5})],
+        _cash_fallback(spreads),
+        spreads,
+        BacktestConfig(first_allocation_rows=10),
+    )
+    assert result.unresolved_positions == {"always": ["S0"]}
+    daily = result.sleeve_daily["always"]
+    assert np.all(np.isfinite(daily))
+    report = success_report(result, years=(2020, 2020), trials=125)
+    assert report["unresolved_positions"] == 1
