@@ -2,8 +2,11 @@
 
 import numpy as np
 import pytest
+from split_bars import floor_bp, split_bars
 
 from hft.ideas.signals import Bars
+from hft.ml.prices import traded_price
+from hft.portfolio.backtest import BacktestConfig, simulate
 from hft.portfolio.sleeve import (
     Horizon,
     Sleeve,
@@ -170,3 +173,41 @@ def test_fallback_skips_nan_symbols():
     targets = sleeve.targets(SleeveView(bars, row))
     assert "S1" not in [t.symbol for t in targets]
     assert [t.symbol for t in targets] == ["S3", "S2", "S5"]
+
+
+class _Claim:
+    """Test sleeve: S0 at full weight with a fixed claimed edge, after every close."""
+
+    name = "claim"
+    horizon = Horizon.DAYS
+    hold = 1
+
+    def __init__(self, edge: float):
+        self.edge = edge
+
+    def targets(self, view: SleeveView) -> list[Target]:
+        return [Target("S0", 1.0, self.edge)]
+
+
+def test_edge_gate_floor_uses_traded_price():
+    bars = split_bars(rows=8, split_row=4)  # traded 100 before the split, adjusted 25
+    traded, adjusted = 100.0, float(bars.closes[0, 0])
+    cost_traded = round_trip_cost_bps(0.0, traded)  # 2 * (0.5 + 1) = 3 bp
+    cost_adjusted = round_trip_cost_bps(0.0, adjusted)  # 2 * (2 + 1) = 6 bp
+    assert cost_traded == pytest.approx(2 * (floor_bp(traded) + 1.0))
+    claim = Target("S0", 1.0, 9.0)  # between k * 3 bp = 6 and k * 6 bp = 12
+    assert 2.0 * cost_traded < claim.expected_edge_bps < 2.0 * cost_adjusted
+    prices = dict(zip(bars.symbols, traded_price(bars.closes[0], bars.factors[0]), strict=True))
+    assert edge_gate([claim], prices, {"S0": 0.0}, k=2.0) == [claim]
+    assert edge_gate([claim], {"S0": adjusted}, {"S0": 0.0}, k=2.0) == []
+    # The backtester prices the gate at the traded close, so the claim clears it before
+    # the split; at the adjusted close it would have been gated out and never traded.
+    spreads = {"S0": 0.0}
+    fallback = FallbackSleeve(spreads, names=1, trend_window=100_000)
+    config = BacktestConfig(first_allocation_rows=2)
+    result = simulate(bars, [_Claim(claim.expected_edge_bps)], fallback, spreads, config)
+    assert result.sleeve_daily["claim"][1] < 0.0  # bought at row 1's open: the entry cost
+    unadjusted = simulate(
+        bars._replace(factors=None), [_Claim(claim.expected_edge_bps)], fallback, spreads, config
+    )
+    assert np.all(unadjusted.sleeve_daily["claim"] == 0.0)

@@ -240,7 +240,8 @@ def per_row_costs(bars: Bars, half_spreads: np.ndarray, multiple: float) -> np.n
     traded price `traded_price(bars.opens, bars.factors)`. Opens and closes of one
     session share the same factor, so one factor array prices both sides of a trade.
     Without factors the adjusted open stands in, which overstates the cost
-    (pessimistic). `hft.ml.train` and `hft.ml.rl_env` still use the adjusted convention.
+    (pessimistic). The minute pipelines (`hft.ml.train`, `hft.ml.rl_env`) apply the same
+    factors through `hft.ml.prices.session_factors`.
     """
     with np.errstate(divide="ignore", invalid="ignore"):
         floor = TICK / 2 / traded_price(bars.opens, bars.factors) * 1e4

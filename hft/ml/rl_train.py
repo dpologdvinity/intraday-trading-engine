@@ -416,10 +416,18 @@ def _evaluate_daily(env, data, mask, cost, policies, baselines, seed):
             d = int(rng.choice(usable))
             p_in, p_out = float(opens[d, symbol]), float(opens[d + hold, symbol])
 
-            def side(p, s=symbol):
-                return cost * (max(float(data.cost_bps[s]), 0.5 / p * 100) + 1.0) / 1e4
+            def side(p, day, s=symbol):
+                traded = p * float(data.factor[day, s])  # the env's floor: traded price
+                return cost * (max(float(data.cost_bps[s]), 0.5 / traded * 100) + 1.0) / 1e4
 
-            values.append((d, np.log(p_out / p_in) + np.log1p(-side(p_out)) - np.log1p(side(p_in))))
+            values.append(
+                (
+                    d,
+                    np.log(p_out / p_in)
+                    + np.log1p(-side(p_out, d + hold))
+                    - np.log1p(side(p_in, d)),
+                )
+            )
         random = np.zeros(len(rows))
         for d, v in values:
             random[np.searchsorted(rows, d)] += np.expm1(v) / total_symbols

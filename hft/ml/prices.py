@@ -9,16 +9,24 @@ unadjusted bars in `1DayRaw/`; this module turns them into a factor per session:
     factor = raw close / adjusted close,    traded price = adjusted price * factor
 
 An open and a close of the same session share one factor, because split and dividend
-adjustments are applied per session, not per bar field.
+adjustments are applied per session, not per bar field. Minute bars are downloaded with
+the same adjustment, so a session's daily factor also turns its adjusted minute prices
+into traded ones (`session_factors`, used by the minute pipelines).
 """
 
-from collections.abc import Sequence
+import sys
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import numpy as np
 
 from .download import read_bars
-from .features import _day
+from .features import _aligned, _day
+
+
+def _stderr(message: str) -> None:
+    """Default log sink: stderr, so a JSON result on stdout stays parseable."""
+    print(message, file=sys.stderr)
 
 
 def adjustment_factors(
@@ -85,3 +93,39 @@ def traded_price(adjusted: np.ndarray, factors: np.ndarray | None) -> np.ndarray
     if factors is None:
         return adjusted
     return adjusted * factors
+
+
+def session_factors(
+    root: Path,
+    symbols: Sequence[str],
+    dates: np.ndarray,
+    *,
+    until_year: int | None = None,
+    log: Callable[[str], None] | None = _stderr,
+) -> np.ndarray:
+    """`(D, S)` factors on the daily calendar `dates`, for pipelines without a `Bars`.
+
+    The adjusted closes are read from `<root>/1Day` (year files up to `until_year`; None
+    opens every year, as the minute pipelines already do) and passed to
+    `adjustment_factors`. Multiply an adjusted price of session `d` (a daily open or a
+    minute open) by `factors[d, s]` to get the traded price. Without `1DayRaw` every
+    factor is 1.0, i.e. the old adjusted convention. When any traded session lacks a raw
+    factor, one summary line goes to `log` (None: silent).
+    """
+    index = np.asarray(dates).astype("datetime64[D]")
+    names = list(symbols)
+    closes = np.full((len(index), len(names)), np.nan)
+    for col, name in enumerate(names):
+        closes[:, col] = _aligned(root, name, index, until_year)[3]
+    factors, fallback = adjustment_factors(
+        root, names, index.astype(str), closes, until_year=until_year
+    )
+    missing = {name: count for name, count in fallback.items() if count}
+    if missing and log is not None:
+        traded = int(np.isfinite(closes).sum())
+        listed = ", ".join(f"{name} {count}" for name, count in sorted(missing.items()))
+        log(
+            f"cost floor: {sum(missing.values())} of {traded} symbol-sessions have no "
+            f"1DayRaw factor and use an earlier factor or the adjusted price ({listed})"
+        )
+    return factors

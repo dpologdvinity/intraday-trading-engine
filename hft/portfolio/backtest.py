@@ -5,7 +5,8 @@ no leverage. The sleeve decides after the close of row ``r`` and its orders fill
 ``opens[r + 1]``; every buy and sell pays the per-row cost of ``per_row_costs`` at the
 fill row (estimated half-spread with the half-cent floor, plus slippage, times
 ``cost_multiple``). Non-exempt sleeves pass through ``edge_gate`` first, priced at the
-last known close. The gate applies to entries only: a name already held in the
+last known close. Both use the traded price (``bars.factors``, see
+``hft.ml.prices.traded_price``), so the gate's floor equals the fills' floor. The gate applies to entries only: a name already held in the
 sleeve's book is kept when the sleeve re-targets it, even if its claimed edge has fallen
 below ``k`` times the cost; only names not yet held must clear it.
 
@@ -74,6 +75,7 @@ import numpy as np
 from ..ideas.harness import per_row_costs
 from ..ideas.signals import Bars
 from ..ml.evaluate import TRADING_DAYS, deflated_sharpe
+from ..ml.prices import traded_price
 from ..ml.rule_tests import annualized
 from .allocator import DEFAULT_CONFIG, AllocatorConfig, SleeveEvidence, allocate
 from .sleeve import Sleeve, SleeveView, Target, edge_gate
@@ -314,8 +316,9 @@ def simulate(
             targets = runner.targets(view)
             if targets:
                 if not getattr(runner, "exempt_from_edge_gate", False):
-                    if prices is None:
-                        closes = bars.closes[row]
+                    if prices is None:  # traded closes: the same floor as the fills
+                        factors = None if bars.factors is None else bars.factors[row]
+                        closes = traded_price(bars.closes[row], factors)
                         prices = {
                             s: float(closes[i]) for s, i in index.items() if np.isfinite(closes[i])
                         }

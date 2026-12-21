@@ -1,15 +1,19 @@
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from split_bars import ADJUSTED, SPLIT_FACTOR, floor_bp, split_factors
 
+from hft.ml.features import MinuteData
 from hft.ml.fills import simulate_day
 from hft.ml.rl_env import (
     MAX_STEPS_A,
     DailyEnv,
     IntradayEnv,
     _fill_index,
+    build_intraday,
     decision_minutes,
 )
 
@@ -127,6 +131,7 @@ def test_daily_episode_returns_match_open_to_open_with_costs():
         "features": torch.zeros((days, symbols, 3)),
         "gap": torch.zeros((days, symbols)),
         "open": torch.as_tensor(opens),
+        "factor": torch.ones((days, symbols)),
         "valid": torch.ones((days, symbols), dtype=torch.bool),
         "cost_bps": torch.full((symbols,), 1.5),
         "news": torch.zeros((days, symbols, 0)),
@@ -142,3 +147,52 @@ def test_daily_episode_returns_match_open_to_open_with_costs():
     expected = math.log(p_out / p_in) - math.log1p(cost(p_in)) + math.log1p(-cost(p_out))
     assert float(env.log_value[0]) == pytest.approx(expected, abs=1e-5)
     assert int(env.trades[0]) == 1
+
+
+def test_rl_env_fee_uses_session_factor():
+    # Track A: the day's tick floor is taken at the first minute's traded price.
+    dates = np.arange(np.datetime64("2016-03-01"), np.datetime64("2016-03-05"))
+    opens = np.full((len(dates), 390), ADJUSTED)
+    data = MinuteData(
+        dates=dates,
+        open=opens,
+        valid=np.ones(opens.shape, bool),
+        last_minute=np.full(len(dates), 385),
+        channels=np.zeros((*opens.shape, 5), np.float32),
+    )
+    frame = SimpleNamespace(dates=dates, valid=np.ones((len(dates), 1), bool))
+    inputs = SimpleNamespace(
+        frame=frame,
+        store={"S0": data},
+        symbols=["S0"],
+        trainable=np.array([True]),
+        costs_bp=np.array([0.0]),  # the floor is the whole half-spread
+        factors=split_factors(dates, 1, "2016-03-03"),  # 4:1 split before row 2
+        news_x=None,
+    )
+    built, _ = build_intraday(inputs, np.ones(len(dates), bool), rich=False, market_symbols=())
+    np.testing.assert_allclose(
+        built.cost_bps, [floor_bp(100.0), floor_bp(100.0), floor_bp(25.0), floor_bp(25.0)]
+    )
+    # Track B: each side's floor is taken at that session's traded open.
+    days, symbols = 120, 1
+    flat = np.full((days, symbols), ADJUSTED, np.float32)
+    factor = np.where(np.arange(days)[:, None] < 64, SPLIT_FACTOR, 1.0).astype(np.float32)
+    tensors = {
+        "features": torch.zeros((days, symbols, 3)),
+        "gap": torch.zeros((days, symbols)),
+        "open": torch.as_tensor(flat),
+        "factor": torch.as_tensor(factor),
+        "valid": torch.ones((days, symbols), dtype=torch.bool),
+        "cost_bps": torch.zeros(symbols),
+        "news": torch.zeros((days, symbols, 0)),
+        "market": torch.tensor([0, 0]),
+    }
+    env = DailyEnv(tensors)
+    env.reset(torch.tensor([0]), torch.tensor([60]), length=30, cost_multiple=1.0)
+    for a in [0, 1, 1, 1, 1, 0] + [0] * 24:  # buy at day 61 (traded 100), sell at day 65 (25)
+        env.step(torch.tensor([a]))
+    side_in = (floor_bp(100.0) + 1.0) / 1e4
+    side_out = (floor_bp(25.0) + 1.0) / 1e4
+    expected = -math.log1p(side_in) + math.log1p(-side_out)  # flat adjusted prices
+    assert float(env.log_value[0]) == pytest.approx(expected, abs=1e-6)

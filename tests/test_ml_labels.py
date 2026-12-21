@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from split_bars import floor_bp, split_bars
 
 from hft.ideas.harness import per_row_costs
 from hft.ideas.signals import Bars
@@ -116,3 +117,38 @@ def test_overnight_decision_cost_ignores_later_opens() -> None:
             decision_cost(bars, np.ones(2), horizon)[0],
             decision_cost(scrambled, np.ones(2), horizon)[0],
         )
+
+
+def test_overnight_fee_uses_traded_close_and_open() -> None:
+    bars = split_bars(rows=6, split_row=3)  # traded 100 on rows 0-2, 25 from row 3
+    cost = round_trip_cost(bars, np.zeros(1), SleeveHorizon.OVERNIGHT)[:, 0]
+
+    def side(traded: float) -> float:
+        return SLIPPAGE_BPS + OVERNIGHT_FEE_PER_SHARE / traded * 1e4
+
+    assert cost[1] == pytest.approx((side(100.0) + side(100.0)) / 1e4)
+    # Row 2 buys at the last pre-split close and sells at the first post-split open,
+    # so its exit pays the fee at the NEXT session's traded price.
+    assert cost[2] == pytest.approx((side(100.0) + side(25.0)) / 1e4)
+    assert cost[3] == pytest.approx((side(25.0) + side(25.0)) / 1e4)
+    assert np.isnan(cost[-1])
+    adjusted = round_trip_cost(bars._replace(factors=None), np.zeros(1), SleeveHorizon.OVERNIGHT)
+    np.testing.assert_allclose(adjusted[:-1, 0], 2 * side(25.0) / 1e4)  # no factors: as before
+    # Returns are scale-free: the label's gross part never sees the factors.
+    np.testing.assert_array_equal(
+        gross_return(bars, SleeveHorizon.OVERNIGHT),
+        gross_return(bars._replace(factors=None), SleeveHorizon.OVERNIGHT),
+    )
+
+
+def test_decision_cost_uses_traded_close() -> None:
+    bars = split_bars(rows=6, split_row=3)
+    fee = OVERNIGHT_FEE_PER_SHARE * 1e4
+    overnight = decision_cost(bars, np.zeros(1), SleeveHorizon.OVERNIGHT)[:, 0]
+    # Both auction legs at the entry session's traded close; the next open is never read.
+    assert overnight[2] == pytest.approx(2 * (SLIPPAGE_BPS + fee / 100.0) / 1e4)
+    assert overnight[3] == pytest.approx(2 * (SLIPPAGE_BPS + fee / 25.0) / 1e4)
+    assert overnight[-1] == pytest.approx(overnight[3])  # known at the last close
+    intraday = decision_cost(bars, np.zeros(1), SleeveHorizon.INTRADAY)[:, 0]
+    assert intraday[2] == pytest.approx(2 * (floor_bp(100.0) + SLIPPAGE_BPS) / 1e4)
+    assert intraday[3] == pytest.approx(2 * (floor_bp(25.0) + SLIPPAGE_BPS) / 1e4)
