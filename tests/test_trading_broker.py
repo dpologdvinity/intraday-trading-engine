@@ -395,7 +395,17 @@ def _hold_after_buying(exchange, broker, symbol="NVDA", quantity="1.547708", pri
     assert broker.reconcile()
 
 
-SPLIT = {"id": "s1", "activity_type": "SPLIT", "symbol": "NVDA", "net_amount": "0"}
+def split_rows(symbol, before, after, key="s1"):
+    """Alpaca posts two SPLIT rows per split, both executed with no cash: REMOVE carries
+    the old quantity as a negative number and ADD the new one (seen on SNDK, 2026-11-30)."""
+    row = {"activity_type": "SPLIT", "symbol": symbol, "net_amount": "0", "status": "executed"}
+    return [
+        {**row, "id": f"20261130000000000::{key}-remove", "qty": f"-{before}"},
+        {**row, "id": f"20261130000000000::{key}-add", "qty": after},
+    ]
+
+
+SPLIT = split_rows("NVDA", "1.547708", "12.381664")
 
 
 def test_a_stock_split_on_a_held_position_is_booked_instead_of_stopping(tmp_path):
@@ -409,13 +419,18 @@ def test_a_stock_split_on_a_held_position_is_booked_instead_of_stopping(tmp_path
         account = broker.book("NVDA").account
         equity = account.mark(Decimal(100))
         exchange.positions["NVDA"] = Decimal("12.381664")
-        exchange.activities = [SPLIT]
+        exchange.activities = SPLIT
         assert broker.reconcile()
         assert account.position == Decimal("12.381664")
         assert account.entry_price == Decimal("12.5")  # cost basis is conserved
         assert account.mark(Decimal("12.5")) == equity  # a split creates no value
-        assert account.splits[0]["source"] == "SPLIT:s1"
+        assert account.splits[0]["source"] == "SPLIT:20261130000000000::s1-remove"
         assert broker.reconcile()  # booked once
+        assert broker.split_ids == {row["id"] for row in SPLIT}  # both rows consumed
+        exchange.positions["NVDA"] *= 8  # the same two rows cannot explain another change
+        with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
+            broker.reconcile()
+        exchange.positions["NVDA"] /= 8
     finally:
         broker.close()
     # The adjusted ledger is what a restarted run resumes from.
@@ -433,7 +448,7 @@ def test_a_split_closes_the_trade_at_the_adjusted_cost(tmp_path):
     try:
         _hold_after_buying(exchange, broker, quantity="2", price="100")
         exchange.positions["NVDA"] = Decimal(16)
-        exchange.activities = [SPLIT]
+        exchange.activities = split_rows("NVDA", "2", "16")
         assert broker.reconcile()
         account = broker.book("NVDA").account
         account.execute(Decimal(-16), Decimal(14), 0, NOW)  # sells at 14 after an 8:1 split
@@ -447,9 +462,9 @@ def test_a_split_closes_the_trade_at_the_adjusted_cost(tmp_path):
     ("broker_quantity", "activities", "pending"),
     [
         ("12.381664", [], False),  # same ratio but the broker reports no split: stop for review
-        ("15.48", [SPLIT], False),  # not an exact split ratio of the ledger quantity
-        ("12.381664", [{**SPLIT, "symbol": "AAPL"}], False),  # another stock's split
-        ("12.381664", [SPLIT], True),  # an order is in flight: its fill would be misread
+        ("15.48", SPLIT, False),  # not an exact split ratio of the ledger quantity
+        ("12.381664", split_rows("AAPL", "1.547708", "12.381664"), False),  # another stock's
+        ("12.381664", SPLIT, True),  # an order is in flight: its fill would be misread
     ],
 )
 def test_a_quantity_mismatch_without_a_matching_split_still_stops(
@@ -473,7 +488,7 @@ def test_a_quantity_mismatch_without_a_matching_split_still_stops(
 
 def test_splits_before_the_run_started_do_not_explain_a_later_mismatch(tmp_path):
     exchange = Exchange()
-    exchange.activities = [SPLIT]  # a historical split, already in the run's starting state
+    exchange.activities = SPLIT  # a historical split, already in the run's starting state
     broker = portfolio(tmp_path, exchange)
     try:
         _hold_after_buying(exchange, broker)
