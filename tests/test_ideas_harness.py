@@ -1,5 +1,6 @@
 """Tests for the daily-bar idea harness (`hft.ideas`): signals, split guard, cost model."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -94,6 +95,7 @@ def test_load_bars_refuses_test_split(tmp_path):
 
 
 def _write_symbol(root: Path, symbol: str, dates: np.ndarray) -> None:
+    """One `<YEAR>.parquet` file per calendar year, the layout `hft.ml.download` writes."""
     folder = root / "1Day" / symbol
     folder.mkdir(parents=True)
     # Daily bars are stamped at 05:00 UTC, which is the same New York date all year.
@@ -113,7 +115,9 @@ def _write_symbol(root: Path, symbol: str, dates: np.ndarray) -> None:
         },
         schema=SCHEMA,
     )
-    pq.write_table(table, folder / "bars.parquet")
+    years = dates.astype("datetime64[Y]").astype(int) + 1970
+    for year in np.unique(years):
+        pq.write_table(table.filter(pa.array(years == year)), folder / f"{year}.parquet")
 
 
 def test_load_bars_cuts_rows_to_development_years(tmp_path):
@@ -128,8 +132,49 @@ def test_load_bars_cuts_rows_to_development_years(tmp_path):
     assert bars.opens.dtype == np.float64
     assert bars.dates[0] == "2022-01-03"
     assert np.isfinite(bars.opens).all()
+
+
+def test_load_bars_raises_without_data_for_the_split(tmp_path):
+    with pytest.raises(FileNotFoundError, match="1Day"):
+        load_bars(tmp_path / "missing", ["AAA"], "development")
+    (tmp_path / "1Day").mkdir()
+    with pytest.raises(FileNotFoundError, match="no daily bars"):
+        load_bars(tmp_path, ["AAA"], "development")
+    _write_symbol(tmp_path, "AAA", _business_days("2025-01-02", 20))  # reserved years only
+    with pytest.raises(FileNotFoundError, match="no daily bars"):
+        load_bars(tmp_path, ["AAA"], "development")
+
+
+def test_load_bars_never_opens_year_files_after_the_split(tmp_path):
+    _write_symbol(tmp_path, "AAA", _business_days("2022-01-03", 300))
+    for name in ("2024.parquet", "2025.parquet"):
+        (tmp_path / "1Day" / "AAA" / name).write_bytes(b"not a parquet file")
+    bars = load_bars(tmp_path, ["AAA"], "development")  # would fail if it read 2024 or 2025
+    assert bars.dates[0] == "2022-01-03" and bars.dates[-1] < "2023"
+    with pytest.raises(ValueError, match="test split is reserved"):
+        load_bars(tmp_path, ["AAA"], "test")  # the guard fires before any file is read
+
+
+def test_load_bars_holdout_keeps_warmup_history_and_run_idea_enters_only_in_split(tmp_path):
+    dates = np.concatenate([_business_days("2021-01-04", 1000), _business_days("2025-01-02", 20)])
+    _write_symbol(tmp_path, "AAA", dates)
     holdout = load_bars(tmp_path, ["AAA"], "holdout")
-    assert set(holdout.dates.astype("datetime64[Y]").astype(int) + 1970) == {2023}
+    years = set(holdout.dates.astype("datetime64[Y]").astype(int) + 1970)
+    assert years == {2021, 2022, 2023, 2024}  # history from the start through 2024, no 2025
+    development = load_bars(tmp_path, ["AAA"], "development")
+    assert set(development.dates.astype("datetime64[Y]").astype(int) + 1970) == {2021, 2022}
+
+    # 2021-2024 trends; a 40-row lookback is warm well before the holdout starts.
+    bars = _bars([0.002, 0.001, 0.0], days=1000, start="2021-01-04")
+    spec = IdeaSpec("trend", "momentum", {"lookback": 40, "skip": 0, "top": 1}, hold=5)
+    holdout_spec = replace(spec, split="holdout")
+    in_holdout = run_idea(holdout_spec, bars, half_spreads=np.zeros(3), trials=1)
+    holdout_rows = (bars.dates >= "2023-01-01") & (bars.dates < "2025-01-01")
+    # One entry per holdout row except the last `hold` rows, which have no exit.
+    assert in_holdout.n_trades == holdout_rows.sum() - spec.hold
+    in_development = run_idea(spec, bars, half_spreads=np.zeros(3), trials=1)
+    development_rows = bars.dates < "2023-01-01"
+    assert in_development.n_trades == development_rows.sum() - 40 - 1 - spec.hold
 
 
 def test_run_idea_always_signal_has_zero_excess_before_costs():

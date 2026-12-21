@@ -1,8 +1,10 @@
 """Evaluate a daily-bar long-only idea on development years with the shared cost model.
 
-`load_bars` assembles aligned daily bars and refuses the reserved test years. `run_idea`
-buys at the open of every signalled row and sells `hold` rows later (the trade model of
-`hft.ml.rule_tests.drift`), with the universe half-spread plus 1 bp slippage per side.
+`load_bars` assembles aligned daily bars from the first year through the end of the
+requested split (so a holdout run keeps its warmup history) and refuses the reserved
+test years. `run_idea` buys at the open of every signalled row inside the split's own
+years and sells `hold` rows later (the trade model of `hft.ml.rule_tests.drift`), with
+the universe half-spread plus 1 bp slippage per side.
 Trades are averaged per entry day; the interval is a moving-block bootstrap of those
 daily means, so overlapping holds and cross-sectional correlation are not counted as
 independent evidence. An idea passes only when the interval's lower end and the mean at
@@ -16,10 +18,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
-from ..ml.download import read_bars
+from ..ml.download import SCHEMA
 from ..ml.evaluate import TRADING_DAYS, deflated_sharpe
-from ..ml.features import _aligned, _day
+from ..ml.features import _day
 from ..ml.fills import TICK
 from ..ml.rule_tests import (
     LEVEL,
@@ -71,9 +75,18 @@ def _guard(split: str) -> None:
         raise ValueError(f"unknown split {split!r}")
 
 
+def _through(dates: np.ndarray, split: str) -> np.ndarray:
+    """Mask of ISO dates up to and including the last year of `split`."""
+    return np.array([int(d[:4]) for d in dates], dtype=int) <= SPLITS[split][1]
+
+
 def _cut(bars: Bars, split: str) -> Bars:
-    """Rows inside the split's years only; later prices never leave this function."""
-    keep = in_split(bars.dates, split)
+    """Rows up to the end of the split's years; later prices never leave this function.
+
+    Earlier rows stay: they are warmup history for signals (12-1 momentum needs a year of
+    closes before its first entry). Entries are restricted to the split in `run_idea`.
+    """
+    keep = _through(bars.dates, split)
     return Bars(
         bars.dates[keep],
         bars.opens[keep],
@@ -85,22 +98,65 @@ def _cut(bars: Bars, split: str) -> Bars:
     )
 
 
-def load_bars(root: Path, symbols: Sequence[str], split: str) -> Bars:
-    """Daily bars for `symbols` on their common calendar, cut to the split's years.
+def _year_files(folder: Path, last_year: int) -> list[Path]:
+    """`<YEAR>.parquet` files in `folder` for years up to `last_year`, in year order.
 
-    Raises `ValueError` for the reserved test split before any parquet is read.
+    `hft.ml.download` writes one file per calendar year, so later years are skipped by
+    name and never opened. Files not named after a year are not part of that layout and
+    are ignored.
+    """
+    files = []
+    for path in folder.glob("*.parquet"):
+        if len(path.stem) == 4 and path.stem.isdigit() and int(path.stem) <= last_year:
+            files.append(path)
+    return sorted(files)
+
+
+def _read_years(root: Path, symbol: str, last_year: int) -> pa.Table:
+    """One symbol's daily bars from its year files up to `last_year`, sorted by time."""
+    files = _year_files(Path(root) / "1Day" / symbol, last_year)
+    if not files:
+        return SCHEMA.empty_table()
+    return pa.concat_tables([pq.read_table(f, schema=SCHEMA) for f in files]).sort_by("t")
+
+
+def load_bars(root: Path, symbols: Sequence[str], split: str) -> Bars:
+    """Daily bars for `symbols` on their common calendar, from the first year on record
+    through the end of the split's years (development: through 2022, holdout: through
+    2024). Earlier years are kept as warmup history.
+
+    Raises `ValueError` for the reserved test split before any parquet is read, and
+    `FileNotFoundError` when `root` has no `1Day` directory or no rows for the requested
+    symbols in those years (a wrong `--root` must not look like an idea with no trades).
+    Only year files up to the split's last year are opened.
     """
     _guard(split)
+    folder = Path(root) / "1Day"
+    if not folder.is_dir():
+        raise FileNotFoundError(f"no 1Day directory under {root}; check --root")
     names = list(symbols)
-    days: set[np.datetime64] = set()
-    for name in names:
-        days |= {_day(t) for t in read_bars(root, "1Day", name).column("t").to_numpy()}
-    index = np.array(sorted(days), dtype="datetime64[D]")
-    cube = np.stack([_aligned(root, name, index) for name in names], axis=-1)  # (5, D, S)
-    dates = index.astype(str)
-    keep = in_split(dates, split)
-    o, h, low, c, v = (cube[k][keep].astype(np.float64) for k in range(5))
-    return Bars(dates[keep], o, h, low, c, v, tuple(names))
+    last_year = SPLITS[split][1]
+    tables = {name: _read_years(root, name, last_year) for name in names}
+    days_by_name = {
+        name: np.array([_day(t) for t in table.column("t").to_numpy()], dtype="datetime64[D]")
+        for name, table in tables.items()
+    }
+    index = np.array(sorted(set().union(*map(set, days_by_name.values()))), "datetime64[D]")
+    index = index[_through(index.astype(str), split)]  # defence: rows dated past the split
+    if not len(index):
+        raise FileNotFoundError(
+            f"no daily bars under {folder} for the {len(names)} requested symbols "
+            f"through {last_year}; check --root"
+        )
+    cube = np.full((5, len(index), len(names)), np.nan)  # o, h, l, c, v by day and symbol
+    for col, name in enumerate(names):
+        days, table = days_by_name[name], tables[name]
+        inside = days <= index[-1]
+        rows = np.searchsorted(index, days[inside])
+        for k, field_name in enumerate("ohlcv"):
+            cube[k, rows, col] = table.column(field_name).to_numpy()[inside]
+    o, h, low, c, v = (cube[k].astype(np.float64) for k in range(5))
+    return Bars(index.astype(str), o, h, low, c, v, tuple(names))
 
 
 def _subset(
@@ -154,7 +210,10 @@ def _daily_means(trades: list[dict], key: str) -> np.ndarray:
 def run_idea(
     spec: IdeaSpec, bars: Bars, *, half_spreads: np.ndarray, trials: int, seed: int = 0
 ) -> IdeaResult:
-    """Backtest `spec` on `bars` (cut again to the spec's split) and judge it.
+    """Backtest `spec` on `bars` and judge it.
+
+    Rows after the spec's split are dropped; earlier rows feed the signal as warmup but
+    never enter, so every trade is entered inside the split's own years.
 
     `half_spreads` are per-symbol estimates in bp, aligned with `bars.symbols`; the
     half-cent floor is applied per row (see `per_row_costs`). Net, excess, interval,
@@ -169,6 +228,8 @@ def run_idea(
         raise ValueError(f"unknown signal {spec.signal!r}")
     bars, half_spreads = _subset(_cut(bars, spec.split), half_spreads, spec.symbols)
     signal = REGISTRY[spec.signal](bars, spec.params)
+    # Earlier rows are warmup only: entries happen inside the split's own years.
+    signal = signal & in_split(bars.dates, spec.split)[:, None]
     trades = drift(
         bars.dates, bars.opens, signal, per_row_costs(bars, half_spreads, 1.0), spec.hold
     )
