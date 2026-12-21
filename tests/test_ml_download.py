@@ -171,3 +171,89 @@ def test_the_live_calendar_refresh_keeps_earlier_sessions(tmp_path):
         ("2016-01-05", 50),
         ("2026-10-19", 7),
     ]
+
+
+# --- unadjusted (raw) daily bars for the cost floor -------------------------------------
+
+
+class RecordingClient(FakeClient):
+    """FakeClient that also keeps every query's parameters."""
+
+    def __init__(self, pages, fail_years=()):
+        super().__init__(pages, fail_years)
+        self.params = []
+
+    def get(self, url, params):
+        self.params.append(dict(params))
+        return super().get(url, params)
+
+
+RAW_PAGES = {
+    2016: [[_bar("2016-11-25T00:00:00-05:00", 400.0), _bar("2016-11-28T00:00:00-05:00", 404.0)]],
+    2017: [[_bar("2017-01-03T00:00:00-05:00", 410.0)]],
+}
+
+
+def _raw(root, client, symbols=("ZZZZ",), **kwargs):
+    from hft.ml.download import download_raw_daily
+
+    return download_raw_daily(
+        root, symbols, client=client, log=lambda *_: None, end=date(2017, 1, 3), **kwargs
+    )
+
+
+def test_raw_daily_writes_same_schema_under_1DayRaw(tmp_path):
+    from hft.ml.download import RAW_TIMEFRAME_DIR, SCHEMA
+
+    assert RAW_TIMEFRAME_DIR == "1DayRaw"
+    rows = _raw(tmp_path, RecordingClient(RAW_PAGES))
+    assert rows == {"ZZZZ": 3}
+    folder = tmp_path / "1DayRaw" / "ZZZZ"
+    assert sorted(p.name for p in folder.iterdir()) == [
+        "2016.json",
+        "2016.parquet",
+        "2017.json",
+        "2017.parquet",
+    ]
+    table = read_bars(tmp_path, "1DayRaw", "ZZZZ")
+    assert table.schema == SCHEMA
+    assert table.column("c").to_pylist() == [400.0, 404.0, 410.0]
+    assert not (tmp_path / "1Day").exists()
+
+
+def test_raw_daily_requests_adjustment_raw(tmp_path):
+    client = RecordingClient(RAW_PAGES)
+    _raw(tmp_path, client)
+    assert client.params and {p["adjustment"] for p in client.params} == {"raw"}
+    assert {p["timeframe"] for p in client.params} == {"1Day"}
+
+
+def test_adjusted_downloads_still_request_adjustment_all(tmp_path):
+    client = RecordingClient(RAW_PAGES)
+    download_bars(
+        "SPY", "1Day", date(2016, 1, 4), date(2017, 1, 3), tmp_path, client=client, windows=WINDOWS
+    )
+    assert {p["adjustment"] for p in client.params} == {"all"}
+
+
+def test_raw_daily_refreshes_only_last_year(tmp_path):
+    _raw(tmp_path, RecordingClient(RAW_PAGES))
+    second = RecordingClient(RAW_PAGES)
+    assert _raw(tmp_path, second) == {"ZZZZ": 3}
+    assert {int(p["start"][:4]) for p in second.params} == {2017}  # 2016 was complete
+    assert len(read_bars(tmp_path, "1DayRaw", "ZZZZ")) == 3
+
+
+def test_raw_daily_regenerates_manifest_when_present(tmp_path, monkeypatch):
+    from hft.ml import download as module
+    from hft.ml.datasets import data_fingerprint, write_data_manifest
+
+    module.save_calendar(tmp_path, WINDOWS)
+    write_data_manifest(tmp_path)
+    client = RecordingClient(RAW_PAGES)
+    monkeypatch.setattr(module, "ReadOnlyClient", lambda: client)
+    monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
+    argv = ["--raw-daily", "--root", str(tmp_path), "--symbols", "AAPL", "--end", "2017-01-03"]
+    assert module.main(argv) == 0
+    assert (tmp_path / "1DayRaw" / "AAPL" / "2017.parquet").exists()
+    assert len(data_fingerprint(tmp_path)) == 64  # raises if the manifest were stale

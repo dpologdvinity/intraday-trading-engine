@@ -1,6 +1,8 @@
 """Download Alpaca SIP daily and minute bars for the ML universe, resumably.
 
-Bars are split- and dividend-adjusted (`adjustment=all`). Minute bars keep only
+Bars are split- and dividend-adjusted (`adjustment=all`), except the separate
+unadjusted daily series (`adjustment=raw`, stored under `1DayRaw/`) that the cost
+floor needs to see the prices a real order would have paid. Minute bars keep only
 regular-session minutes, cut at each session's real close from the exchange
 calendar (13:00 on half days). Each year is written atomically once all its pages
 arrived, so an interrupted run resumes at the first missing year; the latest year is
@@ -9,14 +11,18 @@ never stored.
 
     .venv/bin/python -m hft.ml.download --timeframe 1Day
     .venv/bin/python -m hft.ml.download --timeframe 1Min
+    .venv/bin/python -m hft.ml.download --raw-daily        # unadjusted daily bars only
 """
 
 import argparse
 import json
 import sys
 import time as time_module
+from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, time, timedelta
+from functools import partial
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -25,7 +31,7 @@ import pyarrow.parquet as pq
 
 from ..feed import parse_timestamp
 from ..history import DATA_BASE, HistoryError, ReadOnlyClient, _calendar
-from .universe import UNIVERSE
+from .universe import DATA_START, UNIVERSE
 
 NEW_YORK = ZoneInfo("America/New_York")
 SCHEMA = pa.schema(
@@ -41,6 +47,9 @@ SCHEMA = pa.schema(
     ]
 )
 MAX_PAGES = 10_000
+# Unadjusted daily bars: fetched as timeframe 1Day with adjustment=raw, but stored in
+# their own folder so the adjusted 1Day series is never mixed with raw prices.
+RAW_TIMEFRAME_DIR = "1DayRaw"
 
 
 def _utc(day, at=time(0)):
@@ -58,12 +67,12 @@ def _session_day(ns):
     return datetime.fromtimestamp(ns / 1e9, UTC).astimezone(NEW_YORK).date().isoformat()
 
 
-def _fetch(client, symbol, timeframe, start, end):
+def _fetch(client, symbol, timeframe, start, end, adjustment="all"):
     params = {
         "timeframe": timeframe,
         "start": _utc(start),
         "end": _end(end),
-        "adjustment": "all",
+        "adjustment": adjustment,
         "feed": "sip",
         "sort": "asc",
         "limit": 10000,
@@ -135,6 +144,68 @@ def download_bars(symbol, timeframe, start, end, root, *, client=None, windows=N
         temporary.replace(path)
         path.with_suffix(".json").write_text(json.dumps({"through": last.isoformat()}) + "\n")
     return paths
+
+
+def _retry_rate_limits(label: str, call: Callable[[], Any], log: Callable[..., Any] = print):
+    """Run `call`, waiting 60 s and retrying on HTTP 429 (limits are shared with other
+    programs on the same key); any other error, or the sixth 429, is raised."""
+    for attempt in range(6):
+        try:
+            return call()
+        except HistoryError as error:
+            if "429" not in str(error) or attempt == 5:
+                raise
+            log(f"{label:<6} rate limited; retrying in 60 s")
+            time_module.sleep(60)
+
+
+def download_raw_daily(
+    root: Path,
+    symbols: Sequence[str],
+    *,
+    client: Any = None,
+    log: Callable[..., Any] = print,
+    end: date | None = None,
+) -> dict[str, int]:
+    """Write unadjusted daily bars to `root/1DayRaw/<SYMBOL>/<YEAR>.parquet`.
+
+    Same schema and `<year>.json` sidecar as the adjusted `1Day` files. Raw history
+    never changes when a stock splits or pays a dividend, so a refresh refetches only
+    the last stored year (and any year that was never completed); there is no
+    re-adjustment probe. Sessions reserved for the original final test are dropped.
+    Returns symbol -> rows stored.
+    """
+    from ..training import reserved_final_sessions  # heavy; only downloads need it
+
+    client = client or ReadOnlyClient()
+    end = end or datetime.now(NEW_YORK).date()
+    starts = {s.ticker: s.first_date for s in UNIVERSE}
+    result: dict[str, int] = {}
+    for symbol in symbols:
+        started = time_module.monotonic()
+        start = starts.get(symbol, DATA_START)
+        reserved = {d for s, d in reserved_final_sessions() if s == symbol}
+        folder = Path(root) / RAW_TIMEFRAME_DIR / symbol
+        folder.mkdir(parents=True, exist_ok=True)
+        stored = sorted(int(f.stem) for f in folder.glob("*.parquet") if f.stem.isdigit())
+        refresh_from = stored[-1] if stored else start.year
+        paths = []
+        for year in range(start.year, end.year + 1):
+            path = folder / f"{year}.parquet"
+            paths.append(path)
+            if year < refresh_from and _complete(path, year):
+                continue
+            first, last = max(start, date(year, 1, 1)), min(end, date(year, 12, 31))
+            fetch = partial(_fetch, client, symbol, "1Day", first, last, "raw")
+            rows = _retry_rate_limits(symbol, fetch, log)
+            temporary = path.with_suffix(".parquet.tmp")
+            pq.write_table(_table(rows, "1Day", [], reserved), temporary)
+            temporary.replace(path)
+            path.with_suffix(".json").write_text(json.dumps({"through": last.isoformat()}) + "\n")
+        result[symbol] = sum(pq.read_metadata(p).num_rows for p in paths)
+        seconds = time_module.monotonic() - started
+        log(f"{symbol:<6} raw 1Day {result[symbol]:>9} bars {seconds:6.1f}s")
+    return result
 
 
 def _complete(path, year):
@@ -215,17 +286,40 @@ def read_bars(root, timeframe, symbol, until_year: int | None = None) -> pa.Tabl
     return table.sort_by("t")
 
 
+def _refresh_manifest(root: Path) -> None:
+    """The data changed on purpose: record the new version if a manifest exists."""
+    if (root / "manifest.json").exists():
+        from .datasets import write_data_manifest
+
+        write_data_manifest(root)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--timeframe", choices=["1Day", "1Min"], required=True)
+    parser.add_argument("--timeframe", choices=["1Day", "1Min"])
+    parser.add_argument(
+        "--raw-daily",
+        action="store_true",
+        help="download only the unadjusted daily series into 1DayRaw (--timeframe is ignored)",
+    )
     parser.add_argument("--root", type=Path, default=Path("data/ml"))
     parser.add_argument("--symbols", nargs="*", help="default: the whole universe")
     parser.add_argument("--end", type=date.fromisoformat, default=datetime.now(NEW_YORK).date())
     args = parser.parse_args(argv)
+    if not args.raw_daily and not args.timeframe:
+        parser.error("--timeframe is required unless --raw-daily is given")
     from ..cli import _read_credentials
 
     _read_credentials()
     client = ReadOnlyClient()
+    if args.raw_daily:
+        wanted = set(args.symbols or [])
+        tickers = [s.ticker for s in UNIVERSE if not wanted or s.ticker in wanted]
+        download_raw_daily(
+            args.root, tickers, client=client, end=args.end, log=partial(print, flush=True)
+        )
+        _refresh_manifest(args.root)
+        return 0
     windows, _ = _calendar(client, "2016-01-01", args.end.isoformat())
     save_calendar(args.root, [w for w in windows if w.session_id <= args.end.isoformat()])
     wanted = set(args.symbols or [])
@@ -233,31 +327,22 @@ def main(argv=None):
         if wanted and symbol.ticker not in wanted:
             continue
         started = time_module.monotonic()
-        for attempt in range(6):
-            try:
-                paths = download_bars(
-                    symbol.ticker,
-                    args.timeframe,
-                    symbol.first_date,
-                    args.end,
-                    args.root,
-                    client=client,
-                    windows=windows,
-                )
-                break
-            except HistoryError as error:
-                # Rate limits are shared with other programs on the same key: wait and resume.
-                if "429" not in str(error) or attempt == 5:
-                    raise
-                print(f"{symbol.ticker:<6} rate limited; retrying in 60 s", flush=True)
-                time_module.sleep(60)
+        paths = _retry_rate_limits(
+            symbol.ticker,
+            lambda symbol=symbol: download_bars(
+                symbol.ticker,
+                args.timeframe,
+                symbol.first_date,
+                args.end,
+                args.root,
+                client=client,
+                windows=windows,
+            ),
+        )
         rows = sum(pq.read_metadata(p).num_rows for p in paths)
         seconds = time_module.monotonic() - started
         print(f"{symbol.ticker:<6} {args.timeframe} {rows:>9} bars {seconds:6.1f}s", flush=True)
-    if (args.root / "manifest.json").exists():
-        from .datasets import write_data_manifest
-
-        write_data_manifest(args.root)  # the data changed on purpose: record the new version
+    _refresh_manifest(args.root)
     return 0
 
 
