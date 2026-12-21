@@ -12,8 +12,11 @@ Track B (daily): one symbol over consecutive sessions. A decision at a session's
 (from bars up to the previous close plus today's opening gap) fills at that open;
 positions may be held for 2 to 20 sessions.
 
-Costs: the half-cent tick floor is taken at the traded (unadjusted) price, the adjusted
-price times the session's factor from `inputs.factors` (`hft.ml.prices.session_factors`).
+Costs: the half-cent tick floor is taken at the traded (unadjusted) price. Track A prices
+minute bars, so it uses the minute-basis factor of the session's row from
+`inputs.minute_factors` (`hft.ml.prices.minute_session_factors`); Track B prices `1Day`
+opens, so it uses the daily-basis `inputs.factors` (`hft.ml.prices.session_factors`).
+The two differ because `1Min` is not on `1Day`'s adjustment basis.
 
 Rewards: the step's change in the slot's log wealth, entry and exit costs included,
 so a day's (or episode's) rewards sum to its net log return; or the differential
@@ -131,7 +134,7 @@ def build_intraday(inputs, days, *, rich, market_symbols=("SPY", "QQQ"), stats=N
         last[j] = data.last_minute[r]
         prices = data.open[r][data.valid[r]]
         # As the ML day trader: the tick floor at the day's first traded price, both sides.
-        traded = float(prices[0]) * float(inputs.factors[rows[i], s])
+        traded = float(prices[0]) * float(inputs.minute_factors[inputs.symbols[s]][r])
         cost[j] = half_spread_bps(inputs.costs_bp[s], traded)
     fill = _fill_index(valid)
     fill_open = np.take_along_axis(opens, fill, axis=1)

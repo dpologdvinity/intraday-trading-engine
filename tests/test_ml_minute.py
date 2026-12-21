@@ -96,3 +96,13 @@ def test_minutes_carry_the_opening_gap_and_the_share_of_the_session_elapsed(tmp_
     assert (data.channels[0, :, gap] == 0).all()  # no earlier session: unknown gap
     assert data.channels[1, 5, gap] == pytest.approx(np.log(1.0001), rel=1e-3)  # one tick up
     assert data.channels[1, 105, time] == pytest.approx(105 / 210)  # half day: 210 minutes
+
+
+def test_last_close_is_each_session_last_bar_close(tmp_path):
+    # Close m + 1 at minute m: the half day ends at minute 209, a skipped 389 leaves 388.
+    _write(
+        tmp_path, "NVDA", skip={("2019-07-02", 389)}, tweak=lambda s, m, row: {**row, "c": m + 1.0}
+    )
+    data = minute_store(tmp_path, ["NVDA"], [FULL, HALF])["NVDA"]
+    assert data.last_close.dtype == np.float64
+    np.testing.assert_array_equal(data.last_close, [389.0, 210.0])

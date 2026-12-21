@@ -150,7 +150,8 @@ def test_daily_episode_returns_match_open_to_open_with_costs():
 
 
 def test_rl_env_fee_uses_session_factor():
-    # Track A: the day's tick floor is taken at the first minute's traded price.
+    # Track A: the day's tick floor is taken at the first minute's traded price, with
+    # the factor of the minute series' own basis.
     dates = np.arange(np.datetime64("2016-03-01"), np.datetime64("2016-03-05"))
     opens = np.full((len(dates), 390), ADJUSTED)
     data = MinuteData(
@@ -167,7 +168,10 @@ def test_rl_env_fee_uses_session_factor():
         symbols=["S0"],
         trainable=np.array([True]),
         costs_bp=np.array([0.0]),  # the floor is the whole half-spread
-        factors=split_factors(dates, 1, "2016-03-03"),  # 4:1 split before row 2
+        # Daily-basis factors (as SNDK: 1Day re-adjusted, minute bars not) must not reach
+        # the minute floor; the minute-basis factors carry a 4:1 split before row 2.
+        factors=np.full((len(dates), 1), 8.0),
+        minute_factors={"S0": split_factors(dates, 1, "2016-03-03")[:, 0]},
         news_x=None,
     )
     built, _ = build_intraday(inputs, np.ones(len(dates), bool), rich=False, market_symbols=())

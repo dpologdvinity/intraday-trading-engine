@@ -28,7 +28,7 @@ def test_intervals_resample_whole_dates():
     assert out["trades"] == 3 and out["mean_bp"] == 20.0 and out["passes"]
 
 
-def test_day_spread_uses_session_factor(monkeypatch):
+def test_day_spread_uses_minute_session_factor(monkeypatch):
     module = _module()
     symbols = [s.ticker for s in module.UNIVERSE if not s.trade_only]
     dates = np.array(["2016-03-01", "2016-03-02"], dtype="datetime64[D]")
@@ -43,10 +43,15 @@ def test_day_spread_uses_session_factor(monkeypatch):
         last_minute=np.full(2, 385),
         channels=np.zeros((*opens.shape, 5), np.float32),
     )
-    spreads = []
+    spreads, factor_calls = [], []
 
     def recording_simulate_day(*args, **kwargs):
         spreads.append(kwargs["half_spread_bps"])
+
+    def recording_factors(root, symbol, minute):
+        # Minute-basis factors, one per row of that symbol's own minute store.
+        factor_calls.append((symbol, minute))
+        return split_factors(minute.dates, 1, "2016-03-02")[:, 0]
 
     for name, value in {
         "load_calendar": lambda root: [],
@@ -55,7 +60,7 @@ def test_day_spread_uses_session_factor(monkeypatch):
         "news_features": lambda *args: news,
         "split_mask": lambda days, split: np.ones(len(days), bool),
         "minute_store": lambda root, names, calendar: {names[0]: data},
-        "session_factors": lambda root, names, days: split_factors(days, len(names), "2016-03-02"),
+        "minute_session_factors": recording_factors,
         "_costs": lambda names: np.zeros(len(names)),  # the floor is the whole half-spread
         "_holding": lambda *args: np.zeros(2),
         "simulate_day": recording_simulate_day,
@@ -64,3 +69,4 @@ def test_day_spread_uses_session_factor(monkeypatch):
     module.evaluate(Path("unused"), "validation")
     # Day one: 1x and 3x at traded 100 (0.5 bp); day two: after the split, 25 (2 bp).
     assert spreads == [0.5, 0.5, 2.0, 2.0]
+    assert factor_calls == [(symbols[0], data)]  # once per symbol, on its minute store
