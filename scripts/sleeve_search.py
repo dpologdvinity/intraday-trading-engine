@@ -4,8 +4,14 @@ Trains each `hft.ml.sleeve_search.GRID` spec on the walk-forward folds (validati
 2019-2022), writes artifacts and `summary.json` under `--out`, and appends one row per
 variant to the idea ledger. Development years only; holdout and test prices are never read.
 
+An `--out` that already holds `summary.json` is refused unless `--force` is given: variant
+folders are named by spec alone (not rounds or threads), so a re-run would overwrite them
+and append duplicate `runs.jsonl` lines and ledger rows. Smoke runs therefore write to a
+temporary `--out` and `--ledger`, never into artifacts/sleeves or the repository ledger.
+
     .venv/bin/python scripts/sleeve_search.py --root data/ml --out artifacts/sleeves
-    .venv/bin/python scripts/sleeve_search.py --limit 2 --rounds 50   # smoke run
+    .venv/bin/python scripts/sleeve_search.py --limit 2 --rounds 50 \\
+        --out /tmp/sleeves-smoke --ledger /tmp/sleeves-smoke-ledger.md   # smoke run
 """
 
 import argparse
@@ -29,6 +35,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--threads", type=int, default=4, help="LightGBM threads (affects hashes)")
     parser.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER, help="idea ledger to extend")
     parser.add_argument("--rounds", type=int, default=2000, help="boosting-round cap")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="run even if --out already holds summary.json (overwrites variants, adds rows)",
+    )
     return parser
 
 
@@ -40,6 +51,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--limit must be a positive number of specs")
     if args.threads <= 0 or args.rounds <= 0:
         parser.error("--threads and --rounds must be positive")
+    if (args.out / "summary.json").exists() and not args.force:
+        parser.exit(
+            2,
+            f"error: {args.out / 'summary.json'} exists; a re-run would overwrite its variants "
+            "and duplicate runs.jsonl and ledger rows (use another --out, or --force)\n",
+        )
     specs = GRID if args.limit is None else GRID[: args.limit]
     try:
         run_grid(

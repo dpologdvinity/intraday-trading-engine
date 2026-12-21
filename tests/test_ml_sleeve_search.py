@@ -368,7 +368,31 @@ def test_cli_limit_takes_the_first_specs_and_forwards_options(tmp_path, monkeypa
     assert [s.name for s in seen["specs"]] == [s.name for s in GRID[:2]]
     assert (seen["root"], seen["out"]) == (Path("d"), Path("o"))
     assert (seen["threads"], seen["rounds"], seen["ledger"]) == (3, 9, ledger)
-    assert module.main([]) == 0 and len(seen["specs"]) == 36
+    assert module.main(["--out", str(tmp_path / "full")]) == 0 and len(seen["specs"]) == 36
+
+
+def test_cli_refuses_an_out_that_already_holds_a_grid_unless_forced(tmp_path, monkeypatch, capsys):
+    """A re-run would overwrite variant folders and duplicate runs.jsonl and ledger rows."""
+    module = _script()
+    calls: list[Path] = []
+    monkeypatch.setattr(module, "run_grid", lambda specs, root, out, **kw: calls.append(out))
+    out = tmp_path / "sleeves"
+    out.mkdir()
+    (out / "summary.json").write_text("{}")
+    ledger = tmp_path / "ledger.md"
+    with pytest.raises(SystemExit) as stop:
+        module.main(["--out", str(out), "--ledger", str(ledger)])
+    assert stop.value.code == 2 and calls == []
+    error = capsys.readouterr().err.strip()
+    assert "summary.json" in error and "--force" in error and len(error.splitlines()) == 1
+    assert module.main(["--out", str(out), "--ledger", str(ledger), "--force"]) == 0
+    assert calls == [out]
+
+
+def test_documented_smoke_run_uses_a_temporary_out_and_ledger():
+    """The smoke example must not write into artifacts/sleeves or the repository ledger."""
+    smoke = next(line for line in SCRIPT.read_text().splitlines() if "smoke" in line)
+    assert "--out /tmp/" in smoke and "--ledger /tmp/" in smoke
 
 
 def test_cli_rejects_a_non_positive_limit():
