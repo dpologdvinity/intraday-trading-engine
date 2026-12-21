@@ -102,12 +102,19 @@ class Allocation:
             raise ValueError(f"allocation must sum to 1, got {total!r}")
 
 
+def _is_flat(values: np.ndarray) -> bool:
+    """True for an empty or exactly constant series.
+
+    Float rounding leaves a constant series with a tiny non-zero std/variance, so an
+    ``std <= 0`` test is not exact; the range is.
+    """
+    return len(values) == 0 or bool(np.ptp(values) == 0.0)
+
+
 def _kelly_weight(evidence: SleeveEvidence, config: AllocatorConfig) -> float:
     """Fractional Kelly weight from validation+paper returns, clipped to ``[0, cap]``."""
     returns = np.concatenate([evidence.validation_daily, evidence.paper_daily])
-    if len(returns) == 0:
-        return 0.0
-    if np.ptp(returns) == 0.0:  # constant series: float rounding would leave var > 0
+    if _is_flat(returns):
         return 0.0
     mean, var = float(returns.mean()), float(returns.var())  # population variance
     if var <= 0.0 or mean <= 0.0:
@@ -133,9 +140,9 @@ def _passes_dsr(evidence: SleeveEvidence, config: AllocatorConfig) -> bool:
     days = len(validation)
     if days < MIN_DSR_DAYS:
         return False
-    std = float(validation.std(ddof=1))
-    if std <= 0.0:
+    if _is_flat(validation):
         return False
+    std = float(validation.std(ddof=1))
     sharpe = float(validation.mean()) / std * np.sqrt(TRADING_DAYS)
     trials = max(evidence.trials, config.trials_prior)
     return deflated_sharpe(sharpe, trials, days) >= config.dsr_min
@@ -199,7 +206,9 @@ class AllocatorLog:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
 
-    def append(self, session_id: str, allocation: Allocation, evidence_summary: dict) -> None:
+    def append(
+        self, session_id: str, allocation: Allocation, evidence_summary: dict[str, object]
+    ) -> None:
         """Write one line: session, weights, fallback, reasons and the evidence summary."""
         record = {
             "session": session_id,

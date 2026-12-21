@@ -138,6 +138,21 @@ def test_zero_variance_funded_sleeve_gets_zero_weight():
     assert_sums_to_one(allocation)
 
 
+def test_flat_validation_series_is_not_dsr_funded():
+    allocation = allocate({"a": evidence(np.full(30, 0.001))})
+    assert allocation.reasons == {"a": "probation"}
+    assert allocation.weights["a"] == AllocatorConfig().probation
+
+
+def test_negative_validation_with_twenty_positive_paper_sessions_is_funded():
+    paper = series(0.002, 0.005, 20, 11)
+    assert paper.sum() > 0
+    allocation = allocate({"a": evidence(NEGATIVE, paper)})
+    assert allocation.reasons == {"a": "funded"}
+    assert 0.0 <= allocation.weights["a"] <= 0.40
+    assert_sums_to_one(allocation)
+
+
 def test_allocation_is_deterministic_for_a_seed():
     items = {"a": evidence(STRONG, series(-0.004, 0.01, 40, 10)), "b": evidence(WEAK)}
     assert allocate(items, seed=3) == allocate(items, seed=3)
