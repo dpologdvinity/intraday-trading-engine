@@ -257,3 +257,17 @@ def test_raw_daily_regenerates_manifest_when_present(tmp_path, monkeypatch):
     assert module.main(argv) == 0
     assert (tmp_path / "1DayRaw" / "AAPL" / "2017.parquet").exists()
     assert len(data_fingerprint(tmp_path)) == 64  # raises if the manifest were stale
+
+
+def test_raw_daily_reports_symbols_outside_the_universe(tmp_path, monkeypatch, capsys):
+    from hft.ml import download as module
+
+    client = RecordingClient(RAW_PAGES)
+    monkeypatch.setattr(module, "ReadOnlyClient", lambda: client)
+    monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
+    argv = ["--raw-daily", "--root", str(tmp_path), "--symbols", "AAPL", "NOPE", "ZZ"]
+    assert module.main([*argv, "--end", "2017-01-03"]) == 0
+    out = capsys.readouterr().out
+    assert "skipped 2 tickers outside the universe: NOPE, ZZ" in out
+    assert (tmp_path / "1DayRaw" / "AAPL" / "2017.parquet").exists()  # the rest still runs
+    assert not (tmp_path / "1DayRaw" / "NOPE").exists()

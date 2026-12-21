@@ -312,8 +312,14 @@ def main(argv=None):
 
     _read_credentials()
     client = ReadOnlyClient()
+    wanted = set(args.symbols or [])
+    # A requested ticker that is not in the universe would otherwise be dropped silently.
+    if outside := sorted(wanted - {s.ticker for s in UNIVERSE}):
+        print(
+            f"skipped {len(outside)} tickers outside the universe: {', '.join(outside)}",
+            flush=True,
+        )
     if args.raw_daily:
-        wanted = set(args.symbols or [])
         tickers = [s.ticker for s in UNIVERSE if not wanted or s.ticker in wanted]
         download_raw_daily(
             args.root, tickers, client=client, end=args.end, log=partial(print, flush=True)
@@ -322,7 +328,6 @@ def main(argv=None):
         return 0
     windows, _ = _calendar(client, "2016-01-01", args.end.isoformat())
     save_calendar(args.root, [w for w in windows if w.session_id <= args.end.isoformat()])
-    wanted = set(args.symbols or [])
     for symbol in UNIVERSE:
         if wanted and symbol.ticker not in wanted:
             continue
