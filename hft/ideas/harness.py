@@ -348,7 +348,7 @@ SLEEVE_NOTE = (
 
 COST_BASIS_NOTE = (
     "Rows written before the traded-price cost floor (issue #21, corrected-cost re-run of "
-    "2026-12-22) priced the per-share cost on split- and dividend-adjusted prices, which "
+    "2026-12-21) priced the per-share cost on split- and dividend-adjusted prices, which "
     "overstates it for names that later split; later rows price it on the traded "
     "(unadjusted) price."
 )

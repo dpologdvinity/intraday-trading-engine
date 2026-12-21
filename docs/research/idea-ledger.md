@@ -27,9 +27,9 @@ Early adjusted prices sit far below the prices actually traded, so that floor wa
 high for names that later split (NVDA early in 2016 paid over 60 bp per side instead of
 about 1.6 bp), a pessimistic bias. Every later row, written by the corrected-cost re-run
 of issue #21 ([pre-registration](../specs/2026-12-22-corrected-costs-rerun-preregistration.md)),
-prices the floor on the traded (unadjusted) price. Rows dated before 2026-12-22 are on
-the old basis, but the re-run rows share the date 2026-12-21, so tell them apart by
-position, not by date.
+prices the floor on the traded (unadjusted) price. The re-run was made on 2026-12-21
+(its pre-registration file name carries 2026-12-22), so old and re-run rows share the
+date 2026-12-21: tell them apart by position, not by date.
 
 | date | idea | signal | params | hold | n | net bp | 98.75% CI bp | positive share | 3x net bp | excess bp | Sharpe | DSR | verdict |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

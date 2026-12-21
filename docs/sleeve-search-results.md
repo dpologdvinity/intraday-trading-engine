@@ -9,7 +9,7 @@ Evaluation of the [pre-registered sleeve search](specs/2026-12-22-sleeve-search-
 
 The probability of backtest overfitting (PBO) of the grid is 0.34, below the 0.5 freeze limit, which is moot because nothing passed. The deflated Sharpe (DSR) counts 161 trials. The best DSR of any variant is 0.08, against the 0.5 needed.
 
-**Update:** the same grid re-run with per-share costs on traded prices is in [Corrected costs (2026-12-22)](#corrected-costs-2026-12-22). It also finds no passing variant. The tables and numbers on this page above that section are the first run, with the adjusted-price cost floor.
+**Update:** the same grid re-run with per-share costs on traded prices is in [Corrected costs (2026-12-21)](#corrected-costs-2026-12-21). It also finds no passing variant. The tables and numbers on this page above that section are the first run, with the adjusted-price cost floor.
 
 The pre-registration file is dated 2026-12-22 in its name, but it was committed on 2026-12-21 (commit a190b2c), before the run.
 
@@ -123,7 +123,7 @@ In the last 12 allocation rows the allocator gives the series sleeve its 5% prob
 
 ## Limitations
 
-- Bars are split- and dividend-adjusted, so the per-share fee and the half-cent floor are overstated for names that later split (issue #21). Costs are pessimistic for those names early in the sample. The sections above keep that first result as the record; the [corrected-cost re-run](#corrected-costs-2026-12-22) below prices the floor on traded prices.
+- Bars are split- and dividend-adjusted, so the per-share fee and the half-cent floor are overstated for names that later split (issue #21). Costs are pessimistic for those names early in the sample. The sections above keep that first result as the record; the [corrected-cost re-run](#corrected-costs-2026-12-21) below prices the floor on traded prices.
 - The overnight cost is the `scripts/overnight_auction.py` convention: 1 bp slippage plus $0.005 per share per side, no spread. It is an assumption of this study, not a measured fill cost.
 - Trees only. Early stopping can end a fit after very few boosting rounds (5 in the 2019 fold of the best overnight variant). Neural variants belong to a later plan.
 - Transfers between sleeves and the daily blend of weights are cost-free in the portfolio dry run.
@@ -141,14 +141,16 @@ Nothing is frozen and the holdout (2023-2024) is not run for these sleeves. The 
 
 The 2023-2024 holdout was not spent. The frozen set is empty, so `scripts/sleeve_holdout.py` printed "frozen set is empty; nothing to run", exited 0 and wrote no `holdout.json`. The script is ready for a future grid that freezes a variant. It refuses to run unless the pre-registration is committed and unmodified, the holdout has not been spent, the grid PBO is below 0.5 and every frozen fold file matches its recorded hash. "Spent" means either `artifacts/sleeves/holdout.json` or the registry entry `.state/sleeve-holdout.json` exists. The script writes that entry before it reads any holdout bar and stamps it finished after `holdout.json` is written, so the one-time property does not rest on git-ignored artifacts alone. It then refits each frozen variant on 2016-2022 (minus the 21-session embargo), scores 2023-2024 once at 1x and 3x costs and writes `holdout.json` last. `run_grid` also now enforces the registered PBO rule itself: a PBO of 0.5 or higher, or no estimate, leaves the frozen set empty and sets `frozen_blocked_by_pbo`. This grid's PBO was 0.34, so the rule did not change its outcome. `artifacts/sleeves/summary.json` predates that flag, because the grid ran before commit 198f114, so the flag is absent from it. The holdout script checks the PBO value itself and refuses a missing estimate. Momentum's 2023-2024 holdout was already observed in experiment 19, so any portfolio holdout that includes it is not fresh for that sleeve.
 
-## Corrected costs (2026-12-22)
+## Corrected costs (2026-12-21)
 
 The first run priced the half-cent floor and the $0.005 auction fee on split- and
 dividend-adjusted prices (issue #21). The [corrected-cost re-run](specs/2026-12-22-corrected-costs-rerun-preregistration.md)
 repeats the same 36 variants, folds, pass rule and freeze rule with those costs on the
 traded price (adjusted price times each session's raw-to-adjusted close factor; the
 overnight exit uses the next session's factor). It was pre-registered in commit `5a743b2`
-before any run, writes to `artifacts/sleeves-rawfloor`, and counts 198 trials. The first
+before any run, writes to `artifacts/sleeves-rawfloor`, and counts 198 trials. The run
+took place on 2026-12-21; the pre-registration file name carries 2026-12-22, as the plan
+for issue #21 does, but both were committed on 2026-12-21 before the run. The first
 result stays as the record above. Development years only; the holdout was not read.
 
 **Result: no variant passes, nothing is frozen, and the holdout stays unspent.** All 36
@@ -187,8 +189,9 @@ What changed across the grid:
 
 Factor fallbacks: over the 68-symbol development bars (1762 sessions, 112,584 traded
 symbol-sessions), no session needed a borrowed or defaulted factor, so every cost used a
-measured raw close. A factor other than 1 applied to 105,769 symbol-sessions (94%) across
-61 symbols, ranging from 0.21 to 41.2.
+measured raw close. A factor that differs from 1 by more than 0.1% applied to 105,769 of
+the 112,584 traded symbol-sessions (93.9%) across 61 of the 68 symbols, ranging from 0.21
+to 41.2; the 0.1% tolerance leaves the count unchanged, so float noise does not inflate it.
 
 The portfolio dry runs barely move. Without a series sleeve the 1x result is unchanged at
 the precision shown (+1.3%, 10 of 24 months, 2022 at -21.7%, [results](portfolio-backtest-results.md)).
@@ -198,7 +201,12 @@ months positive and 2022 at -21.3% (previously +0.6% with the old best variant,
 
 Scope of the correction: the earlier ML search, RL search and analyst-upgrade results
 ([ML day trader](ml-daytrader-results.md), [analyst upgrade](analyst-upgrade-results.md))
-were produced under the adjusted-price floor and were not rerun. The standalone
+were produced under the adjusted-price floor and were not rerun. Their code now takes the
+minute-bar factor against the minute series itself (raw daily close over the session's
+last minute close), because the minute bars, downloaded once on 2026-10-08, are not on the
+re-adjusted daily bars' basis: on development sessions 25 of the 65 symbols with minute
+data differ from their daily closes by more than 0.5% (median), most of them dividend
+payers by 0.5% to 3%, and PDBC by 62%. The standalone
 historical scripts that read `data/daily-bars` are unchanged. The momentum row in the
 [idea ledger](research/idea-ledger.md) was rerun: +190.3 bp per 21-session hold (CI
 +31.8 to +353.2) against +189.4 bp before, deflated Sharpe 0.33 (162 trials) against

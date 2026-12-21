@@ -221,7 +221,7 @@ further search needs its own pre-registration and counts the 36 new trials.
 
 2026-12-21 (same day): the one-time sleeve holdout script (`scripts/sleeve_holdout.py`) is built and guarded; on the real artifacts it found the frozen set empty and spent nothing, so the 2023-2024 holdout is still unread for these sleeves. `run_grid` now also withholds a freeze when the grid PBO is 0.5 or higher, as registered.
 
-## 2026-12-22: corrected-cost re-run (issue #21)
+## 2026-12-21: corrected-cost re-run (issue #21)
 
 **Idea.** Every per-share cost (the half-cent spread floor and the $0.005 auction fee)
 had been measured on split- and dividend-adjusted prices, which overstates it in basis
@@ -241,5 +241,12 @@ a series sleeve is unchanged at +1.3% (10 of 24 months, 2022 -21.7%); with the n
 variant as a series sleeve it is +1.4% (was +0.6% with the old best). No raw-factor
 fallbacks were needed on any development session. **Decision.** Nothing is frozen and the
 holdout stays unspent. The earlier ML search, RL search and analyst-upgrade results used
-the adjusted-price floor and were not rerun.
+the adjusted-price floor and were not rerun. The pre-registration and plan file names
+carry 2026-12-22; both were committed, and the run made, on 2026-12-21. Review follow-up
+the same day: the minute bars (`1Min`, downloaded 2026-10-08, never re-adjusted) are not
+on the refreshed `1Day` basis. The branch review found SNDK about 8x apart after its
+2026-11-20 split; a development-years check (through 2022, so SNDK is not in it) found
+PDBC 62% apart and 25 of 65 symbols over 0.5%, most of them dividend payers. The minute
+pipelines now take the cost factor against the minute series itself and warn per symbol
+on a mismatch.
 
