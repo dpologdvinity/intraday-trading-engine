@@ -14,9 +14,14 @@ sleeves.
 `scripts/sleeve_search.py` (`artifacts/sleeves/<variant>`), whose out-of-sample daily
 returns (`oos-daily.npy`, `oos-dates.npy`) become a `SeriesSleeve` named
 `sleeve-<variant>`. The series carries its own 1x costs, so the 3x run does not reprice it.
+Each series value is booked on the bar row after its date (see `hft.portfolio.backtest`).
+A run with `--series` is a diagnostic: without `--out` it writes
+docs/portfolio-backtest-series-results.md, so it never overwrites the main dry run in
+docs/portfolio-backtest-results.md. A series that has no date inside the scored years
+(2021-2022, or 2023-2024 with `--holdout`) would only contribute zeros, so it is refused
+before any bars are loaded.
 
-    .venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development \\
-        --out docs/portfolio-backtest-results.md
+    .venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development
     .venv/bin/python scripts/portfolio_backtest.py --series artifacts/sleeves/<variant>
 """
 
@@ -53,6 +58,8 @@ STRESS_YEAR = 2022
 DEVELOPMENT_YEARS = (2021, 2022)  # calendar months counted in the development dry run
 HOLDOUT_YEARS = (2023, 2024)
 LEDGER = ROOT / "docs" / "research" / "idea-ledger.md"
+RESULTS_DOC = "docs/portfolio-backtest-results.md"  # main dry run, cited by the README
+SERIES_RESULTS_DOC = "docs/portfolio-backtest-series-results.md"  # --series diagnostic
 
 
 @dataclass(frozen=True)
@@ -174,7 +181,7 @@ def render(
         ".venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development"
         + (" --holdout" if scope.holdout else "")
         + "".join(f" --series {path}" for path in scope.series)
-        + " --out docs/portfolio-backtest-results.md",
+        + f" --out {SERIES_RESULTS_DOC if scope.series else RESULTS_DOC}",
         "```",
         "",
         "## Summary",
@@ -282,6 +289,12 @@ def render(
                 "3x result and whether the variant is frozen are in the "
                 "[sleeve search results](sleeve-search-results.md)."
             ),
+            (
+                "- Each series value is booked on the bar row after its date, the first "
+                "open-to-open interval that ends after it was realised, so the allocator never "
+                "sees a return before it happened. The value dated on the last bar row has no "
+                "next row and is dropped."
+            ),
         ]
     lines += [
         "- The allocator here sees only backtest returns, never paper results.",
@@ -311,7 +324,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="load history through 2024 and report over 2023-2024; spends the holdout",
     )
-    parser.add_argument("--out", type=Path, default=ROOT / "docs" / "portfolio-backtest-results.md")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help=f"results document (default {RESULTS_DOC}, or {SERIES_RESULTS_DOC} with --series)",
+    )
     parser.add_argument(
         "--ledger", type=Path, default=LEDGER, help="idea ledger whose rows count as trials"
     )
@@ -368,6 +386,12 @@ def run(
     return render(reports[0], reports[1], results[0].weights_by_date, scope), *reports
 
 
+def series_outside(series: Sequence[SeriesSleeve], years: tuple[int, int]) -> list[str]:
+    """Names of the `series` sleeves with no date inside `years` (inclusive)."""
+    first, last = years
+    return [s.name for s in series if not any(first <= int(d[:4]) <= last for d in s.dates)]
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the backtest, write the document and print the headline. Returns the status."""
     parser = build_parser()
@@ -382,9 +406,17 @@ def main(argv: list[str] | None = None) -> int:
             "do not tune on this result",
             file=sys.stderr,
         )
+    out = args.out or ROOT / (SERIES_RESULTS_DOC if args.series else RESULTS_DOC)
     symbols = universe_symbols()
     try:
         series = [load_series_sleeve(folder) for folder in args.series]
+        years = HOLDOUT_YEARS if args.holdout else DEVELOPMENT_YEARS
+        if outside := series_outside(series, years):
+            parser.exit(
+                2,
+                f"error: series {', '.join(outside)} has no date in the scored years "
+                f"{years[0]}-{years[1]} and would only contribute zeros\n",
+            )
         bars = load_run_bars(args.root, symbols, args.holdout)
     except FileNotFoundError as error:
         parser.exit(2, f"error: {error}\n")
@@ -396,7 +428,7 @@ def main(argv: list[str] | None = None) -> int:
         series,
         [_series_label(folder) for folder in args.series],
     )
-    args.out.write_text(text)
+    out.write_text(text)
     for label, report in (("1x", report_1x), ("3x", report_3x)):
         print(
             f"{label}: total {report['total_pct']:+.1f}%, months positive "
@@ -405,7 +437,7 @@ def main(argv: list[str] | None = None) -> int:
             f"{'PASS' if report['passed'] else 'FAIL'}; holding "
             f"{report['holding_total_pct']:+.1f}%, fallback {report['fallback_total_pct']:+.1f}%"
         )
-    print(f"wrote {args.out.name}")
+    print(f"wrote {out.name}")
     return 0
 
 

@@ -243,3 +243,39 @@ def test_cli_series_sleeve_appears_in_the_allocation_rows_and_the_command(monkey
     assert "does not reprice them" in text
     assert "momentum, sleeve-aaa111aaa111 and sleeve-bbb222bbb222 sleeves" in text
     assert "sleeve-search-results.md" in text
+
+
+def test_cli_default_out_separates_the_series_diagnostic(monkeypatch, tmp_path):
+    """Without --out, a --series run must not overwrite the main dry-run document."""
+    module = _module()
+    _patch(module, monkeypatch, [])
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    (tmp_path / "docs").mkdir()
+    ledger = tmp_path / "ledger.md"
+    ledger.write_text("")
+    assert module.main(["--ledger", str(ledger)]) == 0
+    main_doc = tmp_path / "docs" / "portfolio-backtest-results.md"
+    series_doc = tmp_path / "docs" / "portfolio-backtest-series-results.md"
+    assert main_doc.is_file() and not series_doc.exists()
+    before = main_doc.read_text()
+    folder = _series_dir(tmp_path / "sleeves")
+    assert module.main(["--ledger", str(ledger), "--series", str(folder)]) == 0
+    assert main_doc.read_text() == before
+    text = series_doc.read_text()
+    assert "--out docs/portfolio-backtest-series-results.md" in text
+    assert "--out docs/portfolio-backtest-results.md" in before
+
+
+def test_cli_holdout_refuses_a_series_outside_the_scored_years(monkeypatch, tmp_path, capsys):
+    """A 2019-2022 series contributes nothing to 2023-2024; it is refused, not zero-filled."""
+    module = _module()
+    requested: list[str] = []
+    _patch(module, monkeypatch, requested)
+    folder = _series_dir(tmp_path / "sleeves")
+    out = tmp_path / "r.md"
+    with pytest.raises(SystemExit) as exit_info:
+        module.main(["--out", str(out), "--holdout", "--series", str(folder)])
+    assert exit_info.value.code == 2
+    error = capsys.readouterr().err
+    assert "sleeve-abc123def456" in error and "2023-2024" in error
+    assert not out.exists() and requested == []  # refused before any holdout bar is read

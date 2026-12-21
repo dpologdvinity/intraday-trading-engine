@@ -149,6 +149,7 @@ class SeriesSleeve:
             raise ValueError("dates must be strictly increasing")
         self.name = name
         self.horizon = horizon
+        self.dates: tuple[str, ...] = tuple(dates_list)  # the series' own dates, sorted
         self._by_date = dict(zip(dates_list, (float(v) for v in values), strict=True))
 
     def targets(self, view: SleeveView) -> list[Target]:
