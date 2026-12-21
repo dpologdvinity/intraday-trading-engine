@@ -19,7 +19,9 @@ broker; results over a few days cannot establish an edge.
 | 2026-10-27 | META, UNH, GOOGL | GOOGL | 317.73 | 320.89 | +9.78 | +99 |
 | 2026-10-27 | META, UNH, GOOGL | META | 625.37 | 620.06 | -8.35 | -85 |
 | 2026-10-27 | META, UNH, GOOGL | UNH | 411.79 | 410.13 | -3.99 | -40 |
-| 2026-10-28 | AVGO, TSLA, AMAT | - | | | | |
+| 2026-10-28 | AVGO, TSLA, AMAT | AMAT | 402.24 | - | open | |
+| 2026-10-28 | AVGO, TSLA, AMAT | AVGO | 348.95 | - | open | |
+| 2026-10-28 | AVGO, TSLA, AMAT | TSLA | 408.50 | - | open | |
 | 2026-10-29 | - | AMAT | - | 418.59 | +39.94 | +406 |
 | 2026-10-29 | - | AVGO | - | 342.61 | -17.98 | -182 |
 | 2026-10-29 | - | TSLA | - | 406.21 | -5.56 | -56 |
@@ -36,17 +38,24 @@ broker; results over a few days cannot establish an edge.
 | 2026-11-11 | NBIS, WDC, STX | NBIS | 151.07 | 154.09 | +19.23 | +200 |
 | 2026-11-11 | NBIS, WDC, STX | STX | 542.15 | 550.70 | +15.54 | +158 |
 | 2026-11-11 | NBIS, WDC, STX | WDC | 307.84 | 311.81 | +12.72 | +129 |
-| 2026-11-12 | BAC, AMZN, JPM | - | | | | |
+| 2026-11-12 | BAC, AMZN, JPM | AMZN | 268.30 | - | open | |
+| 2026-11-12 | BAC, AMZN, JPM | BAC | 50.66 | - | open | |
+| 2026-11-12 | BAC, AMZN, JPM | JPM | 345.28 | - | open | |
 | 2026-11-13 | BA, NFLX, GE | AMZN | - | 267.71 | -2.17 | -22 |
 | 2026-11-13 | BA, NFLX, GE | BA | 171.54 | 171.31 | -1.32 | -13 |
 | 2026-11-13 | BA, NFLX, GE | BAC | - | 50.82 | +3.13 | +32 |
 | 2026-11-13 | BA, NFLX, GE | GE | 333.35 | 331.30 | -6.07 | -61 |
 | 2026-11-13 | BA, NFLX, GE | JPM | - | 345.17 | -0.32 | -3 |
 | 2026-11-13 | BA, NFLX, GE | NFLX | 62.74 | 62.30 | -6.91 | -70 |
-| 2026-11-16 | TXN, TSLA, AMZN | - | | | | |
+| 2026-11-16 | TXN, TSLA, AMZN | AMZN | 262.03 | - | open | |
+| 2026-11-16 | TXN, TSLA, AMZN | TSLA | 385.15 | - | open | |
+| 2026-11-16 | TXN, TSLA, AMZN | TXN | 291.17 | - | open | |
 | 2026-11-17 | ORCL, INTC, CSCO | AMZN | - | 258.25 | -14.21 | -144 |
 | 2026-11-17 | ORCL, INTC, CSCO | TSLA | - | 380.86 | -10.93 | -111 |
 | 2026-11-17 | ORCL, INTC, CSCO | TXN | - | 295.67 | +15.16 | +154 |
+| 2026-11-17 | ORCL, INTC, CSCO | CSCO | 96.46 | - | open | |
+| 2026-11-17 | ORCL, INTC, CSCO | INTC | 54.78 | - | open | |
+| 2026-11-17 | ORCL, INTC, CSCO | ORCL | 120.59 | - | open | |
 | 2026-11-18 | bot not running | - | | | | |
 | 2026-11-19 | bot not running | - | | | | |
 | 2026-11-20 | bot not running | - | | | | |
@@ -66,7 +75,9 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-07 | AMD, CRWV, TSLA | ORCL | - | 93.01 | -226.51 | -2287 |
 | 2026-12-07 | AMD, CRWV, TSLA | TSLA | 360.84 | 368.71 | +21.15 | +218 |
 | 2026-12-08 | bot not running | - | | | | |
-| 2026-12-09 | CRWV, INTC, NBIS | - | | | | |
+| 2026-12-09 | CRWV, INTC, NBIS | CRWV | 45.85 | - | open | |
+| 2026-12-09 | CRWV, INTC, NBIS | INTC | 55.91 | - | open | |
+| 2026-12-09 | CRWV, INTC, NBIS | NBIS | 95.46 | - | open | |
 | 2026-12-10 | TSLA, CRM, AVGO | AVGO | 332.51 | 324.20 | -24.32 | -250 |
 | 2026-12-10 | TSLA, CRM, AVGO | CRM | 173.19 | 168.94 | -24.32 | -245 |
 | 2026-12-10 | TSLA, CRM, AVGO | CRWV | - | 45.42 | -8.73 | -94 |
@@ -86,6 +97,9 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-18 | CAT, BA, BAC | BA | 153.47 | 156.36 | +18.61 | +188 |
 | 2026-12-18 | CAT, BA, BAC | BAC | 46.40 | 46.57 | +3.53 | +36 |
 | 2026-12-18 | CAT, BA, BAC | CAT | 572.75 | 572.74 | -0.02 | -0 |
+| 2026-12-21 | CAT, CMI, NFLX | CAT | 577.00 | 579.63 | +4.50 | +46 |
+| 2026-12-21 | CAT, CMI, NFLX | CMI | 436.79 | 439.85 | +6.92 | +70 |
+| 2026-12-21 | CAT, CMI, NFLX | NFLX | 61.47 | 63.09 | +1.62 | +264 |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
@@ -104,5 +118,6 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-16 | +115.18 | +3.93% | +53.13 |
 | 2026-12-17 | +46.29 | +2.32% | +99.42 |
 | 2026-12-18 | +22.12 | +0.74% | +121.54 |
+| 2026-12-21 | +13.04 | +0.64% | +134.58 |
 
-Total +121.54 over 51 trades on 15 sessions.
+Total +134.58 over 54 trades on 16 sessions.
