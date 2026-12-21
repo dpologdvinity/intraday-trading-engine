@@ -9,12 +9,22 @@ Guards, checked in this order (any failure exits 2 with one line, nothing is wri
 
 1. the pre-registration file exists, is committed and has no uncommitted edits;
 2. `<artifacts>/holdout.json` does not exist (the holdout is spent once);
-3. an empty frozen set exits 0 with "frozen set is empty; nothing to run" and writes nothing,
+3. the registry entry `--state` (default `.state/sleeve-holdout.json`) does not exist;
+4. an empty frozen set exits 0 with "frozen set is empty; nothing to run" and writes nothing,
    so a later grid that does freeze something can still spend the holdout;
-4. the grid's `pbo` in `summary.json` is a number below 0.5 (missing, 0.5 or higher, or a
+5. the grid's `pbo` in `summary.json` is a number below 0.5 (missing, 0.5 or higher, or a
    `frozen_blocked_by_pbo` flag all refuse);
-5. every frozen variant's `config.json` still names its variant id and every
+6. every frozen variant's `config.json` still names its variant id and every
    `fold-<year>.txt` hashes to the sha256 `summary.json` recorded.
+
+Then, before any holdout bar is read, the registry entry is written exclusively:
+`{started_at, prereg_commit, frozen, artifacts_path, status: "started"}`. `.state/` is
+kept across checkouts and never reset (AGENTS.md), so the one-time property does not rest
+on the git-ignored artifacts alone. After `holdout.json` is written the entry is stamped
+`status: "finished"` with `finished_at`; `holdout.json` stays the result record. A run that
+crashes after registering leaves `status: "started"` and every later run is refused: the
+holdout prices were already observed, so any rerun is an owner decision recorded in the
+project history, never a silent retry.
 
 Each frozen spec is then refit on every labelled development row (2016-2022, minus the
 21-row embargo before 2023, early stopping on the last 15% of days as in `fit_fold`) with
@@ -54,6 +64,7 @@ from hft.ml.sleeve_train import (
 )
 
 HOLDOUT_FILE = "holdout.json"
+DEFAULT_STATE = ROOT / ".state" / "sleeve-holdout.json"  # one-time registry; never reset
 TEST_START = "2025-01-01"  # first reserved test day; no input may reach it
 DEFAULT_PREREG = Path("docs/specs/2026-12-22-sleeve-search-preregistration.md")
 EMPTY_MESSAGE = "frozen set is empty; nothing to run"
@@ -152,6 +163,42 @@ def load_spec(artifacts: Path, variant: str) -> SleeveSpec:
     return spec
 
 
+def _shown(path: Path) -> str:
+    """`path` relative to the repository when inside it, so no home path is recorded."""
+    try:
+        return Path(path).resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def register_start(state: Path, commit: str, frozen: list[str], artifacts: Path) -> dict:
+    """Write the registry entry exclusively, before any holdout bar is read; return it."""
+    entry = {
+        "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "prereg_commit": commit,
+        "frozen": list(frozen),
+        "artifacts_path": _shown(artifacts),
+        "status": "started",
+    }
+    state.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with state.open("x") as handle:  # exclusive: a racing second run fails here
+            handle.write(json.dumps(entry, indent=2) + "\n")
+    except FileExistsError as error:
+        raise HoldoutRefused(f"holdout registry {state} exists: the holdout is spent") from error
+    return entry
+
+
+def register_finish(state: Path, entry: dict) -> None:
+    """Stamp the registry entry finished once `holdout.json` has been written."""
+    finished = {
+        **entry,
+        "status": "finished",
+        "finished_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    state.write_text(json.dumps(finished, indent=2) + "\n")
+
+
 def split_masks(dates: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """`(train, score)` boolean day masks for ISO `dates`.
 
@@ -239,6 +286,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--artifacts", type=Path, default=Path("artifacts/sleeves"))
     parser.add_argument("--prereg", type=Path, default=ROOT / DEFAULT_PREREG)
     parser.add_argument("--ledger", type=Path, default=ROOT / LEDGER, help="idea ledger (trials)")
+    parser.add_argument(
+        "--state",
+        type=Path,
+        default=DEFAULT_STATE,
+        help="one-time registry entry (default .state/sleeve-holdout.json)",
+    )
     return parser
 
 
@@ -251,6 +304,8 @@ def main(argv: list[str] | None = None) -> int:
         commit = committed_hash(args.prereg)
         if (artifacts / HOLDOUT_FILE).exists():
             raise HoldoutRefused(f"{artifacts / HOLDOUT_FILE} exists: the holdout is already spent")
+        if args.state.exists():
+            raise HoldoutRefused(f"holdout registry {args.state} exists: the holdout is spent")
         summary = load_summary(artifacts)
         if not summary.get("frozen"):
             print(EMPTY_MESSAGE)
@@ -259,6 +314,7 @@ def main(argv: list[str] | None = None) -> int:
         check_weights(artifacts, summary)
         specs = {v: load_spec(artifacts, v) for v in summary["frozen"]}
         threads, rounds = int(summary["threads"]), int(summary["rounds"])
+        entry = register_start(args.state, commit, list(summary["frozen"]), artifacts)
     except HoldoutRefused as error:
         parser.exit(2, f"error: {error}\n")
     except KeyError as error:
@@ -287,6 +343,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     with (artifacts / HOLDOUT_FILE).open("x") as handle:  # exclusive: never overwrite
         handle.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    register_finish(args.state, entry)
     print(format_table(results))
     print(f"holdout spent; wrote {artifacts / HOLDOUT_FILE} (trials {trials})")
     return 0

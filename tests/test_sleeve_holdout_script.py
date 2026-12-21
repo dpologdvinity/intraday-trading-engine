@@ -107,9 +107,16 @@ def _run(module, out: Path, prereg: Path, tmp_path: Path, extra=()):
             str(prereg),
             "--ledger",
             str(ledger),
+            "--state",
+            str(_state(tmp_path)),
             *extra,
         ]
     )
+
+
+def _state(tmp_path: Path) -> Path:
+    """The test's registry path; the repository's `.state/` is never touched."""
+    return tmp_path / "state" / "sleeve-holdout.json"
 
 
 def _refusal(module, out, prereg, tmp_path, capsys) -> str:
@@ -339,3 +346,50 @@ def test_holdout_never_reads_the_test_years(tmp_path, prereg, monkeypatch):
     with pytest.raises(SystemExit):
         _run(module, out, prereg, tmp_path)
     assert not (out / "holdout.json").exists()
+
+
+def test_holdout_refuses_when_the_registry_entry_exists(tmp_path, prereg, monkeypatch, capsys):
+    module = _script()
+    out = _artifacts(tmp_path)
+    state = _state(tmp_path)
+    state.parent.mkdir()
+    state.write_text('{"status": "started"}\n')
+    monkeypatch.setattr(module, "load_development", lambda *a, **k: pytest.fail("bars read"))
+    error = _refusal(module, out, prereg, tmp_path, capsys)
+    assert str(state) in error and "registry" in error
+    assert json.loads(state.read_text()) == {"status": "started"}  # never rewritten
+    assert not (out / "holdout.json").exists()
+
+
+def test_holdout_registers_before_reading_bars_and_stamps_finished(tmp_path, prereg, monkeypatch):
+    module = _script()
+    out = _artifacts(tmp_path)
+    bars, frame = _synthetic()
+    state = _state(tmp_path)
+    seen: list[dict] = []
+
+    def fake_load(root, symbols, split="development"):
+        assert state.is_file(), "the registry entry must exist before any holdout bar is read"
+        seen.append(json.loads(state.read_text()))
+        return bars, frame, np.ones(len(SYMBOLS))
+
+    monkeypatch.setattr(module, "load_development", fake_load)
+    assert _run(module, out, prereg, tmp_path) == 0
+    started = seen[0]
+    assert set(started) == {"started_at", "prereg_commit", "frozen", "artifacts_path", "status"}
+    assert started["status"] == "started" and started["frozen"] == [VARIANT]
+    assert started["artifacts_path"] == str(out)
+    spent = json.loads((out / "holdout.json").read_text())
+    assert started["prereg_commit"] == spent["prereg_commit"]
+    final = json.loads(state.read_text())
+    assert final["status"] == "finished" and "finished_at" in final
+    assert {k: v for k, v in final.items() if k not in ("status", "finished_at")} == {
+        k: v for k, v in started.items() if k != "status"
+    }
+
+
+def test_holdout_empty_frozen_leaves_no_registry_entry(tmp_path, prereg):
+    module = _script()
+    out = _artifacts(tmp_path, frozen=(), pbo=0.34)
+    assert _run(module, out, prereg, tmp_path) == 0
+    assert not _state(tmp_path).exists()  # nothing was read, nothing is spent
