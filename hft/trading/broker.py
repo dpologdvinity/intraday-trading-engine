@@ -101,7 +101,12 @@ class PortfolioBroker:
                 self.remote_initial_cash = decimal(state["remote_initial_cash"])
                 self.cash_anchor = state.get("cash_anchor")
                 self.income_ids = set(state.get("income_ids", []))
-                self.split_ids = set(state.get("split_ids", []))
+                if "split_ids" in state:
+                    self.split_ids = set(state["split_ids"])
+                else:
+                    # Saved before splits were tracked: every split the account already shows
+                    # is unbooked or predates the run, so none may explain a later change.
+                    self.split_ids = self._known_split_ids()
                 for symbol, saved in state["books"].items():
                     book = book_class(
                         self, symbol, Account.from_state(saved["account"]), risk_factory(symbol)
@@ -133,7 +138,7 @@ class PortfolioBroker:
                 # Activities posted before the run are already in its starting cash.
                 self.income_ids = {r.get("id") for r in self._cash_activities()}
                 # Likewise splits already in the account's history cannot explain a later change.
-                self.split_ids = {r.get("id") for r in self._split_activities()}
+                self.split_ids = self._known_split_ids()
                 for symbol, budget in self.budgets.items():
                     self.books[symbol] = book_class(
                         self, symbol, Account(budget, costs), risk_factory(symbol)
@@ -245,11 +250,10 @@ class PortfolioBroker:
         ratio = Fraction(broker_quantity) / Fraction(position)
         if ratio == 1 or max(ratio.numerator, ratio.denominator) > MAX_SPLIT_TERM:
             return False
-        new = [
-            r
-            for r in self._split_activities()
-            if r.get("symbol") == symbol and r.get("id") not in self.split_ids
-        ]
+        candidates = [r for r in self._split_activities() if r.get("symbol") == symbol]
+        if any(not r.get("id") for r in candidates):
+            return False  # a row that cannot be recorded as booked cannot explain a change
+        new = [r for r in candidates if r["id"] not in self.split_ids]
         if not new:
             return False
         if not self._split_rows_agree(new, ratio):
@@ -269,6 +273,10 @@ class PortfolioBroker:
         if len(removed) != 1 or len(added) != 1:
             return True  # no single pair to compare (rows without quantities, several splits)
         return Fraction(added[0]) / Fraction(removed[0]) == ratio
+
+    def _known_split_ids(self):
+        """Ids of every SPLIT row the account currently shows (rows without an id are skipped)."""
+        return {r["id"] for r in self._split_activities() if r.get("id")}
 
     def _split_activities(self):
         """The latest stock split activities on the account."""

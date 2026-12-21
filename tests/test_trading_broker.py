@@ -511,3 +511,57 @@ def test_splits_before_the_run_started_do_not_explain_a_later_mismatch(tmp_path)
             broker.reconcile()
     finally:
         broker.close()
+
+
+def _drop_saved_split_ids(path):
+    """Rewrite the run's state file as a version saved before `split_ids` existed."""
+    import hashlib
+    import json
+
+    (file,) = path.glob("*.json")
+    envelope = json.loads(file.read_text())
+    del envelope["state"]["split_ids"]
+    body = json.dumps(envelope["state"], sort_keys=True, separators=(",", ":"), allow_nan=False)
+    envelope["sha256"] = hashlib.sha256(body.encode()).hexdigest()
+    file.write_text(json.dumps(envelope))
+
+
+def test_legacy_state_without_split_ids_treats_historic_splits_as_booked(tmp_path):
+    """A state file saved before split ids were tracked must not let an old SPLIT row for
+    a held stock explain a later exact-ratio quantity change."""
+    exchange = Exchange()
+    broker = portfolio(tmp_path, exchange)
+    try:
+        _hold_after_buying(exchange, broker)
+        broker.save()
+    finally:
+        broker.close()
+    _drop_saved_split_ids(tmp_path)
+    exchange.activities = SPLIT  # historic, never booked in this ledger
+    resumed = portfolio(tmp_path, exchange)
+    try:
+        assert resumed.split_ids == {row["id"] for row in SPLIT}
+        exchange.positions["NVDA"] = Decimal("12.381664")
+        with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
+            resumed.reconcile()
+        assert resumed.book("NVDA").account.position == Decimal("1.547708")
+    finally:
+        resumed.close()
+
+
+@pytest.mark.parametrize("keep_good_pair", [True, False])
+def test_split_rows_without_an_id_stop_the_run_with_the_mismatch(tmp_path, keep_good_pair):
+    """A row lacking its id cannot be recorded as booked, so it never explains a change
+    (and used to raise a bare KeyError)."""
+    exchange = Exchange()
+    broker = portfolio(tmp_path, exchange)
+    try:
+        _hold_after_buying(exchange, broker)
+        exchange.positions["NVDA"] = Decimal("12.381664")
+        idless = [{k: v for k, v in row.items() if k != "id"} for row in SPLIT]
+        exchange.activities = (SPLIT + idless[:1]) if keep_good_pair else idless
+        with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
+            broker.reconcile()
+        assert broker.split_ids == set()
+    finally:
+        broker.close()
