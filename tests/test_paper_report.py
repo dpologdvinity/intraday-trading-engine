@@ -109,3 +109,99 @@ def test_markdown_counts_only_rows_inside_the_session_as_running(tmp_path):
     text = module.markdown("demo", [], sessions, [w.session_id for w in windows])
     assert "| 2025-10-06 | - |" in text
     assert "| 2025-10-07 | bot not running |" in text
+
+
+def _write_hold_the_month_journals(tmp_path):
+    """SNDK bought in two fills on 2025-10-08 and still held on 2025-10-10, KO bought and
+    sold on the 8th: only SNDK is an open lot."""
+    day8, day10 = 1_759_930_260 * NS, 1_760_103_000 * NS  # 2025-10-08 09:31, 10-10 09:30 ET
+    log = EventLog(tmp_path / "SNDK-1.jsonl", clock=lambda: day10)
+    log.write("start", event_ns=1)
+    for execution_id, quantity, price, stamp in (
+        ("b1", "3", "60", day8),
+        ("b2", "1", "64", day8 + 5 * NS),
+        ("b2", "1", "64", day8 + 5 * NS),  # journaled twice after a restart: counted once
+    ):
+        log.write(
+            "fill",
+            event_ns=stamp,
+            execution={
+                "execution_id": execution_id,
+                "signed_quantity": quantity,
+                "price": price,
+                "timestamp_ns": stamp,
+            },
+        )
+    log.write("equity", event_ns=day10, equity="1000", cash="750", position="4")  # mark 62.50
+    log.close()
+    log = EventLog(tmp_path / "KO-1.jsonl", clock=lambda: day10)
+    log.write("start", event_ns=1)
+    for execution_id, quantity, stamp in (("k1", "2", day8), ("k2", "-2", day8 + 60 * NS)):
+        log.write(
+            "fill",
+            event_ns=stamp,
+            execution={
+                "execution_id": execution_id,
+                "signed_quantity": quantity,
+                "price": "50",
+                "timestamp_ns": stamp,
+            },
+        )
+    log.close()
+
+
+def test_open_lots_show_held_positions_with_unrealised_pnl(tmp_path):
+    """The momentum run bought ten stocks on 2026-12-09 and held them for the month, yet its
+    forward record showed zero activity because only completed round trips were listed."""
+    _write_hold_the_month_journals(tmp_path)
+    module = _module()
+    lots = module.load_open_lots(tmp_path)
+    assert [lot["symbol"] for lot in lots] == ["SNDK"]
+    lot = lots[0]
+    assert (lot["entered"], lot["quantity"], lot["entry_price"]) == ("2025-10-08", 4, 61)
+    assert lot["mark"] == 62.5 and lot["marked"] == "2025-10-10"
+    assert lot["pnl"] == 6 and round(lot["pct"], 4) == round(1.5 / 61 * 100, 4)
+
+
+def test_report_and_markdown_list_open_lots_percent_first(tmp_path):
+    _write_hold_the_month_journals(tmp_path)
+    module = _module()
+    lots = module.load_open_lots(tmp_path)
+    market = ["2025-10-08", "2025-10-09", "2025-10-10"]
+    text = module.report([], lots)
+    assert "no completed trades yet" in text
+    assert "SNDK" in text and "+2.46%" in text and "+6.00" in text
+    sessions = module.load_sessions(tmp_path)
+    markdown = module.markdown("demo", [], sessions, market, lots)
+    assert (
+        "| Symbol | Entered | Sessions | Quantity | Entry | Last | Unrealised % | Unrealised $ |"
+        in (markdown)
+    )
+    assert "| SNDK | 2025-10-08 | 3 | 4 | 61.00 | 62.50 | +2.46% | +6.00 |" in markdown
+    assert "Unrealised +2.46% (+6.00) on 244.00; marks from each stock's newest" in markdown
+    assert "latest 2025-10-10." in markdown
+    assert "KO" not in markdown.split("Open positions")[1]  # closed lots are not open
+    # The session table says what was bought even though nothing has closed.
+    assert "| 2025-10-08 | - | SNDK | 61.00 | - | open | |" in markdown
+
+
+def test_an_open_lot_without_a_mark_still_lists_its_cost(tmp_path):
+    log = EventLog(tmp_path / "AMD-1.jsonl")
+    log.write("start", event_ns=1)
+    stamp = 1_759_930_260 * NS
+    log.write(
+        "fill",
+        event_ns=stamp,
+        execution={
+            "execution_id": "a1",
+            "signed_quantity": "2",
+            "price": "100",
+            "timestamp_ns": stamp,
+        },
+    )
+    log.close()
+    module = _module()
+    lots = module.load_open_lots(tmp_path)
+    assert lots[0]["mark"] is None and lots[0]["pct"] is None
+    text = module.report([], lots)
+    assert "AMD" in text and "no mark yet" in text

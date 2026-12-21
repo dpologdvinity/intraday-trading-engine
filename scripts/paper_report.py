@@ -80,18 +80,106 @@ def load_sessions(log_dir, windows=()):
     return sessions
 
 
+def load_open_lots(log_dir):
+    """Positions still held, rebuilt from the journals' fills and latest equity rows.
+
+    A hold-the-month run has no completed trade for weeks, so the trade list alone reads as
+    "no activity". Per stock this walks every fill once (duplicates from restarts are
+    dropped by execution id) in time order: the open lot starts when the held quantity
+    last rose from zero, its entry price is the average buy price since then, and its mark
+    comes from the stock's newest equity row, (equity - cash) / position. After a split
+    the equity row's quantity is the broker's, so cost is spread over that quantity.
+    """
+    fills, marks, seen = defaultdict(list), {}, set()
+    for path in sorted(Path(log_dir).glob("*.jsonl")):
+        symbol = path.name.split("-")[0]
+        for row in iter_log(path):
+            if row.get("event") == "fill":
+                execution = row["execution"]
+                if execution["execution_id"] not in seen:
+                    seen.add(execution["execution_id"])
+                    fills[symbol].append(
+                        (
+                            execution["timestamp_ns"],
+                            Decimal(str(execution["signed_quantity"])),
+                            Decimal(str(execution["price"])),
+                        )
+                    )
+            elif row.get("event") == "equity" and Decimal(str(row["position"])) > 0:
+                if symbol not in marks or row["wall_ns"] >= marks[symbol][0]:
+                    equity, cash, position = (
+                        Decimal(str(row[k])) for k in ("equity", "cash", "position")
+                    )
+                    marks[symbol] = (row["wall_ns"], position, (equity - cash) / position)
+    lots = []
+    for symbol, rows in sorted(fills.items()):
+        held, cost, entered_ns, last_ns = Decimal(0), Decimal(0), 0, 0
+        for stamp, quantity, price in sorted(rows):
+            if quantity > 0:
+                if held == 0:
+                    cost, entered_ns = Decimal(0), stamp
+                cost += quantity * price
+                held += quantity
+            elif held > 0:
+                cost -= cost * (-quantity) / held  # a sale removes its share of the cost
+                held += quantity
+            last_ns = stamp
+        if held <= 0:
+            continue
+        mark_ns, mark_quantity, mark = marks.get(symbol, (0, None, None))
+        if mark is not None and mark_ns >= last_ns:  # an equity row newer than the last fill
+            held = mark_quantity
+        else:
+            mark = None
+        entry = cost / held
+        lots.append(
+            {
+                "symbol": symbol,
+                "entered": exit_day(entered_ns),
+                "quantity": held,
+                "entry_price": entry,
+                "mark": mark,
+                "marked": exit_day(mark_ns) if mark is not None else None,
+                "pnl": held * (mark - entry) if mark is not None else None,
+                "pct": float((mark / entry - 1) * 100) if mark is not None else None,
+            }
+        )
+    return lots
+
+
+def _quantity(value):
+    return f"{value.normalize():f}"
+
+
+def _lot_line(lot, sessions=None):
+    """One open lot as a text line (percent first); a lot with no mark says so."""
+    prefix = f"{lot['symbol']:<7}"
+    prefix += f" {lot['entered']}" + (f" {sessions:>4}" if sessions is not None else "")
+    text = f"{prefix} {_quantity(lot['quantity']):>12} {lot['entry_price']:>9.2f}"
+    if lot["mark"] is None:
+        return f"{text}  no mark yet"
+    return f"{text} {lot['mark']:>9.2f} {lot['pct']:>+8.2f}% {lot['pnl']:>+9.2f}"
+
+
+def _sessions_in_position(lot, days, last_day):
+    """Market sessions from the entry day through the run's newest journal day."""
+    return sum(lot["entered"] <= d <= last_day for d in days)
+
+
 def _average(fills, sign):
     rows = [(q, p) for q, p in fills if q * sign > 0]
     quantity = sum((abs(q) for q, _ in rows), Decimal(0))
     return sum((abs(q) * p for q, p in rows), Decimal(0)) / quantity if quantity else None
 
 
-def markdown(run, trades, sessions, market_days=()):
+def markdown(run, trades, sessions, market_days=(), open_lots=()):
     """Daily forward record: picks, average fill prices and results per session.
 
     Market days (session dates, YYYY-MM-DD) from the run's first journal day through
     its last one that are missing from `sessions` (no journal row during the session,
-    see `load_sessions`) are listed as "bot not running".
+    see `load_sessions`) are listed as "bot not running". Stocks bought and not yet sold
+    are listed as "open" on their buy day and, with `open_lots` (see `load_open_lots`),
+    in an "Open positions" table with unrealised results.
     """
     by_day = defaultdict(list)
     for t in trades:
@@ -117,12 +205,19 @@ def markdown(run, trades, sessions, market_days=()):
         session = sessions.get(day, {"picks": None, "fills": {}})
         picks = ", ".join(session["picks"]) if session["picks"] is not None else "-"
         rows = sorted(by_day.get(day, []), key=lambda t: t["symbol"])
-        if not rows:
+        closed = {t["symbol"] for t in rows}
+        held = [  # bought (net) on this day and not completed in it: still open
+            symbol
+            for symbol, fills in sorted(session["fills"].items())
+            if symbol not in closed and sum(q for q, _ in fills) > 0
+        ]
+        if not rows and not held:
             lines.append(f"| {day} | {picks or 'none'} | - | | | | |")
             continue
-        net = sum(t["pnl"] for t in rows)
-        total += net
-        days.append((day, net, sum(t["notional"] for t in rows)))
+        if rows:
+            net = sum(t["pnl"] for t in rows)
+            total += net
+            days.append((day, net, sum(t["notional"] for t in rows)))
         for t in rows:
             fills = session["fills"].get(t["symbol"], [])
             bought, sold = _average(fills, 1), _average(fills, -1)
@@ -131,6 +226,9 @@ def markdown(run, trades, sessions, market_days=()):
                 f"{f'{bought:.2f}' if bought else '-'} | {f'{sold:.2f}' if sold else '-'} | "
                 f"{t['pnl']:+.2f} | {t['pnl'] / t['notional'] * 10_000:+.0f} |"
             )
+        for symbol in held:
+            bought = _average(session["fills"][symbol], 1)
+            lines.append(f"| {day} | {picks} | {symbol} | {bought:.2f} | - | open | |")
     lines += [
         "",
         "| Session | Net $ | Return on invested | Cumulative $ |",
@@ -141,14 +239,60 @@ def markdown(run, trades, sessions, market_days=()):
         running += net
         lines.append(f"| {day} | {net:+.2f} | {net / notional * 100:+.2f}% | {running:+.2f} |")
     lines += ["", f"Total {total:+.2f} over {len(trades)} trades on {len(days)} sessions.", ""]
+    if open_lots:
+        calendar = list(market_days) or [d for d in sorted(sessions) if _weekday(d)]
+        last_day = max(sessions, default="")
+        lines += [
+            "## Open positions",
+            "",
+            "| Symbol | Entered | Sessions | Quantity | Entry | Last | Unrealised % | Unrealised $ |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for lot in open_lots:
+            count = _sessions_in_position(lot, calendar, last_day)
+            last = f"{lot['mark']:.2f}" if lot["mark"] is not None else "-"
+            pct = f"{lot['pct']:+.2f}%" if lot["mark"] is not None else "-"
+            usd = f"{lot['pnl']:+.2f}" if lot["mark"] is not None else "-"
+            lines.append(
+                f"| {lot['symbol']} | {lot['entered']} | {count} | {_quantity(lot['quantity'])} | "
+                f"{lot['entry_price']:.2f} | {last} | {pct} | {usd} |"
+            )
+        marked = [lot for lot in open_lots if lot["mark"] is not None]
+        if marked:
+            cost = sum(lot["quantity"] * lot["entry_price"] for lot in marked)
+            pnl = sum(lot["pnl"] for lot in marked)
+            as_of = max(lot["marked"] for lot in marked)
+            lines += [
+                "",
+                (
+                    f"Unrealised {float(pnl / cost) * 100:+.2f}% ({pnl:+.2f}) on {cost:.2f}; "
+                    f"marks from each stock's newest equity row, latest {as_of}."
+                ),
+                "",
+            ]
     return "\n".join(lines)
+
+
+def _weekday(day):
+    return datetime.fromisoformat(day).weekday() < 5
 
 
 def exit_day(ns):
     return datetime.fromtimestamp(ns / 1e9, UTC).astimezone(NEW_YORK).date().isoformat()
 
 
-def report(trades):
+def report(trades, open_lots=()):
+    """Completed trades per stock and exit day, then the positions still held."""
+    text = _closed_report(trades)
+    if not open_lots:
+        return text
+    lines = [text, "", "open positions (unrealised, last equity row)"]
+    lines.append("stock    entered         quantity     entry      last  unreal %  unreal $")
+    lines += [_lot_line(lot) for lot in open_lots]
+    return "\n".join(lines)
+
+
+def _closed_report(trades):
     if not trades:
         return "no completed trades yet"
     lines = ["stock   trades   net $    mean bp/trade   winners"]
@@ -184,7 +328,8 @@ def main():
     parser.add_argument("--markdown", type=Path, help="also write a daily forward record here")
     args = parser.parse_args()
     trades = load_trades(args.logs / args.run)
-    print(report(trades))
+    open_lots = load_open_lots(args.logs / args.run)
+    print(report(trades, open_lots))
     if args.markdown:
         try:
             from hft.runtime import fetch_calendar
@@ -195,7 +340,7 @@ def main():
             windows = []
         sessions = load_sessions(args.logs / args.run, windows)
         market_days = [w.session_id for w in windows]
-        text = markdown(args.run, trades, sessions, market_days)
+        text = markdown(args.run, trades, sessions, market_days, open_lots)
         args.markdown.write_text(text)
 
 
