@@ -256,22 +256,28 @@ def test_ledger_row_handles_a_variant_with_no_trades(tmp_path, patched):
     assert "| 0 | +0.0 bp/trade |" in ledger_row(spec, summary, 1, date(2026, 12, 21))
 
 
-def test_development_view_links_only_development_years(tmp_path):
-    root = tmp_path / "ml"
-    for symbol in ("AAA", "SPY"):
-        folder = root / "1Day" / symbol
-        folder.mkdir(parents=True)
-        for year in (2021, 2022, 2023, 2025):
-            (folder / f"{year}.parquet").write_bytes(b"x")
-            (folder / f"{year}.json").write_text("{}")
-    view = sleeve_search.development_view(root, ["AAA", "MISSING"], tmp_path / "view")
-    assert sorted(p.name for p in (view / "1Day" / "AAA").iterdir()) == [
-        "2021.parquet",
-        "2022.parquet",
-    ]
-    assert (view / "1Day" / "SPY" / "2022.parquet").is_symlink()
-    assert not (view / "1Day" / "MISSING").exists()
-    assert not (view / "1Day" / "QQQ").exists()  # absent in the store, so absent here
+def test_load_development_caps_the_year_for_the_feature_frame(tmp_path, monkeypatch):
+    seen: dict = {}
+    frame = sleeve_search.DailyFrame(
+        np.array(["2022-01-03", "2022-01-04"], "datetime64[D]"),
+        np.array(["AAA"]),
+        np.zeros((2, 1, 3)),
+        np.zeros((2, 1)),
+        np.ones((2, 1), bool),
+    )
+    bars = type("B", (), {"symbols": ("AAA",), "dates": np.array(["2022-01-04"])})()
+    monkeypatch.setattr(sleeve_search, "load_bars", lambda root, symbols, split: bars)
+
+    def fake_frame(root, symbols, **kwargs):
+        seen.update(kwargs)
+        return frame
+
+    monkeypatch.setattr(sleeve_search, "daily_frame", fake_frame)
+    monkeypatch.setattr(sleeve_search, "universe_half_spreads", lambda names: np.ones(len(names)))
+    _, loaded, spreads = sleeve_search.load_development(tmp_path, ["AAA"])
+    assert seen == {"until_year": 2022}
+    assert [str(d) for d in loaded.dates] == ["2022-01-04"]  # cut to the bars' calendar
+    assert loaded.x.shape == (1, 1, 3) and spreads.shape == (1,)
 
 
 def _script():

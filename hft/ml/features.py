@@ -47,9 +47,12 @@ def _day(ns):
     return np.datetime64(datetime.fromtimestamp(ns / 1e9, UTC).astimezone(NEW_YORK).date(), "D")
 
 
-def _aligned(root, symbol, index):
-    """o, h, l, c, v on the common calendar, NaN where the symbol has no bar."""
-    table = read_bars(root, "1Day", symbol)
+def _aligned(root, symbol, index, until_year=None):
+    """o, h, l, c, v on the common calendar, NaN where the symbol has no bar.
+
+    `until_year` limits the year files that are opened (see `read_bars`).
+    """
+    table = read_bars(root, "1Day", symbol, until_year)
     out = np.full((5, len(index)), np.nan)
     if len(table):
         days = np.array([_day(t) for t in table.column("t").to_numpy()])
@@ -79,8 +82,12 @@ def _rolling(values, window, func):
     return out
 
 
-def daily_frame(root, symbols, first_dates=None, live=None) -> DailyFrame:
+def daily_frame(root, symbols, first_dates=None, live=None, until_year=None) -> DailyFrame:
     """Daily features, labels and validity on the common calendar.
+
+    `until_year` (default None: every stored year) opens only `1Day/<symbol>/<year>.parquet`
+    files up to that year, so development code can build features without ever reading
+    the reserved holdout and test years.
 
     `live=(day, {symbol: open})` appends a row for a session still in progress, built
     from bars up to the previous session plus today's opening prices, exactly as the
@@ -94,11 +101,11 @@ def daily_frame(root, symbols, first_dates=None, live=None) -> DailyFrame:
     names = list(dict.fromkeys([*symbols, "SPY", "QQQ"]))
     days = set()
     for name in names:
-        days |= {_day(t) for t in read_bars(root, "1Day", name).column("t").to_numpy()}
+        days |= {_day(t) for t in read_bars(root, "1Day", name, until_year).column("t").to_numpy()}
     if live is not None:
         days.add(np.datetime64(live[0], "D"))
     index = np.array(sorted(days), dtype="datetime64[D]")
-    bars = {name: _aligned(root, name, index) for name in names}
+    bars = {name: _aligned(root, name, index, until_year) for name in names}
     if live is not None:
         if index[-1] != np.datetime64(live[0], "D"):
             raise ValueError("the live day must follow every stored bar")

@@ -198,8 +198,17 @@ def load_calendar(root):
     return [SessionWindow(r["session_id"], r["open_ns"], r["close_ns"]) for r in rows]
 
 
-def read_bars(root, timeframe, symbol) -> pa.Table:
+def read_bars(root, timeframe, symbol, until_year: int | None = None) -> pa.Table:
+    """All stored bars of `symbol`, sorted by time.
+
+    With `until_year`, only `<YEAR>.parquet` files for that year or earlier are opened
+    (files not named after a year are ignored), so later, reserved years are never read.
+    """
     files = sorted((Path(root) / timeframe / symbol).glob("*.parquet"))
+    if until_year is not None:
+        files = [
+            f for f in files if f.stem.isdigit() and len(f.stem) == 4 and int(f.stem) <= until_year
+        ]
     if not files:
         return SCHEMA.empty_table()
     table = pa.concat_tables([pq.read_table(f, schema=SCHEMA) for f in files])

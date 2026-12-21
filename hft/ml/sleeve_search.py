@@ -17,13 +17,11 @@ Each spec also appends one row to the idea ledger (`hft.ideas.harness.LEDGER_COL
 Every spec in one grid run counts as a trial for the deflated Sharpe, on top of the
 ledger's earlier rows and the 124 variants tried before it (`ledger_trials`).
 
-Development data only. `daily_frame` reads every stored year, including the reserved
-test years, so it is run on `development_view`: a temporary directory of symlinks to the
-year files up to 2022. Holdout and test prices are never opened.
+Development data only: bars and features are read with a year cap of 2022 (`load_bars`
+and `daily_frame(until_year=2022)`), so holdout and test year files are never opened.
 """
 
 import json
-import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from datetime import UTC, date, datetime
@@ -87,36 +85,15 @@ def universe_half_spreads(symbols: Sequence[str]) -> np.ndarray:
     return np.array([spreads[name] for name in symbols], float)
 
 
-def development_view(root: Path, symbols: Sequence[str], view: Path) -> Path:
-    """Symlink the development-year bar files of `symbols` (plus SPY, QQQ) into `view`.
-
-    Result layout `view/1Day/<symbol>/<year>.parquet`, years through the development
-    split's last year only, so a reader that globs the folder cannot see later years.
-    Returns `view`. Symbols without a folder are skipped (the reader treats them as empty).
-    """
-    last_year = SPLITS["development"][1]
-    for name in dict.fromkeys([*symbols, "SPY", "QQQ"]):
-        source = Path(root) / "1Day" / name
-        if not source.is_dir():
-            continue
-        target = view / "1Day" / name
-        target.mkdir(parents=True, exist_ok=True)
-        for path in source.glob("*.parquet"):
-            if len(path.stem) == 4 and path.stem.isdigit() and int(path.stem) <= last_year:
-                (target / path.name).symlink_to(path.resolve())
-    return view
-
-
 def load_development(root: Path, symbols: Sequence[str]):
     """Development bars, the matching feature frame and the half-spreads, aligned.
 
-    Returns `(bars, frame, half_spreads)`. The frame is computed on the symlinked
-    development view and cut to the bars' calendar (it also includes SPY/QQQ-only days).
+    Returns `(bars, frame, half_spreads)`. Both readers open only year files through the
+    development split's last year. The frame is cut to the bars' calendar (it also
+    includes SPY/QQQ-only days).
     """
     bars = load_bars(root, symbols, "development")
-    with tempfile.TemporaryDirectory(prefix="hft-dev-view-") as tmp:
-        view = development_view(root, bars.symbols, Path(tmp))
-        frame = daily_frame(view, list(bars.symbols))
+    frame = daily_frame(root, list(bars.symbols), until_year=SPLITS["development"][1])
     keep = np.isin(frame.dates, np.asarray(bars.dates).astype("datetime64[D]"))
     frame = DailyFrame(
         frame.dates[keep], frame.symbols, frame.x[keep], frame.label[keep], frame.valid[keep]
