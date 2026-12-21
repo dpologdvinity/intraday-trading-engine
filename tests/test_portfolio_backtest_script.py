@@ -42,10 +42,11 @@ def _patch(module, monkeypatch, requested: list[str]) -> None:
     """Replace data access with synthetic bars and record every split asked for."""
 
     def fake_load(root, symbols, split):
+        # Like `hft.ideas.harness.load_bars`: all history through the split's last year.
         requested.append(split)
         if split == "development":
             return _synthetic_bars("2016-01-04", "2023-01-01")
-        return _synthetic_bars("2023-01-02", "2025-01-01", seed=4)
+        return _synthetic_bars("2016-01-04", "2025-01-01")
 
     monkeypatch.setattr(module, "load_bars", fake_load)
     monkeypatch.setattr(module, "universe_symbols", lambda: [f"S{i}" for i in range(SYMBOLS)])
@@ -104,7 +105,7 @@ def test_cli_holdout_flag_is_the_only_way_to_request_holdout_bars(monkeypatch, t
     monkeypatch.setattr(module, "simulate", recording_simulate)
     out = tmp_path / "h.md"
     assert module.main(["--root", str(tmp_path), "--out", str(out), "--holdout"]) == 0
-    assert requested == ["development", "holdout"]
+    assert requested == ["holdout"]  # one load: history through 2024, warmup included
     assert "holdout is spent" in capsys.readouterr().err
     one_x = results[0]
     assert one_x.dates[0] == "2016-01-04" and one_x.dates[-1] >= "2024-12-01"
@@ -120,15 +121,28 @@ def test_cli_holdout_flag_is_the_only_way_to_request_holdout_bars(monkeypatch, t
     assert "Total return 2023-2024" in text
 
 
-def test_concat_refuses_overlapping_or_reversed_dates():
+def test_cli_without_data_exits_with_one_line_error(tmp_path, capsys):
+    module = _module()  # real load_bars on an empty root
+    out = tmp_path / "x.md"
+    with pytest.raises(SystemExit) as exit_info:
+        module.main(["--root", str(tmp_path / "empty"), "--out", str(out)])
+    assert exit_info.value.code != 0
+    message = str(exit_info.value.code) + capsys.readouterr().err
+    assert message.count("\n") <= 1 and "error:" in message and "1Day" in message
+    assert not out.exists()
+
+
+def test_cli_trials_count_the_idea_ledger_plus_the_sleeves(monkeypatch, tmp_path):
     module = _module()
-    early = _synthetic_bars("2016-01-04", "2017-01-01")
-    late = _synthetic_bars("2017-01-02", "2018-01-01")
-    assert len(module._concat(early, late).dates) == len(early.dates) + len(late.dates)
-    with pytest.raises(ValueError, match="strictly increase"):
-        module._concat(late, early)
-    with pytest.raises(ValueError, match="strictly increase"):
-        module._concat(early, early)
+    _patch(module, monkeypatch, [])
+    ledger = tmp_path / "ledger.md"
+    ledger.write_text(
+        "| 2026-12-21 | a | momentum | - | 21 | 5 | +1.0 | x | 0.5 | 1 | 1 | 1 | 1 | fail |\n"
+        "| 2026-12-22 | b | momentum | - | 21 | 5 | +1.0 | x | 0.5 | 1 | 1 | 1 | 1 | fail |\n"
+    )
+    out = tmp_path / "r.md"
+    assert module.main(["--out", str(out), "--ledger", str(ledger)]) == 0
+    assert "counts 127 trials" in out.read_text()  # 124 prior + 2 ledger rows + 1 sleeve
 
 
 def test_cli_refuses_the_test_split(monkeypatch, tmp_path, capsys):
@@ -155,6 +169,9 @@ def test_render_leads_with_percent_and_pass_line():
     assert "reference, not a gate" in text
     assert "+40.0%" in text and "+9.0%" in text  # holding and fallback-alone references
     assert "cost-free" in text and "same decisions" in text and "plan 2" in text
+    assert "experiment 19" in text and "not fresh" in text  # momentum's holdout was seen
+    assert "half-cent" in text and "PBO" in text and "shadow" in text
+    assert "last 12 allocation rows" in text and "final allocator weights" not in text
     assert "/home/" not in text
 
 

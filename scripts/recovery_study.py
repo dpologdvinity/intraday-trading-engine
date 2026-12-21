@@ -222,8 +222,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """Run the study on the development years, write the results, print the limits."""
-    args = build_parser().parse_args(argv)
-    bars = load_bars(args.root, universe_symbols(), "development")
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        bars = load_bars(args.root, universe_symbols(), "development")
+    except FileNotFoundError as error:
+        parser.exit(2, f"error: {error}\n")
     curves = build_curves(bars, universe_half_spreads(list(bars.symbols)))
     tables = {name: recovery_table(curve, DEPTHS, HORIZONS) for name, curve in curves.items()}
     args.out.write_text(render_report(bars, curves, tables))

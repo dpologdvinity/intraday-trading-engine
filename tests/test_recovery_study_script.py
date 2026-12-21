@@ -139,3 +139,14 @@ def test_main_writes_three_tables_and_limits(tmp_path, monkeypatch, capsys):
     assert "daily 2% halt and the intraday 5% latch are unchanged" in text
     assert "/home/" not in text
     assert "limit" in capsys.readouterr().out
+
+
+def test_main_without_data_exits_with_one_line_error(tmp_path, capsys):
+    module = _module()
+    out = tmp_path / "r.md"
+    with pytest.raises(SystemExit) as exit_info:
+        module.main(["--root", str(tmp_path / "empty"), "--out", str(out)])
+    assert exit_info.value.code != 0
+    message = str(exit_info.value.code) + capsys.readouterr().err
+    assert "error:" in message and "1Day" in message
+    assert not out.exists()

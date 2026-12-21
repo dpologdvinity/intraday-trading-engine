@@ -3,10 +3,12 @@
 Runs the momentum sleeve and the trend-filtered fallback through the nested walk-forward
 backtester (`hft.portfolio.backtest`) at 1x and 3x costs and writes the markdown report.
 By default only the development years (2016-2022) are loaded: the report covers the
-calendar months of 2021-2022 and the 2022 stress year. `--holdout` additionally loads
-2023-2024 and reports the criteria over those two years; it spends the holdout for the
-frozen sleeve set, so it is not run until the sleeve set is frozen. The reserved test
-years are refused.
+calendar months of 2021-2022 and the 2022 stress year. `--holdout` loads history through
+2024 instead (the development years stay as warmup) and reports the criteria over
+2023-2024; it spends the holdout for the frozen sleeve set, so it is not run until the
+sleeve set is frozen. The reserved test years are refused. The deflated Sharpe counts
+every idea in docs/research/idea-ledger.md (with its 124 prior variants) plus the
+sleeves.
 
     .venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development \\
         --out docs/portfolio-backtest-results.md
@@ -18,12 +20,10 @@ import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-import numpy as np
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from hft.ideas.harness import load_bars
+from hft.ideas.harness import ledger_trials, load_bars
 from hft.ideas.signals import Bars
 from hft.ml.universe import UNIVERSE
 from hft.portfolio.backtest import (
@@ -41,6 +41,7 @@ ALLOCATION_ROWS = 12  # most recent allocator decisions shown in the report
 STRESS_YEAR = 2022
 DEVELOPMENT_YEARS = (2021, 2022)  # calendar months counted in the development dry run
 HOLDOUT_YEARS = (2023, 2024)
+LEDGER = ROOT / "docs" / "research" / "idea-ledger.md"
 
 
 @dataclass(frozen=True)
@@ -69,33 +70,14 @@ def universe_half_spreads(symbols: list[str]) -> dict[str, float]:
     return {name: float(spreads[name]) for name in symbols}
 
 
-def _concat(first: Bars, second: Bars) -> Bars:
-    """`second` appended below `first`; both must hold the same symbols in the same order."""
-    if first.symbols != second.symbols:
-        raise ValueError("the two bar sets cover different symbols")
-    if len(first.dates) and len(second.dates) and str(first.dates[-1]) >= str(second.dates[0]):
-        raise ValueError("bar sets overlap or are out of order; dates must strictly increase")
-    return Bars(
-        np.concatenate([first.dates, second.dates]),
-        np.concatenate([first.opens, second.opens]),
-        np.concatenate([first.highs, second.highs]),
-        np.concatenate([first.lows, second.lows]),
-        np.concatenate([first.closes, second.closes]),
-        np.concatenate([first.volumes, second.volumes]),
-        first.symbols,
-    )
-
-
 def load_run_bars(root: Path, symbols: list[str], holdout: bool) -> Bars:
-    """Development bars (2016-2022); with `holdout` also the holdout years (to 2024).
+    """Development bars (2016-2022), or with `holdout` all bars through 2024.
 
-    The nested backtest needs the development years as history either way, and the
+    `load_bars` keeps every year from the start through the end of the requested split,
+    so the holdout run has the development years as history in one load, and the
     holdout is requested only when the flag asks for it.
     """
-    bars = load_bars(root, symbols, "development")
-    if holdout:
-        bars = _concat(bars, load_bars(root, symbols, "holdout"))
-    return bars
+    return load_bars(root, symbols, "holdout" if holdout else "development")
 
 
 def _pct(value: float) -> str:
@@ -139,7 +121,7 @@ def render(
             f"and a ${scope.budget:,.0f} budget (returns are budget-independent with "
             f"fractional shares). The criteria are measured over {first}-{last}, with "
             f"{scope.stress_year} as the stress year, and the deflated Sharpe counts "
-            f"{scope.trials} trials. The final allocator weights are shown below."
+            f"{scope.trials} trials. The last {ALLOCATION_ROWS} allocation rows are shown below."
         ),
         "",
         "```bash",
@@ -225,11 +207,35 @@ def render(
             else "Development years only: the holdout run is deferred to plan 2, after the "
             "sleeve set is frozen."
         ),
+        (
+            "- The 2023-2024 holdout is not fresh for the momentum sleeve: the same 12-1 "
+            "momentum rule was already evaluated on those years in experiment 19 "
+            "([longer-horizons results](longer-horizons-results.md)). The plan 2 holdout "
+            "run is a fresh test only for the fallback and the allocator. The sleeve's "
+            "claimed edge comes from that study's development years only."
+        ),
+        (
+            "- The momentum sleeve's edge claim failed its own confidence interval in that "
+            "study; this run measures it, it does not confirm it."
+        ),
+        (
+            "- Costs use split- and dividend-adjusted prices, so the half-cent spread floor is "
+            "too high for names that later split (NVDA early in 2016 pays over 60 bp per side "
+            "instead of about 1.6 bp), and the edge gate blocks NVDA from January 2016 to "
+            "May 2017 and on one day in December 2018. The bias is pessimistic; the floor moves to unadjusted prices in a "
+            "repository-wide follow-up."
+        ),
         "- The allocator here sees only backtest returns, never paper results.",
         (
-            "- The momentum sleeve's edge claim failed its own confidence interval "
-            "([longer-horizons results](longer-horizons-results.md)); this run measures it, "
-            "it does not confirm it."
+            "- A sleeve with no probability of backtest overfitting (PBO) estimate counts as "
+            "passing the PBO test. Plan 3 must require a PBO estimate before a sleeve gets "
+            "paper funding."
+        ),
+        (
+            "- The defund rule reduces to a negative 40-session paper mean, and a sleeve at "
+            "weight 0 builds no paper record, so a defunded sleeve can never recover. Plan 3 "
+            "adds shadow tracking, which evaluates defunded sleeves on paper prices without "
+            "capital, before paper evidence is wired into the allocator."
         ),
         "",
     ]
@@ -244,17 +250,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--holdout",
         action="store_true",
-        help="also load 2023-2024 and report over them; spends the holdout",
+        help="load history through 2024 and report over 2023-2024; spends the holdout",
     )
     parser.add_argument("--out", type=Path, default=ROOT / "docs" / "portfolio-backtest-results.md")
+    parser.add_argument(
+        "--ledger", type=Path, default=LEDGER, help="idea ledger whose rows count as trials"
+    )
     return parser
 
 
-def run(bars: Bars, half_spreads: dict[str, float], holdout: bool) -> tuple[str, dict, dict]:
-    """Simulate at 1x and 3x costs; return the markdown and both reports."""
+def run(
+    bars: Bars, half_spreads: dict[str, float], holdout: bool, ledger: Path = LEDGER
+) -> tuple[str, dict, dict]:
+    """Simulate at 1x and 3x costs; return the markdown and both reports.
+
+    The deflated Sharpe counts every trial in `ledger` (prior variants plus ledger rows)
+    plus one per sleeve in this run.
+    """
     config = BacktestConfig()
     sleeves = [MomentumSleeve(top=10)]
-    trials = config.allocator.trials_prior + len(sleeves)
+    trials = ledger_trials(ledger) + len(sleeves)
     years = HOLDOUT_YEARS if holdout else DEVELOPMENT_YEARS
     results: list[BacktestResult] = []
     for multiple in (1.0, 3.0):
@@ -293,8 +308,13 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
     symbols = universe_symbols()
-    bars = load_run_bars(args.root, symbols, args.holdout)
-    text, report_1x, report_3x = run(bars, universe_half_spreads(list(bars.symbols)), args.holdout)
+    try:
+        bars = load_run_bars(args.root, symbols, args.holdout)
+    except FileNotFoundError as error:
+        parser.exit(2, f"error: {error}\n")
+    text, report_1x, report_3x = run(
+        bars, universe_half_spreads(list(bars.symbols)), args.holdout, args.ledger
+    )
     args.out.write_text(text)
     for label, report in (("1x", report_1x), ("3x", report_3x)):
         print(
