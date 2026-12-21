@@ -130,3 +130,7 @@ In the last 12 allocation rows the allocator gives the series sleeve its 5% prob
 ## Decision
 
 Nothing is frozen and the holdout (2023-2024) is not run for these sleeves. The result goes to the [idea ledger](research/idea-ledger.md) as 36 sleeve rows. Under the registered freeze rule the frozen set is empty, so the one-time holdout run (Task 7) has no sleeves to run.
+
+## Holdout
+
+The 2023-2024 holdout was not spent. The frozen set is empty, so `scripts/sleeve_holdout.py` printed "frozen set is empty; nothing to run", exited 0 and wrote no `holdout.json`. The script is ready for a future grid that freezes a variant. It refuses to run unless the pre-registration is committed and unmodified, the holdout has not been spent, the grid PBO is below 0.5 and every frozen fold file matches its recorded hash. It then refits each frozen variant on 2016-2022 (minus the 21-session embargo), scores 2023-2024 once at 1x and 3x costs and writes `holdout.json` last. `run_grid` also now enforces the registered PBO rule itself: a PBO of 0.5 or higher, or no estimate, leaves the frozen set empty and sets `frozen_blocked_by_pbo`. This grid's PBO was 0.34, so the rule did not change its outcome. Momentum's 2023-2024 holdout was already observed in experiment 19, so any portfolio holdout that includes it is not fresh for that sleeve.

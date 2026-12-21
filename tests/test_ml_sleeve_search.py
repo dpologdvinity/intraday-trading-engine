@@ -322,6 +322,30 @@ def test_load_development_caps_the_year_for_the_feature_frame(tmp_path, monkeypa
     assert loaded.x.shape == (1, 1, 3) and spreads.shape == (1,)
 
 
+def test_load_development_holdout_split_caps_at_2024(tmp_path, monkeypatch):
+    seen: dict = {}
+    frame = sleeve_search.DailyFrame(
+        np.array(["2024-01-03"], "datetime64[D]"),
+        np.array(["AAA"]),
+        np.zeros((1, 1, 3)),
+        np.zeros((1, 1)),
+        np.ones((1, 1), bool),
+    )
+    bars = type("B", (), {"symbols": ("AAA",), "dates": np.array(["2024-01-03"])})()
+
+    def fake_bars(root, symbols, split):
+        seen["split"] = split
+        return bars
+
+    monkeypatch.setattr(sleeve_search, "load_bars", fake_bars)
+    monkeypatch.setattr(
+        sleeve_search, "daily_frame", lambda root, symbols, **kw: seen.update(kw) or frame
+    )
+    monkeypatch.setattr(sleeve_search, "universe_half_spreads", lambda names: np.ones(len(names)))
+    sleeve_search.load_development(tmp_path, ["AAA"], split="holdout")
+    assert seen == {"split": "holdout", "until_year": 2024}
+
+
 def _script():
     spec = importlib.util.spec_from_file_location("sleeve_search_cli", SCRIPT)
     module = importlib.util.module_from_spec(spec)

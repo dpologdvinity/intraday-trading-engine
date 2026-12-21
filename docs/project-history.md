@@ -214,3 +214,5 @@ is frozen; holdout run: Task 7, once, and only on a frozen set, so it has nothin
 now. Results in [docs/sleeve-search-results.md](sleeve-search-results.md). **Next.** Any
 further search needs its own pre-registration and counts the 36 new trials.
 
+
+2026-12-21 (same day): the one-time sleeve holdout script (`scripts/sleeve_holdout.py`) is built and guarded; on the real artifacts it found the frozen set empty and spent nothing, so the 2023-2024 holdout is still unread for these sleeves. `run_grid` now also withholds a freeze when the grid PBO is 0.5 or higher, as registered.

@@ -87,15 +87,16 @@ def universe_half_spreads(symbols: Sequence[str]) -> np.ndarray:
     return np.array([spreads[name] for name in symbols], float)
 
 
-def load_development(root: Path, symbols: Sequence[str]):
-    """Development bars, the matching feature frame and the half-spreads, aligned.
+def load_development(root: Path, symbols: Sequence[str], split: str = "development"):
+    """Bars, the matching feature frame and the half-spreads for `split`, aligned.
 
     Returns `(bars, frame, half_spreads)`. Both readers open only year files through the
-    development split's last year. The frame is cut to the bars' calendar (it also
-    includes SPY/QQQ-only days).
+    split's last year (development: 2022; holdout: 2024, with earlier years as warmup
+    history), so test-year files are never opened. The frame is cut to the bars' calendar
+    (it also includes SPY/QQQ-only days).
     """
-    bars = load_bars(root, symbols, "development")
-    frame = daily_frame(root, list(bars.symbols), until_year=SPLITS["development"][1])
+    bars = load_bars(root, symbols, split)
+    frame = daily_frame(root, list(bars.symbols), until_year=SPLITS[split][1])
     keep = np.isin(frame.dates, np.asarray(bars.dates).astype("datetime64[D]"))
     frame = DailyFrame(
         frame.dates[keep], frame.symbols, frame.x[keep], frame.label[keep], frame.valid[keep]
