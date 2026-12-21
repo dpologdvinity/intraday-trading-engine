@@ -6,9 +6,10 @@ no leverage. The sleeve decides after the close of row ``r`` and its orders fill
 fill row (estimated half-spread with the half-cent floor, plus slippage, times
 ``cost_multiple``). Non-exempt sleeves pass through ``edge_gate`` first, priced at the
 last known close. Both use the traded price (``bars.factors``, see
-``hft.ml.prices.traded_price``), so the gate's floor equals the fills' floor. The gate applies to entries only: a name already held in the
-sleeve's book is kept when the sleeve re-targets it, even if its claimed edge has fallen
-below ``k`` times the cost; only names not yet held must clear it.
+``hft.ml.prices.traded_price``), so the gate's floor equals the fills' floor. The gate
+applies to entries only: a name already held in the sleeve's book is kept when the sleeve
+re-targets it, even if its claimed edge has fallen below ``k`` times the cost; only names
+not yet held must clear it.
 
 Daily returns are open to open. Entry ``t`` of a daily series is the change of value
 from the open of row ``t - 1`` (after that open's trades) to the open of row ``t``

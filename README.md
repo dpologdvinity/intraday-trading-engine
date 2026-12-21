@@ -220,7 +220,9 @@ acquisition and recording, experiment freezing, training budgets, diagnostics,
 replay, dry runs, broker paper trading, graduation and live activation.
 
 **Idea harness.** Daily-bar long-only ideas are tried on development years with the
-shared cost model and logged in [docs/research/idea-ledger.md](docs/research/idea-ledger.md),
+shared cost model (each name's estimated half-spread, a half-cent floor and 1 bp
+slippage per side, with every per-share cost measured on the traded, unadjusted price
+rather than the split-adjusted one) and logged in [docs/research/idea-ledger.md](docs/research/idea-ledger.md),
 so the deflated Sharpe ratio counts every attempt. The test years are refused.
 
 ```bash
@@ -244,12 +246,14 @@ The development dry run (2016-2022 bars, criteria over 2021-2022) fails: +1.3% t
 **Sleeve search.** Cost-aware LightGBM sleeves trade the universe intraday or overnight,
 refit yearly and validated on 2019-2022 against holding the same names before costs. The
 pre-registered 36-variant development search finds no passing variant: all trail holding
-(best -1.41 bp/day overnight, -2.28 bp/day intraday), none is positive at 3x costs in
-every year, and the grid's PBO is 0.34. Nothing is frozen, so the holdout is not run
-([results](docs/sleeve-search-results.md)). `--series` adds a variant's out-of-sample
-returns to the portfolio dry run as a sleeve; that diagnostic is written to its own
-[results document](docs/portfolio-backtest-series-results.md) and also fails (+0.6% total
-at 1x costs over 2021-2022).
+(best -0.54 bp/day intraday, -2.22 bp/day overnight), none is positive at 3x costs in
+every year, and the grid's PBO is 0.71. Nothing is frozen, so the holdout is not run
+([results](docs/sleeve-search-results.md)). The first run priced per-share costs on
+split-adjusted prices (best -2.28 bp/day intraday, -1.41 bp/day overnight, PBO 0.34); the
+re-run on traded prices reaches the same conclusion. `--series` adds a variant's
+out-of-sample returns to the portfolio dry run as a sleeve; that diagnostic is written to
+its own [results document](docs/portfolio-backtest-series-results.md) and also fails
+(+1.4% total at 1x costs over 2021-2022).
 
 ```bash
 .venv/bin/python scripts/sleeve_search.py --root data/ml --out artifacts/sleeves --threads 4

@@ -273,11 +273,14 @@ def render(
             "study; this run measures it, it does not confirm it."
         ),
         (
-            "- Costs use split- and dividend-adjusted prices, so the half-cent spread floor is "
-            "too high for names that later split (NVDA early in 2016 pays over 60 bp per side "
-            "instead of about 1.6 bp), and the edge gate blocks NVDA from January 2016 to "
-            "May 2017 and on one day in December 2018. The bias is pessimistic; the floor moves "
-            "to unadjusted prices in a repository-wide follow-up."
+            "- Per-share costs use the traded price: the adjusted price times each session's "
+            "raw-to-adjusted close factor from the unadjusted bars in `1DayRaw`, so the "
+            "half-cent spread floor and the edge gate no longer inflate for names that later "
+            "split (NVDA early in 2016 pays about 1.6 bp per side, not over 60 bp). Gross "
+            "returns stay on adjusted prices. The earlier version of this document used "
+            "adjusted prices for the floor (issue #21); the "
+            "[corrected-cost pre-registration](specs/2026-12-22-corrected-costs-rerun-"
+            "preregistration.md) describes the change."
         ),
     ]
     if scope.series:

@@ -335,6 +335,7 @@ def test_append_ledger_row_writes_header_for_missing_or_empty_file(tmp_path):
     empty.write_text("\n")
     append_ledger_row(empty, "| row |")
     assert empty.read_text() == ledger_preamble() + ledger_header() + "| row |\n"
+    assert "traded (unadjusted) price" in ledger_preamble()
 
 
 def test_append_ledger_row_keeps_existing_text_and_adds_a_newline(tmp_path):

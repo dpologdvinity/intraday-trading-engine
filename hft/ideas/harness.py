@@ -345,10 +345,17 @@ SLEEVE_NOTE = (
     "validation year positive at 3x costs, DSR > 0.5), not the rule above."
 )
 
+COST_BASIS_NOTE = (
+    "Rows written before the traded-price cost floor (issue #21, corrected-cost re-run of "
+    "2026-12-22) priced the per-share cost on split- and dividend-adjusted prices, which "
+    "overstates it for names that later split; later rows price it on the traded "
+    "(unadjusted) price."
+)
+
 
 def ledger_preamble() -> str:
     """The note a fresh ledger starts with, newline-terminated, before the table header."""
-    return SLEEVE_NOTE + "\n\n"
+    return SLEEVE_NOTE + " " + COST_BASIS_NOTE + "\n\n"
 
 
 def append_ledger_row(path: Path, row: str) -> None:

@@ -1,25 +1,25 @@
 # Portfolio backtest: results
 
-This is the development dry run of the portfolio core: the momentum and sleeve-7905787292cb sleeves and a trend-filtered fallback (five lowest-spread names, cash below the 200-session trend), blended daily by the evidence-based allocator. Bars run from 2016-01-04 to 2022-12-30 on 68 symbols with open-to-open returns, each symbol's half-spread plus 1 bp slippage per side, and a $5,000 budget (returns are budget-independent with fractional shares). The criteria are measured over 2021-2022, with 2022 as the stress year, and the deflated Sharpe counts 163 trials. The last 12 allocation rows are shown below.
+This is the development dry run of the portfolio core: the momentum and sleeve-68be0cdc6c93 sleeves and a trend-filtered fallback (five lowest-spread names, cash below the 200-session trend), blended daily by the evidence-based allocator. Bars run from 2016-01-04 to 2022-12-30 on 68 symbols with open-to-open returns, each symbol's half-spread plus 1 bp slippage per side, and a $5,000 budget (returns are budget-independent with fractional shares). The criteria are measured over 2021-2022, with 2022 as the stress year, and the deflated Sharpe counts 200 trials. The last 12 allocation rows are shown below.
 
 ```bash
-.venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development --series artifacts/sleeves/7905787292cb --out docs/portfolio-backtest-series-results.md
+.venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development --series artifacts/sleeves/68be0cdc6c93 --out docs/portfolio-backtest-series-results.md
 ```
 
 ## Summary
 
 | Measure | 1x costs | 3x costs |
 | --- | ---: | ---: |
-| Total return 2021-2022 | +0.6% | +0.4% |
-| Annualised return | +0.3% | +0.2% |
-| Months positive / total | 11 / 24 | 10 / 24 |
-| Stress year 2022 | -21.1% | -21.3% |
-| Maximum drawdown | 24.3% | 24.4% |
-| Sharpe | 0.11 | 0.10 |
-| Deflated Sharpe | 0.01 | 0.01 |
+| Total return 2021-2022 | +1.4% | +1.2% |
+| Annualised return | +0.7% | +0.6% |
+| Months positive / total | 10 / 24 | 10 / 24 |
+| Stress year 2022 | -21.3% | -21.4% |
+| Maximum drawdown | 24.4% | 24.5% |
+| Sharpe | 0.13 | 0.12 |
+| Deflated Sharpe | 0.00 | 0.00 |
 | Unresolved positions | 0 | 0 |
 
-**Result: FAIL.** The rule needs, at 1x costs, at least 20 positive calendar months over 2021-2022, a positive 2022 return and a deflated Sharpe above 0.5, and the 3x-cost run must have a positive total return. At 1x costs the criteria give FAIL; the 3x run returns +0.4%.
+**Result: FAIL.** The rule needs, at 1x costs, at least 20 positive calendar months over 2021-2022, a positive 2022 return and a deflated Sharpe above 0.5, and the 3x-cost run must have a positive total return. At 1x costs the criteria give FAIL; the 3x run returns +1.2%.
 
 References over the same sessions (reference, not a gate):
 
@@ -28,7 +28,7 @@ References over the same sessions (reference, not a gate):
 
 ## Last 12 allocations
 
-| Date | momentum | sleeve-7905787292cb | fallback |
+| Date | momentum | sleeve-68be0cdc6c93 | fallback |
 | --- | ---: | ---: | ---: |
 | 2022-10-06 | 5.0% | 5.0% | 90.0% |
 | 2022-10-13 | 5.0% | 5.0% | 90.0% |
@@ -50,7 +50,7 @@ References over the same sessions (reference, not a gate):
 - Development years only: the holdout run is deferred to plan 2, after the sleeve set is frozen.
 - The 2023-2024 holdout is not fresh for the momentum sleeve: the same 12-1 momentum rule was already evaluated on those years in experiment 19 ([longer-horizons results](longer-horizons-results.md)). The plan 2 holdout run is a fresh test only for the fallback and the allocator. The sleeve's claimed edge comes from that study's development years only.
 - The momentum sleeve's edge claim failed its own confidence interval in that study; this run measures it, it does not confirm it.
-- Costs use split- and dividend-adjusted prices, so the half-cent spread floor is too high for names that later split (NVDA early in 2016 pays over 60 bp per side instead of about 1.6 bp), and the edge gate blocks NVDA from January 2016 to May 2017 and on one day in December 2018. The bias is pessimistic; the floor moves to unadjusted prices in a repository-wide follow-up.
+- Per-share costs use the traded price: the adjusted price times each session's raw-to-adjusted close factor from the unadjusted bars in `1DayRaw`, so the half-cent spread floor and the edge gate no longer inflate for names that later split (NVDA early in 2016 pays about 1.6 bp per side, not over 60 bp). Gross returns stay on adjusted prices. The earlier version of this document used adjusted prices for the floor (issue #21); the [corrected-cost pre-registration](specs/2026-12-22-corrected-costs-rerun-preregistration.md) describes the change.
 - Series sleeves replay precomputed out-of-sample returns (2019-2022) with the costs of the sleeve search at 1x. The 3x run does not reprice them, so its stress applies only to the momentum sleeve and the fallback; the series' own 3x result and whether the variant is frozen are in the [sleeve search results](sleeve-search-results.md).
 - Each series value is booked on the bar row after its date, the first open-to-open interval that ends after it was realised, so the allocator never sees a return before it happened. The value dated on the last bar row has no next row and is dropped.
 - The allocator here sees only backtest returns, never paper results.

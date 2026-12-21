@@ -21,11 +21,15 @@ Sleeve rows (`signal = sleeve`, from `scripts/sleeve_search.py`) carry their own
 each cell (bp/trade, bp/day, %/yr) and use the sleeve pass rule (mean daily difference to
 holding > 0, every validation year positive at 3x costs, DSR > 0.5), not the rule above.
 
-Known cost bias: bars are split- and dividend-adjusted, so early prices sit far below
-the prices actually traded, and the half-cent spread floor computed from them is too
-high (NVDA early in 2016 pays over 60 bp per side instead of about 1.6 bp). Costs are
-therefore overstated for names with large later splits; the bias is pessimistic and
-the floor is kept until the repository moves to unadjusted prices for costs.
+Cost basis: the first 37 rows (the momentum row and the 36 sleeve rows, all dated
+2026-12-21) priced the per-share cost floor on split- and dividend-adjusted prices.
+Early adjusted prices sit far below the prices actually traded, so that floor was too
+high for names that later split (NVDA early in 2016 paid over 60 bp per side instead of
+about 1.6 bp), a pessimistic bias. Every later row, written by the corrected-cost re-run
+of issue #21 ([pre-registration](../specs/2026-12-22-corrected-costs-rerun-preregistration.md)),
+prices the floor on the traded (unadjusted) price. Rows dated before 2026-12-22 are on
+the old basis, but the re-run rows share the date 2026-12-21, so tell them apart by
+position, not by date.
 
 | date | idea | signal | params | hold | n | net bp | 98.75% CI bp | positive share | 3x net bp | excess bp | Sharpe | DSR | verdict |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -66,3 +70,40 @@ the floor is kept until the repository moves to unadjusted prices for costs.
 | 2026-12-21 | sleeve 7cffcf8e6fda overnight-m2-top5-nl15-md400 | sleeve | horizon=overnight, margin=2, top=5, params=nl15-md400 | 1 | 1024 | +7.6 bp/trade | 95%/day: -17.0 .. +7.2 bp | 0.53 | -0.9%/yr | -5.0 bp/day | 0.32 | 0.02 (161 trials) | fail (sleeve rule) |
 | 2026-12-21 | sleeve 57ba6c164297 overnight-m2-top10-default | sleeve | horizon=overnight, margin=2, top=10, params=default | 1 | 2379 | +2.4 bp/trade | 95%/day: -13.6 .. +6.0 bp | 0.53 | +0.9%/yr | -3.8 bp/day | 0.13 | 0.01 (161 trials) | fail (sleeve rule) |
 | 2026-12-21 | sleeve d2005d415b18 overnight-m2-top10-nl15-md400 | sleeve | horizon=overnight, margin=2, top=10, params=nl15-md400 | 1 | 1872 | +7.7 bp/trade | 95%/day: -16.7 .. +7.1 bp | 0.53 | -0.7%/yr | -5.0 bp/day | 0.42 | 0.03 (161 trials) | fail (sleeve rule) |
+| 2026-12-21 | momentum development | momentum | lookback=252, skip=21, top=10 | 21 | 14670 | +190.3 | +31.8 to +353.2 | 0.63 | +177.5 | +41.8 | 0.93 | 0.33 (162 trials) | pass |
+| 2026-12-21 | sleeve 7e5bd5300f44 intraday-m1-topall-default | sleeve | horizon=intraday, margin=1, top=all, params=default | 1 | 9181 | +8.3 bp/trade | 95%/day: -12.6 .. +11.4 bp | 0.53 | -0.9%/yr | -0.6 bp/day | 0.58 | 0.05 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve ac509589becc intraday-m1-topall-nl15-md400 | sleeve | horizon=intraday, margin=1, top=all, params=nl15-md400 | 1 | 8334 | -4.8 bp/trade | 95%/day: -14.9 .. +7.5 bp | 0.51 | -3.0%/yr | -3.7 bp/day | -0.30 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 68be0cdc6c93 intraday-m1-top5-default | sleeve | horizon=intraday, margin=1, top=5, params=default | 1 | 1076 | +8.9 bp/trade | 95%/day: -13.6 .. +12.5 bp | 0.51 | -1.5%/yr | -0.5 bp/day | 0.55 | 0.05 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 4fd45f419a36 intraday-m1-top5-nl15-md400 | sleeve | horizon=intraday, margin=1, top=5, params=nl15-md400 | 1 | 871 | -2.5 bp/trade | 95%/day: -15.6 .. +9.0 bp | 0.50 | -3.7%/yr | -3.4 bp/day | -0.01 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve af93792f5c19 intraday-m1-top10-default | sleeve | horizon=intraday, margin=1, top=10, params=default | 1 | 1981 | +5.9 bp/trade | 95%/day: -14.0 .. +10.8 bp | 0.51 | -1.0%/yr | -1.5 bp/day | 0.42 | 0.03 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 0c41c25a5b4f intraday-m1-top10-nl15-md400 | sleeve | horizon=intraday, margin=1, top=10, params=nl15-md400 | 1 | 1674 | -9.9 bp/trade | 95%/day: -16.0 .. +7.5 bp | 0.48 | -3.8%/yr | -4.3 bp/day | -0.32 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 5d79f29a203d intraday-m1.5-topall-default | sleeve | horizon=intraday, margin=1.5, top=all, params=default | 1 | 6905 | +12.3 bp/trade | 95%/day: -14.1 .. +10.2 bp | 0.53 | +0.9%/yr | -2.0 bp/day | 0.26 | 0.01 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve e55f605af0fe intraday-m1.5-topall-nl15-md400 | sleeve | horizon=intraday, margin=1.5, top=all, params=nl15-md400 | 1 | 7024 | -4.8 bp/trade | 95%/day: -15.9 .. +7.2 bp | 0.51 | -2.7%/yr | -4.3 bp/day | -0.32 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve c76ca155160a intraday-m1.5-top5-default | sleeve | horizon=intraday, margin=1.5, top=5, params=default | 1 | 863 | +7.8 bp/trade | 95%/day: -16.2 .. +9.7 bp | 0.51 | +1.4%/yr | -3.3 bp/day | 0.05 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve c360ef129216 intraday-m1.5-top5-nl15-md400 | sleeve | horizon=intraday, margin=1.5, top=5, params=nl15-md400 | 1 | 804 | -5.4 bp/trade | 95%/day: -16.3 .. +8.6 bp | 0.49 | -3.5%/yr | -3.9 bp/day | -0.04 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 4fedd8d03e08 intraday-m1.5-top10-default | sleeve | horizon=intraday, margin=1.5, top=10, params=default | 1 | 1592 | +11.3 bp/trade | 95%/day: -15.3 .. +9.6 bp | 0.52 | +0.6%/yr | -2.9 bp/day | 0.13 | 0.01 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 970f9568b09a intraday-m1.5-top10-nl15-md400 | sleeve | horizon=intraday, margin=1.5, top=10, params=nl15-md400 | 1 | 1504 | -13.2 bp/trade | 95%/day: -17.0 .. +7.0 bp | 0.48 | -4.0%/yr | -5.0 bp/day | -0.36 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 55c8abead22c intraday-m2-topall-default | sleeve | horizon=intraday, margin=2, top=all, params=default | 1 | 5055 | -3.8 bp/trade | 95%/day: -14.9 .. +10.3 bp | 0.52 | +0.0%/yr | -2.3 bp/day | 0.22 | 0.01 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve bd0dcfd46726 intraday-m2-topall-nl15-md400 | sleeve | horizon=intraday, margin=2, top=all, params=nl15-md400 | 1 | 5529 | -1.7 bp/trade | 95%/day: -15.8 .. +7.8 bp | 0.52 | -5.2%/yr | -3.9 bp/day | -0.26 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve ca66ef8eb4f2 intraday-m2-top5-default | sleeve | horizon=intraday, margin=2, top=5, params=default | 1 | 649 | -1.4 bp/trade | 95%/day: -15.8 .. +10.2 bp | 0.49 | +0.6%/yr | -2.8 bp/day | 0.15 | 0.01 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 3e33e8ee429c intraday-m2-top5-nl15-md400 | sleeve | horizon=intraday, margin=2, top=5, params=nl15-md400 | 1 | 656 | -6.0 bp/trade | 95%/day: -16.6 .. +8.3 bp | 0.50 | -5.9%/yr | -4.1 bp/day | -0.19 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 54856dbf16e4 intraday-m2-top10-default | sleeve | horizon=intraday, margin=2, top=10, params=default | 1 | 1184 | -5.6 bp/trade | 95%/day: -15.6 .. +10.0 bp | 0.50 | +0.5%/yr | -2.8 bp/day | 0.12 | 0.01 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve c62da6b773fd intraday-m2-top10-nl15-md400 | sleeve | horizon=intraday, margin=2, top=10, params=nl15-md400 | 1 | 1223 | -5.6 bp/trade | 95%/day: -16.7 .. +7.7 bp | 0.50 | -5.8%/yr | -4.4 bp/day | -0.18 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 12ebabbbfcae overnight-m1-topall-default | sleeve | horizon=overnight, margin=1, top=all, params=default | 1 | 25730 | -4.1 bp/trade | 95%/day: -13.8 .. +3.8 bp | 0.51 | -1.1%/yr | -5.3 bp/day | -0.19 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve acef0723bd9c overnight-m1-topall-nl15-md400 | sleeve | horizon=overnight, margin=1, top=all, params=nl15-md400 | 1 | 23779 | -1.5 bp/trade | 95%/day: -13.7 .. +4.0 bp | 0.51 | -3.8%/yr | -5.0 bp/day | 0.20 | 0.01 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve db4efa55bbf4 overnight-m1-top5-default | sleeve | horizon=overnight, margin=1, top=5, params=default | 1 | 2778 | +2.3 bp/trade | 95%/day: -12.9 .. +8.9 bp | 0.52 | +4.8%/yr | -2.2 bp/day | 0.10 | 0.01 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 31f5ca1aac39 overnight-m1-top5-nl15-md400 | sleeve | horizon=overnight, margin=1, top=5, params=nl15-md400 | 1 | 2805 | -0.6 bp/trade | 95%/day: -16.0 .. +5.7 bp | 0.52 | +0.1%/yr | -5.1 bp/day | 0.03 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 7905787292cb overnight-m1-top10-default | sleeve | horizon=overnight, margin=1, top=10, params=default | 1 | 5383 | +1.1 bp/trade | 95%/day: -12.6 .. +7.3 bp | 0.52 | +2.9%/yr | -2.9 bp/day | 0.06 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve bf0faa549186 overnight-m1-top10-nl15-md400 | sleeve | horizon=overnight, margin=1, top=10, params=nl15-md400 | 1 | 5459 | -1.3 bp/trade | 95%/day: -15.1 .. +4.6 bp | 0.52 | -2.0%/yr | -5.3 bp/day | 0.11 | 0.01 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve adaebfe4c423 overnight-m1.5-topall-default | sleeve | horizon=overnight, margin=1.5, top=all, params=default | 1 | 17727 | -4.7 bp/trade | 95%/day: -14.4 .. +3.3 bp | 0.51 | -4.0%/yr | -5.6 bp/day | -0.16 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 47194b8f9290 overnight-m1.5-topall-nl15-md400 | sleeve | horizon=overnight, margin=1.5, top=all, params=nl15-md400 | 1 | 14264 | -0.6 bp/trade | 95%/day: -14.9 .. +5.3 bp | 0.51 | +3.2%/yr | -4.9 bp/day | 0.18 | 0.01 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 1d008b13f61f overnight-m1.5-top5-default | sleeve | horizon=overnight, margin=1.5, top=5, params=default | 1 | 2272 | +2.8 bp/trade | 95%/day: -13.5 .. +7.1 bp | 0.52 | -0.1%/yr | -3.1 bp/day | 0.14 | 0.01 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve cf709ab90873 overnight-m1.5-top5-nl15-md400 | sleeve | horizon=overnight, margin=1.5, top=5, params=nl15-md400 | 1 | 1921 | -0.2 bp/trade | 95%/day: -15.4 .. +6.8 bp | 0.50 | +5.6%/yr | -4.4 bp/day | 0.23 | 0.01 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve bbd054d122f2 overnight-m1.5-top10-default | sleeve | horizon=overnight, margin=1.5, top=10, params=default | 1 | 4210 | +3.0 bp/trade | 95%/day: -13.1 .. +6.2 bp | 0.52 | -0.8%/yr | -3.5 bp/day | -0.05 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 4685fbc13ea0 overnight-m1.5-top10-nl15-md400 | sleeve | horizon=overnight, margin=1.5, top=10, params=nl15-md400 | 1 | 3525 | -1.0 bp/trade | 95%/day: -14.9 .. +6.4 bp | 0.51 | +4.9%/yr | -4.5 bp/day | 0.31 | 0.02 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve cdc832fd30fd overnight-m2-topall-default | sleeve | horizon=overnight, margin=2, top=all, params=default | 1 | 13853 | -4.5 bp/trade | 95%/day: -16.3 .. +2.9 bp | 0.51 | -2.8%/yr | -6.8 bp/day | -0.59 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 54fc37c8be8b overnight-m2-topall-nl15-md400 | sleeve | horizon=overnight, margin=2, top=all, params=nl15-md400 | 1 | 11009 | -0.1 bp/trade | 95%/day: -17.1 .. +4.4 bp | 0.51 | -1.6%/yr | -6.5 bp/day | -0.28 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve f6674fdb83c6 overnight-m2-top5-default | sleeve | horizon=overnight, margin=2, top=5, params=default | 1 | 1754 | +4.2 bp/trade | 95%/day: -15.0 .. +5.9 bp | 0.51 | -0.2%/yr | -4.6 bp/day | -0.26 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 7cffcf8e6fda overnight-m2-top5-nl15-md400 | sleeve | horizon=overnight, margin=2, top=5, params=nl15-md400 | 1 | 1470 | +0.1 bp/trade | 95%/day: -16.8 .. +5.8 bp | 0.50 | +1.1%/yr | -5.7 bp/day | -0.34 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve 57ba6c164297 overnight-m2-top10-default | sleeve | horizon=overnight, margin=2, top=10, params=default | 1 | 3224 | +2.9 bp/trade | 95%/day: -14.9 .. +5.2 bp | 0.51 | -1.0%/yr | -4.9 bp/day | -0.39 | 0.00 (198 trials) | fail (sleeve rule) |
+| 2026-12-21 | sleeve d2005d415b18 overnight-m2-top10-nl15-md400 | sleeve | horizon=overnight, margin=2, top=10, params=nl15-md400 | 1 | 2630 | +0.8 bp/trade | 95%/day: -16.7 .. +5.4 bp | 0.51 | -0.0%/yr | -5.8 bp/day | -0.24 | 0.00 (198 trials) | fail (sleeve rule) |

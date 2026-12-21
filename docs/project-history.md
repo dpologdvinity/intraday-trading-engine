@@ -220,3 +220,26 @@ further search needs its own pre-registration and counts the 36 new trials.
 
 
 2026-12-21 (same day): the one-time sleeve holdout script (`scripts/sleeve_holdout.py`) is built and guarded; on the real artifacts it found the frozen set empty and spent nothing, so the 2023-2024 holdout is still unread for these sleeves. `run_grid` now also withholds a freeze when the grid PBO is 0.5 or higher, as registered.
+
+## 2026-12-22: corrected-cost re-run (issue #21)
+
+**Idea.** Every per-share cost (the half-cent spread floor and the $0.005 auction fee)
+had been measured on split- and dividend-adjusted prices, which overstates it in basis
+points for names that later split (NVDA in 2016: about $0.78 adjusted, about $32 traded).
+**Method.** Unadjusted daily bars (`data/ml/1DayRaw`) give a per-session factor (raw
+close over adjusted close); every cost site now uses the traded price, and the overnight
+exit uses the next session's factor. The same 36-variant sleeve grid, folds, pass rule and
+freeze rule were [pre-registered](specs/2026-12-22-corrected-costs-rerun-preregistration.md)
+(commit 5a743b2, 198 trials) and rerun into a new output directory; the old results stay
+as the record. **Result.** FAIL again. No variant passes: the best intraday variant is
+-0.54 bp/day against holding (first run -2.28), the best overnight -2.22 bp/day (first
+-1.41), none is positive at 3x in all four years, the best deflated Sharpe is 0.05, and
+the PBO rose from 0.34 to 0.71, so a freeze would be blocked. The two old best variants
+now rank 17th and 10th of 36. The momentum row moved from +189.4 to +190.3 bp per
+21-session hold (deflated Sharpe 0.36 to 0.33, 162 trials). The portfolio dry run without
+a series sleeve is unchanged at +1.3% (10 of 24 months, 2022 -21.7%); with the new best
+variant as a series sleeve it is +1.4% (was +0.6% with the old best). No raw-factor
+fallbacks were needed on any development session. **Decision.** Nothing is frozen and the
+holdout stays unspent. The earlier ML search, RL search and analyst-upgrade results used
+the adjusted-price floor and were not rerun.
+

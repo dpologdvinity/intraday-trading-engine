@@ -9,6 +9,8 @@ Evaluation of the [pre-registered sleeve search](specs/2026-12-22-sleeve-search-
 
 The probability of backtest overfitting (PBO) of the grid is 0.34, below the 0.5 freeze limit, which is moot because nothing passed. The deflated Sharpe (DSR) counts 161 trials. The best DSR of any variant is 0.08, against the 0.5 needed.
 
+**Update:** the same grid re-run with per-share costs on traded prices is in [Corrected costs (2026-12-22)](#corrected-costs-2026-12-22). It also finds no passing variant. The tables and numbers on this page above that section are the first run, with the adjusted-price cost floor.
+
 The pre-registration file is dated 2026-12-22 in its name, but it was committed on 2026-12-21 (commit a190b2c), before the run.
 
 ```bash
@@ -121,7 +123,7 @@ In the last 12 allocation rows the allocator gives the series sleeve its 5% prob
 
 ## Limitations
 
-- Bars are split- and dividend-adjusted, so the per-share fee and the half-cent floor are overstated for names that later split (issue #21). Costs are pessimistic for those names early in the sample. The bias is not corrected.
+- Bars are split- and dividend-adjusted, so the per-share fee and the half-cent floor are overstated for names that later split (issue #21). Costs are pessimistic for those names early in the sample. The sections above keep that first result as the record; the [corrected-cost re-run](#corrected-costs-2026-12-22) below prices the floor on traded prices.
 - The overnight cost is the `scripts/overnight_auction.py` convention: 1 bp slippage plus $0.005 per share per side, no spread. It is an assumption of this study, not a measured fill cost.
 - Trees only. Early stopping can end a fit after very few boosting rounds (5 in the 2019 fold of the best overnight variant). Neural variants belong to a later plan.
 - Transfers between sleeves and the daily blend of weights are cost-free in the portfolio dry run.
@@ -138,3 +140,72 @@ Nothing is frozen and the holdout (2023-2024) is not run for these sleeves. The 
 ## Holdout
 
 The 2023-2024 holdout was not spent. The frozen set is empty, so `scripts/sleeve_holdout.py` printed "frozen set is empty; nothing to run", exited 0 and wrote no `holdout.json`. The script is ready for a future grid that freezes a variant. It refuses to run unless the pre-registration is committed and unmodified, the holdout has not been spent, the grid PBO is below 0.5 and every frozen fold file matches its recorded hash. "Spent" means either `artifacts/sleeves/holdout.json` or the registry entry `.state/sleeve-holdout.json` exists. The script writes that entry before it reads any holdout bar and stamps it finished after `holdout.json` is written, so the one-time property does not rest on git-ignored artifacts alone. It then refits each frozen variant on 2016-2022 (minus the 21-session embargo), scores 2023-2024 once at 1x and 3x costs and writes `holdout.json` last. `run_grid` also now enforces the registered PBO rule itself: a PBO of 0.5 or higher, or no estimate, leaves the frozen set empty and sets `frozen_blocked_by_pbo`. This grid's PBO was 0.34, so the rule did not change its outcome. `artifacts/sleeves/summary.json` predates that flag, because the grid ran before commit 198f114, so the flag is absent from it. The holdout script checks the PBO value itself and refuses a missing estimate. Momentum's 2023-2024 holdout was already observed in experiment 19, so any portfolio holdout that includes it is not fresh for that sleeve.
+
+## Corrected costs (2026-12-22)
+
+The first run priced the half-cent floor and the $0.005 auction fee on split- and
+dividend-adjusted prices (issue #21). The [corrected-cost re-run](specs/2026-12-22-corrected-costs-rerun-preregistration.md)
+repeats the same 36 variants, folds, pass rule and freeze rule with those costs on the
+traded price (adjusted price times each session's raw-to-adjusted close factor; the
+overnight exit uses the next session's factor). It was pre-registered in commit `5a743b2`
+before any run, writes to `artifacts/sleeves-rawfloor`, and counts 198 trials. The first
+result stays as the record above. Development years only; the holdout was not read.
+
+**Result: no variant passes, nothing is frozen, and the holdout stays unspent.** All 36
+variants still trail holding in mean daily difference, and none is positive at 3x costs
+in all four validation years. The PBO of the new grid is 0.71, above the 0.5 freeze limit
+(it was 0.34), so a freeze would have been blocked even for a passing variant. The best
+deflated Sharpe of any variant is 0.05 (0.08 before), against the 0.5 needed.
+
+The two variants that were best before, and the best per horizon now (daily difference to
+holding, mean Sharpe over the four folds, deflated Sharpe, folds with a positive 3x total):
+
+| Variant | Run | Daily difference | Mean Sharpe | DSR | Folds positive at 3x | Trades |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| intraday-m2-topall-nl15-md400 (`bd0dcfd46726`) | first | -2.28 bp/day | 0.21 | 0.01 | 0 / 4 | 3908 |
+| | corrected | -3.88 bp/day | -0.26 | 0.00 | 0 / 4 | 5529 |
+| overnight-m1-top10-default (`7905787292cb`) | first | -1.41 bp/day | 0.24 | 0.01 | 2 / 4 | 3150 |
+| | corrected | -2.93 bp/day | 0.06 | 0.00 | 2 / 4 | 5383 |
+| intraday-m1-top5-default (`68be0cdc6c93`), new best intraday | first | -3.57 bp/day | -0.02 | 0.00 | 2 / 4 | 644 |
+| | corrected | -0.54 bp/day | 0.55 | 0.05 | 2 / 4 | 1076 |
+| overnight-m1-top5-default (`db4efa55bbf4`), new best overnight | first | -1.72 bp/day | 0.05 | 0.00 | 2 / 4 | 1692 |
+| | corrected | -2.22 bp/day | 0.10 | 0.01 | 2 / 4 | 2778 |
+
+What changed across the grid:
+
+- **Intraday.** The mean daily difference over the 18 variants moved from -3.62 to -3.08
+  bp/day, and 13 of 18 improved. The best variant is now a different one, and its -0.54
+  bp/day is the closest any variant comes to holding. It is still below zero, and its
+  validation years are not all positive at 3x.
+- **Overnight.** The mean moved from -3.55 to -4.80 bp/day and only 2 of 18 improved.
+  Three variants had three of four folds positive at 3x before; none does now.
+- **Why the old bests moved.** Lower costs change both the training target and the
+  selection margin, so every model picks different trades; the two old bests trade 41%
+  and 71% more. The ranking of the first run therefore did not survive the correction:
+  the best variant per horizon changed, and the old bests now rank 17th and 10th of 36.
+  This run did not test why individual variants rose or fell.
+
+Factor fallbacks: over the 68-symbol development bars (1762 sessions, 112,584 traded
+symbol-sessions), no session needed a borrowed or defaulted factor, so every cost used a
+measured raw close. A factor other than 1 applied to 105,769 symbol-sessions (94%) across
+61 symbols, ranging from 0.21 to 41.2.
+
+The portfolio dry runs barely move. Without a series sleeve the 1x result is unchanged at
+the precision shown (+1.3%, 10 of 24 months, 2022 at -21.7%, [results](portfolio-backtest-results.md)).
+With the new best variant as a series sleeve it is +1.4% at 1x and +1.2% at 3x, 10 of 24
+months positive and 2022 at -21.3% (previously +0.6% with the old best variant,
+[results](portfolio-backtest-series-results.md)). Both still fail.
+
+Scope of the correction: the earlier ML search, RL search and analyst-upgrade results
+([ML day trader](ml-daytrader-results.md), [analyst upgrade](analyst-upgrade-results.md))
+were produced under the adjusted-price floor and were not rerun. The standalone
+historical scripts that read `data/daily-bars` are unchanged. The momentum row in the
+[idea ledger](research/idea-ledger.md) was rerun: +190.3 bp per 21-session hold (CI
++31.8 to +353.2) against +189.4 bp before, deflated Sharpe 0.33 (162 trials) against
+0.36 (125 trials).
+
+Limitations beyond those above: the correction removes a bias but is a second look at
+the same development years with the same 36 variants, so it is not independent evidence,
+and the grid's rank changes (best intraday and overnight variants swapped) show how
+unstable these small differences are. PBO of 0.71 says the variant that wins in one half
+of the sample usually ranks at or below the median in the other half.
