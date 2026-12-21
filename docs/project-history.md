@@ -140,3 +140,19 @@ development years: +189.4 bp per entry day net (interval +30.9 to +352.3), +174.
 costs, +40.8 bp over the equal-weight benchmark, deflated Sharpe 0.36 at 125 trials, so
 the interval gate passes but the deflated Sharpe is weak. **Decision.** Development
 evidence only; no holdout has been spent on it.
+
+
+## 2026-12-21: drawdown recovery study and derived multi-day guard limit
+
+**Idea.** Derive the multi-day drawdown stop from data: how far below its peak can a
+curve fall before regaining the peak within 60 sessions becomes less likely than not.
+**Method.** [Pre-registered](specs/2026-12-21-recovery-study-preregistration.md) before
+the first run. `scripts/recovery_study.py` builds three no-cost open-to-open equity
+curves on the development years (equal-weight universe, 12-1 momentum top 10 rebalanced
+every 21 sessions, and the five lowest half-spread names as a proxy for the fallback
+basket), counts drawdown episodes per depth from 2% to 20% and how many regained the
+peak within 20, 60 and 120 sessions. **Result.** Derived limits: equal-weight universe
+10%, momentum top 10 8%, fallback proxy 16% (maximum drawdowns 34.5%, 33.8%, 36.8%).
+Deep rows rest on 3 to 9 episodes. **Decision.** The limits are inputs for the
+multi-day guard; the daily 2% halt and the intraday 5% latch are unchanged. Results in
+[docs/recovery-study-results.md](recovery-study-results.md).
