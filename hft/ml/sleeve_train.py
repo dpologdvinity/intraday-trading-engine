@@ -19,7 +19,14 @@ Per fold: the last 15% of training days (by date) are the early-stopping set, as
 `hft.ml.train._fit_daily`. Validation-year predictions are turned into trades with
 `select` (predicted net >= `margin_multiple` x decision cost, then the `top` largest), and the
 sleeve's daily return is the equal-weight mean net return of the traded names
-(`sleeve_daily_returns`, 0.0 on days without trades). Holding is the equal-weight gross
+(`sleeve_daily_returns`, 0.0 on days without trades).
+
+Unresolved exits: a selected, valid name whose realised net return is NaN (no next open
+for an overnight entry: a halt, a delisting, or the final development row 2022-12-30)
+stays in the book. It is counted in the day's mean at 0.0 (held at the carried mark,
+never exited) and in `trades`, so knowing which names can be exited never shrinks the
+denominator. `unresolved_positions` counts these per fold (`unresolved`). Earlier folds'
+final rows exit at the next year's first open, which is scoring, not fitting. Holding is the equal-weight gross
 return of the whole universe over the same horizon. The same predictions are re-scored
 with 3x costs (`STRESS_MULTIPLE`) as a stress test.
 
@@ -28,7 +35,7 @@ Artifacts, under `out / variant_id(spec)` (git-ignored `artifacts/sleeves/<id>/`
     config.json              spec, feature names, rounds, threads, fold settings
     fold-<year>.txt          LightGBM weights of the fold's booster
     fold-<year>-metrics.json `hft.ml.evaluate.report` dict plus `at_3x`, `year`,
-                             `best_iteration`, `days_with_trades`
+                             `best_iteration`, `days_with_trades`, `unresolved`
     oos-daily.npy            float64 sleeve returns of every validation row, date order
     oos-dates.npy            matching 'YYYY-MM-DD' strings
     summary.json             the dict `run_sleeve` returns
@@ -79,6 +86,10 @@ class SleeveSpec:
     top: int | None = None
     params: dict | None = None
     seed: int = 0
+
+    def __post_init__(self) -> None:
+        if self.top is not None and self.top <= 0:
+            raise ValueError(f"top must be a positive name count or None, got {self.top}")
 
 
 def _spec_dict(spec: SleeveSpec) -> dict:
@@ -144,11 +155,20 @@ def select(pred_net: np.ndarray, cost: np.ndarray, spec: SleeveSpec) -> np.ndarr
 
 
 def sleeve_daily_returns(selected: np.ndarray, net: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """(D,) equal-weight mean of `net` over selected, valid, finite names; 0.0 without any."""
-    held = np.asarray(selected, bool) & np.asarray(valid, bool) & np.isfinite(net)
+    """(D,) equal-weight mean of `net` over selected, valid names; 0.0 on days with none.
+
+    A held name whose `net` is not finite (no exit price) counts in the mean at 0.0.
+    """
+    held = np.asarray(selected, bool) & np.asarray(valid, bool)
     count = held.sum(axis=1)
-    total = np.where(held, net, 0.0).sum(axis=1)
+    total = np.where(held & np.isfinite(net), net, 0.0).sum(axis=1)
     return np.divide(total, count, out=np.zeros(len(count)), where=count > 0)
+
+
+def unresolved_positions(selected: np.ndarray, net: np.ndarray, valid: np.ndarray) -> int:
+    """Number of selected, valid positions with no finite realised `net` (no exit)."""
+    held = np.asarray(selected, bool) & np.asarray(valid, bool)
+    return int((held & ~np.isfinite(net)).sum())
 
 
 def _holding(gross: np.ndarray) -> np.ndarray:
@@ -159,7 +179,7 @@ def _holding(gross: np.ndarray) -> np.ndarray:
     return np.divide(total, count, out=np.zeros(len(count)), where=count > 0)
 
 
-def _check_inputs(bars: Bars, frame: DailyFrame) -> np.ndarray:
+def _check_inputs(bars: Bars, frame: DailyFrame, half_spreads: np.ndarray) -> np.ndarray:
     """Refuse holdout rows and misaligned inputs; return the ISO dates."""
     dates = np.asarray(bars.dates).astype(str)
     frame_dates = np.asarray(frame.dates).astype("datetime64[D]").astype(str)
@@ -173,6 +193,10 @@ def _check_inputs(bars: Bars, frame: DailyFrame) -> np.ndarray:
         raise ValueError("bars.dates and frame.dates differ; align them before training")
     if tuple(np.asarray(frame.symbols).astype(str)) != tuple(bars.symbols):
         raise ValueError("bars.symbols and frame.symbols differ; align them before training")
+    if np.shape(half_spreads) != (len(bars.symbols),):
+        raise ValueError(
+            f"half_spreads has shape {np.shape(half_spreads)}, expected ({len(bars.symbols)},)"
+        )
     if frame.x.shape[-1] != len(DAILY_FEATURES):
         raise ValueError(
             f"frame.x has {frame.x.shape[-1]} features, expected {len(DAILY_FEATURES)}"
@@ -206,10 +230,10 @@ def run_sleeve(
     variants tried so far, for the deflated Sharpe. Artifacts go to `out / variant_id(spec)`.
 
     Summary keys: `variant`, `folds` ({'<year>': metrics}), `mean_daily_difference`,
-    `mean_sharpe`, `deflated_sharpe`, `trades`, `days_with_trades`, `passed`, `weights`
+    `mean_sharpe`, `deflated_sharpe`, `trades`, `days_with_trades`, `unresolved`, `passed`, `weights`
     ({'fold-<year>.txt': sha256}), `oos_sha256` (of oos-daily.npy).
     """
-    dates = _check_inputs(bars, frame)
+    dates = _check_inputs(bars, frame, half_spreads)
     folds = yearly_folds(dates, first=FIRST_YEAR, last=LAST_YEAR, embargo=EMBARGO)
     horizon = SleeveHorizon(spec.horizon)
     vid = variant_id(spec)
@@ -253,15 +277,15 @@ def run_sleeve(
         pred = np.where(valid[rows], pred.reshape(x_val.shape[:2]), np.nan)
         chosen = select(pred, cost[rows], spec)
         daily = sleeve_daily_returns(chosen, net[rows], valid[rows])
-        traded = chosen & valid[rows] & np.isfinite(net[rows])
+        traded = chosen & valid[rows]  # unresolved exits stay in
         chosen_3x = select(pred, cost_3x[rows], spec)
         daily_3x = sleeve_daily_returns(chosen_3x, net_3x[rows], valid[rows])
-        traded_3x = chosen_3x & valid[rows] & np.isfinite(net_3x[rows])
+        traded_3x = chosen_3x & valid[rows]
 
         metrics = report(
             daily,
             holding[rows],
-            net[rows][traded],
+            np.where(np.isfinite(net[rows]), net[rows], 0.0)[traded],  # unresolved: 0.0
             trials=trials,
             resamples=RESAMPLES,
             seed=spec.seed,
@@ -270,9 +294,11 @@ def run_sleeve(
             year=fold.year,
             best_iteration=int(booster.best_iteration),
             days_with_trades=int(traded.any(axis=1).sum()),
+            unresolved=unresolved_positions(chosen, net[rows], valid[rows]),
             at_3x={
                 "total": float(np.prod(1.0 + daily_3x) - 1.0),
                 "trades": int(traded_3x.sum()),
+                "unresolved": unresolved_positions(chosen_3x, net_3x[rows], valid[rows]),
                 "daily_difference": float((daily_3x - holding[rows]).mean()),
             },
         )
@@ -297,6 +323,7 @@ def run_sleeve(
         "deflated_sharpe": float(deflated),
         "trades": int(sum(m["trades"] for m in values)),
         "days_with_trades": int(sum(m["days_with_trades"] for m in values)),
+        "unresolved": int(sum(m["unresolved"] for m in values)),
         "passed": bool(
             mean_difference > 0 and all(m["at_3x"]["total"] > 0 for m in values) and deflated > 0.5
         ),

@@ -20,6 +20,7 @@ from hft.ml.sleeve_train import (
     run_sleeve,
     select,
     sleeve_daily_returns,
+    unresolved_positions,
     variant_id,
 )
 
@@ -87,7 +88,7 @@ def test_sleeve_daily_returns_zero_when_nothing_selected():
     assert out.shape == (3,) and (out == 0.0).all()
     chosen = np.array([[True, True, False], [False, True, False], [False, False, True]])
     out = sleeve_daily_returns(chosen, net, valid)
-    # row 0: mean of two; row 1: only a NaN net -> 0; row 2: only an invalid name -> 0
+    # row 0: mean of two; row 1: a selected NaN net books 0.0; row 2: only an invalid name
     np.testing.assert_allclose(out, [-0.005, 0.0, 0.0])
     # every prediction below the margin -> no trades and exactly zero returns
     pred = np.full(net.shape, -1.0)
@@ -282,3 +283,53 @@ def test_run_sleeve_overnight_trades_ignore_validation_opens(tmp_path):
         assert dirty["folds"]["2022"][key] == clean["folds"]["2022"][key]
     assert dirty["folds"]["2022"]["at_3x"]["trades"] == clean["folds"]["2022"]["at_3x"]["trades"]
     assert dirty["folds"]["2022"]["per_trade"] != clean["folds"]["2022"]["per_trade"]
+
+
+def test_unresolved_exit_stays_in_the_book_at_zero():
+    net = np.array([[0.02, np.nan, 0.05]])  # the second name has no next open
+    valid = np.ones(net.shape, dtype=bool)
+    chosen = np.array([[True, True, False]])
+    np.testing.assert_allclose(sleeve_daily_returns(chosen, net, valid), [0.01])
+    assert unresolved_positions(chosen, net, valid) == 1
+
+
+def test_unresolved_positions_counts_only_selected_valid_nan_exits():
+    net = np.array([[np.nan, np.nan, 0.01, np.nan], [np.nan, 0.03, np.nan, np.nan]])
+    valid = np.array([[True, True, True, False], [True, True, True, True]])
+    chosen = np.array([[True, False, True, True], [True, True, True, False]])
+    # counted: (0,0), (1,0), (1,2); not: unselected (0,1), resolved (0,2), invalid (0,3)
+    assert unresolved_positions(chosen, net, valid) == 3
+    assert unresolved_positions(np.zeros(net.shape, bool), net, valid) == 0
+
+
+def test_final_overnight_row_without_exit_is_unresolved(tmp_path):
+    bars, frame = _synthetic()
+    spec = _spec(horizon=SleeveHorizon.OVERNIGHT, margin_multiple=-1e9)  # trade every name
+    summary = run_sleeve(
+        spec, bars, frame, HALF_SPREADS, out=tmp_path, threads=1, trials=5, rounds=ROUNDS
+    )
+    # 2022-12-30 has no next open in development data: every name bought that day stays
+    # in the book unexited, and earlier folds exit into the next year's first open
+    last_day_names = int(frame.valid[-1].sum())
+    assert summary["folds"]["2022"]["unresolved"] >= last_day_names > 0
+    assert summary["unresolved"] == sum(f["unresolved"] for f in summary["folds"].values())
+    oos = np.load(tmp_path / variant_id(spec) / "oos-daily.npy")
+    assert oos[-1] == 0.0
+
+
+def test_inputs_reject_bad_half_spreads_and_top(tmp_path):
+    bars, frame = _synthetic()
+    with pytest.raises(ValueError, match="half_spreads"):
+        run_sleeve(
+            _spec(),
+            bars,
+            frame,
+            HALF_SPREADS[:-1],
+            out=tmp_path,
+            threads=1,
+            trials=5,
+            rounds=ROUNDS,
+        )
+    for top in (0, -1):
+        with pytest.raises(ValueError, match="top"):
+            _spec(top=top)
