@@ -13,6 +13,7 @@ reported, not gated. Because many ideas are tried, the Sharpe ratio is deflated 
 number of trials.
 """
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,6 +36,25 @@ from ..ml.rule_tests import (
     summarize,
 )
 from .signals import REGISTRY, Bars
+
+PRIOR_TRIALS = 124  # variants tried before the ledger, from docs/ml-daytrader-results.md
+_LEDGER_ROW = re.compile(r"^\|\s*\d{4}-\d{2}-\d{2}\s*\|")  # a ledger row starts with its date
+LEDGER_COLUMNS = (
+    "date",
+    "idea",
+    "signal",
+    "params",
+    "hold",
+    "n",
+    "net bp",
+    f"{LEVEL:g}% CI bp",
+    "positive share",
+    "3x net bp",
+    "excess bp",
+    "Sharpe",
+    "DSR",
+    "verdict",
+)
 
 
 @dataclass(frozen=True)
@@ -185,10 +205,18 @@ def per_row_costs(bars: Bars, half_spreads: np.ndarray, multiple: float) -> np.n
     """Cost of one buy or sell as a fraction, shape (D, S), at each row's open price.
 
     The symbol's estimated half-spread is raised to half a cent at that row's price
-    (`hft.ml.fills.TICK`), because quotes move in whole cents. The floor is per row
-    since prices are split-adjusted, so one price per symbol would misstate it. Slippage
-    is added, then the sum is scaled by `multiple`. NaN opens give NaN costs; those
-    rows never trade.
+    (`hft.ml.fills.TICK`), because quotes move in whole cents. Slippage is added, then
+    the sum is scaled by `multiple`. NaN opens give NaN costs; those rows never trade.
+
+    Known bias: the bars are downloaded split- and dividend-adjusted (`adjustment=all`),
+    so early prices of names that later split sit far below the prices actually traded,
+    and a half cent of the adjusted price is far more basis points than a half cent of
+    the real price (NVDA early in 2016: an adjusted open near $0.78 gives a floor over
+    60 bp per side, against about 1.6 bp at the traded price near $32). Evaluating the
+    floor per row keeps it from mixing eras within a symbol, but it does not remove the
+    bias. The costs are overstated, which is pessimistic; `hft.ml.train` and
+    `hft.ml.rl_env` use the same convention, and the fix (floor on unadjusted prices)
+    is a repository-wide follow-up.
     """
     with np.errstate(divide="ignore", invalid="ignore"):
         floor = TICK / 2 / bars.opens * 1e4
@@ -267,13 +295,38 @@ def run_idea(
     )
 
 
+def ledger_trials(path: Path) -> int:
+    """Prior trials plus the table body rows already in the ledger (0 rows if no file).
+
+    This is the trial count for deflated Sharpe ratios: every idea ever tried counts.
+    """
+    if not path.exists():
+        return PRIOR_TRIALS
+    rows = sum(1 for line in path.read_text().splitlines() if _LEDGER_ROW.match(line))
+    return PRIOR_TRIALS + rows
+
+
+def ledger_header() -> str:
+    """The ledger's markdown table header and separator lines, newline-terminated."""
+    return (
+        "| " + " | ".join(LEDGER_COLUMNS) + " |\n"
+        "| " + " | ".join("---" for _ in LEDGER_COLUMNS) + " |\n"
+    )
+
+
 def _cell(text: object) -> str:
     """Markdown-safe table cell: no pipes, no line breaks."""
     return str(text).replace("|", "\\|").replace("\n", " ")
 
 
 def result_row(result: IdeaResult, date: str) -> str:
-    """One markdown table row for a results ledger."""
+    """One markdown table row for a results ledger, columns as in `LEDGER_COLUMNS`.
+
+    "net bp" is the mean `hold`-session return of the names entered each day, after
+    costs, averaged over entry days; the interval is the two-sided `LEVEL` (98.75%)
+    moving-block bootstrap interval of that mean; "3x net bp" repeats it at triple costs;
+    "excess bp" is net minus the cost-free equal-weight benchmark over the same holds.
+    """
     spec = result.spec
     params = ", ".join(f"{k}={v}" for k, v in sorted(spec.params.items())) or "-"
     cells = [

@@ -13,7 +13,6 @@ reserved and refused.
 """
 
 import argparse
-import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,20 +22,19 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from hft.ideas.harness import IdeaSpec, load_bars, result_row, run_idea
-from hft.ideas.signals import REGISTRY
+from hft.ideas.harness import (
+    IdeaSpec,
+    ledger_header,
+    ledger_trials,
+    load_bars,
+    result_row,
+    run_idea,
+)
+from hft.ideas.signals import REGISTRY, missing_params
+from hft.ml.rule_tests import LEVEL
 from hft.ml.universe import UNIVERSE
 
-PRIOR_TRIALS = 124  # variants tried before the ledger, from docs/ml-daytrader-results.md
 LEDGER = ROOT / "docs" / "research" / "idea-ledger.md"
-_ROW = re.compile(r"^\|\s*\d{4}-\d{2}-\d{2}\s*\|")  # a ledger row starts with its date
-
-
-def ledger_trials(path: Path) -> int:
-    """Prior trials plus the table body rows already in the ledger (0 rows if no file)."""
-    if not path.exists():
-        return PRIOR_TRIALS
-    return PRIOR_TRIALS + sum(1 for line in path.read_text().splitlines() if _ROW.match(line))
 
 
 def parse_params(items: list[str]) -> dict:
@@ -94,6 +92,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(error))
     if args.hold < 1:
         parser.error("--hold must be at least 1")
+    missing = missing_params(args.signal, params)
+    if missing:
+        parser.error(
+            f"--signal {args.signal} needs "
+            + " ".join(f"--param {k}=VALUE" for k in missing)
+            + f" (missing: {', '.join(missing)})"
+        )
     if args.split == "holdout":
         print(
             "warning: holdout is spent for this idea once you look at it; "
@@ -109,24 +114,31 @@ def main(argv: list[str] | None = None) -> int:
         hold=args.hold,
         split=args.split,
     )
-    bars = load_bars(args.root, symbols, args.split)
+    try:
+        bars = load_bars(args.root, symbols, args.split)
+    except FileNotFoundError as error:
+        parser.exit(2, f"error: {error}\n")
     result = run_idea(
         spec, bars, half_spreads=universe_half_spreads(list(bars.symbols)), trials=trials
     )
     row = result_row(result, datetime.now(UTC).date().isoformat())
     print(row)
     print(
-        f"{spec.signal} {params} hold {spec.hold} on {spec.split}: {result.n_trades} trades, "
-        f"net {result.net_bp:+.1f} bp (CI {result.ci_low_bp:+.1f} to {result.ci_high_bp:+.1f}), "
-        f"3x costs {result.net_bp_3x:+.1f} bp, excess vs equal weight {result.excess_bp:+.1f} bp, "
-        f"deflated Sharpe {result.deflated_sharpe:.2f} ({trials} trials): "
-        f"{'PASS' if result.passed else 'FAIL'}"
+        f"{spec.signal} {params} hold {spec.hold} on {spec.split}: {result.n_trades} trades; "
+        f"mean {spec.hold}-session hold return of the names entered each day "
+        f"{result.net_bp:+.1f} bp after costs ({LEVEL:g}% CI {result.ci_low_bp:+.1f} to "
+        f"{result.ci_high_bp:+.1f}), 3x costs {result.net_bp_3x:+.1f} bp, excess vs equal "
+        f"weight {result.excess_bp:+.1f} bp, deflated Sharpe {result.deflated_sharpe:.2f} "
+        f"({trials} trials): {'PASS' if result.passed else 'FAIL'}"
     )
     if args.record:
-        text = args.ledger.read_text() if args.ledger.exists() else ""
-        args.ledger.write_text(
-            text + ("" if text.endswith("\n") or not text else "\n") + row + "\n"
-        )
+        if result.n_trades == 0:
+            # A zero-trade row is a data or parameter mistake, not evidence about the idea.
+            raise SystemExit(
+                "error: no trades (check --root, the split and the params); nothing recorded"
+            )
+        text = args.ledger.read_text() if args.ledger.exists() else ledger_header()
+        args.ledger.write_text(text + ("" if text.endswith("\n") else "\n") + row + "\n")
         print(f"recorded in {args.ledger.name}")
     return 0
 

@@ -307,3 +307,11 @@ def test_run_idea_statistics_share_one_cohort_basis():
     )
     assert result.excess_bp == pytest.approx(result.net_bp - benchmark_bp)
     assert result.ci_low_bp < result.net_bp < result.ci_high_bp
+
+
+def test_signals_name_a_missing_required_param():
+    bars = _bars([0.001, 0.0, 0.002])
+    with pytest.raises(ValueError, match="needs param 'lookback'"):
+        REGISTRY["momentum"](bars, {"top": 2})
+    with pytest.raises(ValueError, match="needs param 'bottom'"):
+        REGISTRY["reversal"](bars, {"lookback": 5})

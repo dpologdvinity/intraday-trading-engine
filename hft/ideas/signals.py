@@ -60,16 +60,25 @@ def _pick(score: np.ndarray, opens: np.ndarray, count: int, *, largest: bool) ->
     return signal & eligible & (eligible.sum(axis=1) >= count)[:, None]
 
 
+def _param(params: dict, signal: str, key: str) -> int:
+    """`params[key]` as an int; a missing key is a `ValueError` that names it."""
+    if key not in params:
+        raise ValueError(f"signal {signal!r} needs param {key!r}")
+    return int(params[key])
+
+
 def momentum(bars: Bars, params: dict) -> np.ndarray:
     """Buy the `top` symbols with the best `lookback`-row return, skipping the last `skip` rows."""
-    score = _lookback_return(bars.closes, int(params["lookback"]), int(params.get("skip", 0)))
-    return _pick(score, bars.opens, int(params["top"]), largest=True)
+    lookback, top = _param(params, "momentum", "lookback"), _param(params, "momentum", "top")
+    score = _lookback_return(bars.closes, lookback, int(params.get("skip", 0)))
+    return _pick(score, bars.opens, top, largest=True)
 
 
 def reversal(bars: Bars, params: dict) -> np.ndarray:
     """Buy the `bottom` symbols with the worst `lookback`-row return."""
-    score = _lookback_return(bars.closes, int(params["lookback"]), 0)
-    return _pick(score, bars.opens, int(params["bottom"]), largest=False)
+    lookback, bottom = _param(params, "reversal", "lookback"), _param(params, "reversal", "bottom")
+    score = _lookback_return(bars.closes, lookback, 0)
+    return _pick(score, bars.opens, bottom, largest=False)
 
 
 def always(bars: Bars, params: dict) -> np.ndarray:
@@ -78,3 +87,16 @@ def always(bars: Bars, params: dict) -> np.ndarray:
 
 
 REGISTRY: dict[str, SignalFn] = {"momentum": momentum, "reversal": reversal, "always": always}
+
+# Parameters each signal cannot run without (optional ones, like momentum's `skip`, are
+# not listed). Callers check these before loading any data.
+REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
+    "momentum": ("lookback", "top"),
+    "reversal": ("lookback", "bottom"),
+    "always": (),
+}
+
+
+def missing_params(signal: str, params: dict) -> list[str]:
+    """Required parameters of `signal` that `params` does not set, in declaration order."""
+    return [key for key in REQUIRED_PARAMS.get(signal, ()) if key not in params]
