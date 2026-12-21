@@ -219,6 +219,14 @@ Downloading uses free IEX data through your own Alpaca market-data credentials
 acquisition and recording, experiment freezing, training budgets, diagnostics,
 replay, dry runs, broker paper trading, graduation and live activation.
 
+**Idea harness.** Daily-bar long-only ideas are tried on development years with the
+shared cost model and logged in [docs/research/idea-ledger.md](docs/research/idea-ledger.md),
+so the deflated Sharpe ratio counts every attempt. The test years are refused.
+
+```bash
+.venv/bin/python scripts/try_idea.py --signal momentum --param lookback=252 --param skip=21 --param top=10 --hold 21 --record
+```
+
 ## Documentation
 
 - [Operations guide](docs/operations.md): commands and operating contracts.

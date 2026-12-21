@@ -1,0 +1,135 @@
+"""Try one daily-bar idea on development data and keep an honest ledger of every attempt.
+
+Runs a registered signal (`hft.ideas.signals.REGISTRY`) through the idea harness with
+the shared cost model, prints the verdict, and with `--record` appends one row to
+`docs/research/idea-ledger.md`. The deflated Sharpe ratio uses the number of trials so
+far: the 124 variants already tried in docs/ml-daytrader-results.md plus every ledger
+row, plus this attempt. Development years are the default; `--split holdout` is for an
+idea that already passed development and spends the holdout for it. The test years are
+reserved and refused.
+
+    .venv/bin/python scripts/try_idea.py --signal momentum --param lookback=252 \\
+        --param skip=21 --param top=10 --hold 21 --record
+"""
+
+import argparse
+import re
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from hft.ideas.harness import IdeaSpec, load_bars, result_row, run_idea
+from hft.ideas.signals import REGISTRY
+from hft.ml.universe import UNIVERSE
+
+PRIOR_TRIALS = 124  # variants tried before the ledger, from docs/ml-daytrader-results.md
+LEDGER = ROOT / "docs" / "research" / "idea-ledger.md"
+_ROW = re.compile(r"^\|\s*\d{4}-\d{2}-\d{2}\s*\|")  # a ledger row starts with its date
+
+
+def ledger_trials(path: Path) -> int:
+    """Prior trials plus the table body rows already in the ledger (0 rows if no file)."""
+    if not path.exists():
+        return PRIOR_TRIALS
+    return PRIOR_TRIALS + sum(1 for line in path.read_text().splitlines() if _ROW.match(line))
+
+
+def parse_params(items: list[str]) -> dict:
+    """`key=value` strings to a dict; values become int when possible, else float, else str."""
+    params: dict = {}
+    for item in items:
+        key, sep, raw = item.partition("=")
+        if not sep or not key:
+            raise ValueError(f"--param expects key=value, got {item!r}")
+        for cast in (int, float, str):
+            try:
+                params[key] = cast(raw)
+                break
+            except ValueError:
+                continue
+    return params
+
+
+def universe_symbols() -> list[str]:
+    """Tickers of the research universe that have enough history to evaluate."""
+    return [s.ticker for s in UNIVERSE if not s.trade_only]
+
+
+def universe_half_spreads(symbols: list[str]) -> np.ndarray:
+    """Estimated half-spread in bp for each of `symbols`, in order."""
+    spreads = {s.ticker: s.half_spread_bps for s in UNIVERSE}
+    return np.array([spreads[name] for name in symbols], float)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Command-line interface."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--signal", required=True, choices=sorted(REGISTRY))
+    parser.add_argument("--param", action="append", default=[], metavar="KEY=VALUE")
+    parser.add_argument("--hold", type=int, default=1, help="holding period in sessions")
+    parser.add_argument("--split", default="development", help="development (default) or holdout")
+    parser.add_argument("--name", help="idea name for the ledger (default: signal and split)")
+    parser.add_argument("--root", type=Path, default=ROOT / "data" / "ml")
+    parser.add_argument("--ledger", type=Path, default=LEDGER)
+    parser.add_argument("--record", action="store_true", help="append the row to the ledger")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run one idea, print its verdict, optionally record it. Returns the exit status."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.split == "test":
+        parser.exit(2, "error: the test split is reserved for one final run and is refused here\n")
+    if args.split not in ("development", "holdout"):
+        parser.error(f"unknown split {args.split!r}; choose development or holdout")
+    try:
+        params = parse_params(args.param)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.hold < 1:
+        parser.error("--hold must be at least 1")
+    if args.split == "holdout":
+        print(
+            "warning: holdout is spent for this idea once you look at it; "
+            "do not tune on this result",
+            file=sys.stderr,
+        )
+    trials = ledger_trials(args.ledger) + 1
+    symbols = universe_symbols()
+    spec = IdeaSpec(
+        name=args.name or f"{args.signal} {args.split}",
+        signal=args.signal,
+        params=params,
+        hold=args.hold,
+        split=args.split,
+    )
+    bars = load_bars(args.root, symbols, args.split)
+    result = run_idea(
+        spec, bars, half_spreads=universe_half_spreads(list(bars.symbols)), trials=trials
+    )
+    row = result_row(result, datetime.now(UTC).date().isoformat())
+    print(row)
+    print(
+        f"{spec.signal} {params} hold {spec.hold} on {spec.split}: {result.n_trades} trades, "
+        f"net {result.net_bp:+.1f} bp (CI {result.ci_low_bp:+.1f} to {result.ci_high_bp:+.1f}), "
+        f"3x costs {result.net_bp_3x:+.1f} bp, excess vs equal weight {result.excess_bp:+.1f} bp, "
+        f"deflated Sharpe {result.deflated_sharpe:.2f} ({trials} trials): "
+        f"{'PASS' if result.passed else 'FAIL'}"
+    )
+    if args.record:
+        text = args.ledger.read_text() if args.ledger.exists() else ""
+        args.ledger.write_text(
+            text + ("" if text.endswith("\n") or not text else "\n") + row + "\n"
+        )
+        print(f"recorded in {args.ledger.name}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

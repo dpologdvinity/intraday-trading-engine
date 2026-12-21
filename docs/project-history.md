@@ -127,3 +127,16 @@ only on its symbol and id; if Alpaca reports splits differently the run still st
 for review, as before. The bot restarted at 05:13 ET on 12-21 is healthy (one process,
 state saved), but it runs the code before this fix until it is restarted.
 
+
+## 2026-12-21: idea harness + ledger created; first row
+
+**Idea.** Make every new daily-bar idea cheap to test and impossible to forget, so
+multiple-testing corrections stay honest. **Method.** `scripts/try_idea.py` runs a
+registered signal through `hft.ideas` (shared half-spread plus 1 bp slippage costs,
+entry-day block bootstrap, deflated Sharpe) and with `--record` appends a row to
+`docs/research/idea-ledger.md`; trials are 124 prior variants plus ledger rows plus one.
+The test split is refused. **First row.** 12-1 momentum, top 10 of 68, 21-session hold,
+development years: +189.4 bp per entry day net (interval +30.9 to +352.3), +174.7 bp at 3x
+costs, +40.8 bp over the equal-weight benchmark, deflated Sharpe 0.36 at 125 trials, so
+the interval gate passes but the deflated Sharpe is weak. **Decision.** Development
+evidence only; no holdout has been spent on it.
