@@ -1,0 +1,217 @@
+"""Tests for the daily-bar idea harness (`hft.ideas`): signals, split guard, cost model."""
+
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from hft.ideas.harness import IdeaResult, IdeaSpec, load_bars, result_row, run_idea
+from hft.ideas.signals import REGISTRY, Bars
+from hft.ml.download import SCHEMA
+
+
+def _business_days(start: str, count: int) -> np.ndarray:
+    days = np.arange(np.datetime64(start), np.datetime64(start) + np.timedelta64(count * 2, "D"))
+    return days[np.is_busday(days)][:count]
+
+
+def _bars(
+    drifts: list[float], days: int = 400, noise: float = 0.002, seed: int = 1, start="2016-01-04"
+) -> Bars:
+    """Synthetic bars: symbol s compounds `drifts[s]` per day with small noise."""
+    rng = np.random.default_rng(seed)
+    dates = _business_days(start, days)
+    steps = 1.0 + np.asarray(drifts)[None, :] + rng.normal(0, noise, (days, len(drifts)))
+    closes = 100.0 * np.cumprod(steps, axis=0)
+    opens = np.vstack([closes[:1], closes[:-1]])  # open = previous close
+    return Bars(
+        dates=dates.astype(str),
+        opens=opens,
+        highs=np.maximum(opens, closes),
+        lows=np.minimum(opens, closes),
+        closes=closes,
+        volumes=np.full_like(closes, 1e6),
+        symbols=tuple(f"S{i}" for i in range(len(drifts))),
+    )
+
+
+def test_momentum_signal_marks_top_names_only():
+    bars = _bars([0.003, 0.002, 0.001, 0.0, -0.001])
+    signal = REGISTRY["momentum"](bars, {"lookback": 60, "skip": 5, "top": 2})
+    assert signal.dtype == bool and signal.shape == bars.closes.shape
+    eligible = signal.any(axis=1)
+    assert eligible.sum() > 200
+    assert (signal[eligible].sum(axis=1) == 2).all()
+    assert not signal[:65].any()  # no history yet
+    late = signal[200:]
+    assert late[:, 0].all() and late[:, 1].all()  # the two strongest trends, every row
+    assert not late[:, 2:].any()
+
+
+def test_momentum_signal_uses_only_closes_before_the_entry_row():
+    bars = _bars([0.003, 0.002, 0.001, 0.0, -0.001])
+    params = {"lookback": 60, "skip": 0, "top": 2}
+    base = REGISTRY["momentum"](bars, params)
+    closes = bars.closes.copy()
+    closes[150:, :] = closes[150:, ::-1]  # rewrite the future from row 150 on
+    changed = REGISTRY["momentum"](bars._replace(closes=closes), params)
+    assert (base[:151] == changed[:151]).all()  # row 150 enters at its open, sees up to row 149
+
+
+def test_reversal_signal_marks_bottom_names():
+    bars = _bars([0.003, 0.002, 0.001, 0.0, -0.001], noise=0.0002)
+    signal = REGISTRY["reversal"](bars, {"lookback": 20, "bottom": 1})
+    eligible = signal.any(axis=1)
+    assert (signal[eligible].sum(axis=1) == 1).all()
+    assert signal[100:, 4].all()  # the steadily falling name is always the loser
+
+
+def test_signal_nan_rows_are_false():
+    bars = _bars([0.003, 0.002, 0.001, 0.0, -0.001])
+    opens, closes = bars.opens.copy(), bars.closes.copy()
+    closes[:, 0] = np.nan
+    opens[250:260, 1] = np.nan
+    nan_bars = bars._replace(opens=opens, closes=closes)
+    for name, params in (
+        ("momentum", {"lookback": 60, "skip": 5, "top": 2}),
+        ("reversal", {"lookback": 20, "bottom": 2}),
+        ("always", {}),
+    ):
+        signal = REGISTRY[name](nan_bars, params)
+        assert signal.dtype == bool
+        assert not signal[250:260, 1].any()  # no open, no entry
+        if name != "always":
+            assert not signal[:, 0].any()  # no closes, never ranked
+    assert REGISTRY["always"](nan_bars, {})[:, 0].all()
+
+
+def test_load_bars_refuses_test_split(tmp_path):
+    with pytest.raises(ValueError, match="test split is reserved"):
+        load_bars(tmp_path / "does-not-exist", ["AAA"], "test")
+
+
+def _write_symbol(root: Path, symbol: str, dates: np.ndarray) -> None:
+    folder = root / "1Day" / symbol
+    folder.mkdir(parents=True)
+    # Daily bars are stamped at 05:00 UTC, which is the same New York date all year.
+    stamps = (dates.astype("datetime64[s]").astype("int64") + 5 * 3600) * 1_000_000_000
+    n = len(dates)
+    price = 100.0 + np.arange(n, dtype=float)
+    table = pa.table(
+        {
+            "t": stamps,
+            "o": price,
+            "h": price + 1,
+            "l": price - 1,
+            "c": price + 0.5,
+            "v": np.full(n, 1000.0),
+            "vw": price,
+            "n": np.full(n, 10, dtype="int64"),
+        },
+        schema=SCHEMA,
+    )
+    pq.write_table(table, folder / "bars.parquet")
+
+
+def test_load_bars_cuts_rows_to_development_years(tmp_path):
+    dates = np.concatenate([_business_days("2022-01-03", 400), _business_days("2025-01-02", 20)])
+    _write_symbol(tmp_path, "AAA", dates)
+    _write_symbol(tmp_path, "BBB", dates[:-5])
+    bars = load_bars(tmp_path, ["AAA", "BBB"], "development")
+    years = bars.dates.astype("datetime64[Y]").astype(int) + 1970
+    assert years.max() == 2022 and years.min() == 2022
+    assert bars.symbols == ("AAA", "BBB")
+    assert bars.opens.shape == (len(bars.dates), 2) == bars.volumes.shape
+    assert bars.opens.dtype == np.float64
+    assert bars.dates[0] == "2022-01-03"
+    assert np.isfinite(bars.opens).all()
+    holdout = load_bars(tmp_path, ["AAA"], "holdout")
+    assert set(holdout.dates.astype("datetime64[Y]").astype(int) + 1970) == {2023}
+
+
+def test_run_idea_always_signal_has_zero_excess_before_costs():
+    bars = _bars([0.001, 0.0005, 0.0, 0.0008])
+    half = np.full(4, 1.5)
+    spec = IdeaSpec(name="hold", signal="always", params={}, hold=1)
+    result = run_idea(spec, bars, half_spreads=half, trials=1)
+    assert isinstance(result, IdeaResult)
+    # Excess is measured against the cost-free equal-weight benchmark, so holding
+    # everything for a day loses exactly the round trip: 2 * (1.5 + 1.0) bp.
+    assert result.excess_bp == pytest.approx(-5.0, abs=1e-6)
+    benchmark = (bars.opens[1:] / bars.opens[:-1] - 1).mean() * 1e4
+    assert result.net_bp == pytest.approx(benchmark - 5.0, abs=0.05)
+    assert result.net_bp_3x == pytest.approx(benchmark - 15.0, abs=0.05)
+    assert result.n_trades == 399 * 4  # the last row has no exit
+    assert result.trials == 1
+
+
+def test_run_idea_passes_only_when_ci_low_positive_and_3x_positive():
+    trending = _bars([0.004, 0.003, 0.0, -0.001, 0.0])
+    spec = IdeaSpec("trend", "momentum", {"lookback": 40, "skip": 0, "top": 2}, hold=5)
+    good = run_idea(spec, trending, half_spreads=np.full(5, 1.5), trials=10)
+    assert good.ci_low_bp > 0 and good.net_bp_3x > 0 and good.passed
+    assert 0.0 <= good.deflated_sharpe <= 1.0 and good.sharpe > 0
+
+    falling = _bars([-0.003, -0.002, -0.001, -0.002, -0.003])
+    bad = run_idea(spec, falling, half_spreads=np.full(5, 1.5), trials=10)
+    assert bad.ci_low_bp < 0 and not bad.passed
+
+    # Edge survives 1x costs but not 3x: pass requires both.
+    thin = _bars([0.0004, 0.0003, 0.0, 0.0, 0.0], noise=0.0001)
+    expensive = np.full(5, 15.0)  # 80 bp gross per hold vs 32 bp (1x) and 96 bp (3x)
+    spec1 = IdeaSpec("thin", "always", {}, hold=20, symbols=("S0", "S1"))
+    result = run_idea(spec1, thin, half_spreads=expensive, trials=1)
+    assert result.ci_low_bp > 0 and result.net_bp_3x < 0 and not result.passed
+
+
+def test_run_idea_restricts_to_symbols_and_refuses_test_split():
+    bars = _bars([0.001, 0.0, 0.002])
+    spec = IdeaSpec("sub", "always", {}, hold=1, symbols=("S2",))
+    result = run_idea(spec, bars, half_spreads=np.zeros(3), trials=1)
+    assert result.n_trades == 399
+    with pytest.raises(ValueError, match="test split is reserved"):
+        run_idea(
+            IdeaSpec("t", "always", {}, hold=1, split="test"),
+            bars,
+            half_spreads=np.zeros(3),
+            trials=1,
+        )
+    with pytest.raises(ValueError, match="half_spreads"):
+        run_idea(spec, bars, half_spreads=np.zeros(2), trials=1)
+
+
+def test_run_idea_never_reads_rows_after_the_split():
+    """Opens past 2022 are poisoned; development results must not move."""
+    bars = _bars([0.002, 0.001, 0.0], days=1900, start="2016-01-04")
+    spec = IdeaSpec("trend", "momentum", {"lookback": 40, "skip": 0, "top": 1}, hold=5)
+    base = run_idea(spec, bars, half_spreads=np.full(3, 1.5), trials=1)
+    late = bars.dates.astype("datetime64[Y]").astype(int) + 1970 >= 2023
+    assert late.any()
+    opens = bars.opens.copy()
+    opens[late] *= 1000.0
+    poisoned = run_idea(spec, bars._replace(opens=opens), half_spreads=np.full(3, 1.5), trials=1)
+    assert poisoned == base
+
+
+def test_result_row_is_single_line():
+    spec = IdeaSpec("name|with pipe", "momentum", {"lookback": 20, "top": 3}, hold=5)
+    result = IdeaResult(
+        spec=spec,
+        n_trades=120,
+        net_bp=12.5,
+        ci_low_bp=1.2,
+        ci_high_bp=23.0,
+        positive_share=0.55,
+        net_bp_3x=3.1,
+        excess_bp=4.0,
+        sharpe=0.8,
+        deflated_sharpe=0.7,
+        trials=40,
+        passed=True,
+    )
+    row = result_row(result, "2026-12-21")
+    assert "\n" not in row and row.startswith("| 2026-12-21 |") and row.endswith("|")
+    assert row.replace("\\|", "").count("|") == 15  # 14 cells, escaped pipe is text
+    assert "pass" in row.lower()
