@@ -10,15 +10,25 @@ sleeve set is frozen. The reserved test years are refused. The deflated Sharpe c
 every idea in docs/research/idea-ledger.md (with its 124 prior variants) plus the
 sleeves.
 
+`--series DIR` (repeatable) adds a model sleeve: DIR is a variant directory written by
+`scripts/sleeve_search.py` (`artifacts/sleeves/<variant>`), whose out-of-sample daily
+returns (`oos-daily.npy`, `oos-dates.npy`) become a `SeriesSleeve` named
+`sleeve-<variant>`. The series carries its own 1x costs, so the 3x run does not reprice it.
+
     .venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development \\
         --out docs/portfolio-backtest-results.md
+    .venv/bin/python scripts/portfolio_backtest.py --series artifacts/sleeves/<variant>
 """
 
 import argparse
+import json
 import math
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -34,6 +44,7 @@ from hft.portfolio.backtest import (
     simulate,
     success_report,
 )
+from hft.portfolio.sleeve import Horizon, SeriesSleeve
 from hft.portfolio.sleeves.fallback import FallbackSleeve
 from hft.portfolio.sleeves.momentum import MomentumSleeve
 
@@ -57,6 +68,7 @@ class Scope:
     stress_year: int = STRESS_YEAR
     trials: int = 0
     holdout: bool = False
+    series: tuple[str, ...] = ()  # variant directories given with --series, for the command
 
 
 def universe_symbols() -> list[str]:
@@ -68,6 +80,35 @@ def universe_half_spreads(symbols: list[str]) -> dict[str, float]:
     """Estimated half-spread in bp for each of `symbols`."""
     spreads = {s.ticker: s.half_spread_bps for s in UNIVERSE}
     return {name: float(spreads[name]) for name in symbols}
+
+
+def load_series_sleeve(folder: Path) -> SeriesSleeve:
+    """A `SeriesSleeve` from a sleeve-search variant directory.
+
+    Reads `oos-daily.npy`, `oos-dates.npy` and `config.json` (its `variant` id names the
+    sleeve `sleeve-<variant>`, its `horizon` is the sleeve's horizon). Raises
+    `FileNotFoundError` naming the first missing file.
+    """
+    folder = Path(folder)
+    paths = {name: folder / name for name in ("oos-daily.npy", "oos-dates.npy", "config.json")}
+    for name, path in paths.items():
+        if not path.is_file():
+            raise FileNotFoundError(f"{name} not found in {folder}")
+    config = json.loads(paths["config.json"].read_text())
+    return SeriesSleeve(
+        f"sleeve-{config.get('variant', folder.name)}",
+        Horizon(config["horizon"]),
+        np.load(paths["oos-dates.npy"]),
+        np.load(paths["oos-daily.npy"]),
+    )
+
+
+def _series_label(folder: Path) -> str:
+    """The directory as shown in the report command: repo-relative, never an absolute path."""
+    try:
+        return Path(folder).resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return f"artifacts/sleeves/{Path(folder).name}"
 
 
 def load_run_bars(root: Path, symbols: list[str], holdout: bool) -> Bars:
@@ -113,7 +154,8 @@ def render(
         "# Portfolio backtest: results",
         "",
         (
-            f"This is the {kind} of the portfolio core: the {sleeve_names} sleeve and a "
+            f"This is the {kind} of the portfolio core: the {sleeve_names} "
+            f"{'sleeves' if len(scope.sleeves) > 1 else 'sleeve'} and a "
             f"trend-filtered fallback (five lowest-spread names, cash below the 200-session "
             f"trend), blended daily by the evidence-based allocator. Bars run from "
             f"{scope.first_date} to {scope.last_date} on {scope.symbols} symbols with "
@@ -127,6 +169,7 @@ def render(
         "```bash",
         ".venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development"
         + (" --holdout" if scope.holdout else "")
+        + "".join(f" --series {path}" for path in scope.series)
         + " --out docs/portfolio-backtest-results.md",
         "```",
         "",
@@ -225,6 +268,17 @@ def render(
             "May 2017 and on one day in December 2018. The bias is pessimistic; the floor moves "
             "to unadjusted prices in a repository-wide follow-up."
         ),
+    ]
+    if scope.series:
+        lines += [
+            (
+                "- Series sleeves replay precomputed out-of-sample returns (2019-2022) with the "
+                "costs of the sleeve search at 1x. The 3x run does not reprice them, so its "
+                "stress applies only to the momentum sleeve and the fallback; the series' own "
+                "3x result is in the sleeve search results."
+            ),
+        ]
+    lines += [
         "- The allocator here sees only backtest returns, never paper results.",
         (
             "- A sleeve with no probability of backtest overfitting (PBO) estimate counts as "
@@ -256,19 +310,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ledger", type=Path, default=LEDGER, help="idea ledger whose rows count as trials"
     )
+    parser.add_argument(
+        "--series",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="sleeve-search variant directory whose out-of-sample returns become a sleeve "
+        "(repeatable)",
+    )
     return parser
 
 
 def run(
-    bars: Bars, half_spreads: dict[str, float], holdout: bool, ledger: Path = LEDGER
+    bars: Bars,
+    half_spreads: dict[str, float],
+    holdout: bool,
+    ledger: Path = LEDGER,
+    series: Sequence[SeriesSleeve] = (),
+    series_paths: Sequence[str] = (),
 ) -> tuple[str, dict, dict]:
     """Simulate at 1x and 3x costs; return the markdown and both reports.
 
-    The deflated Sharpe counts every trial in `ledger` (prior variants plus ledger rows)
-    plus one per sleeve in this run.
+    The momentum sleeve and any `series` sleeves are blended with the fallback. The
+    deflated Sharpe counts every trial in `ledger` (prior variants plus ledger rows)
+    plus one per sleeve in this run. `series_paths` are shown in the report's command.
     """
     config = BacktestConfig()
-    sleeves = [MomentumSleeve(top=10)]
+    sleeves = [MomentumSleeve(top=10), *series]
     trials = ledger_trials(ledger) + len(sleeves)
     years = HOLDOUT_YEARS if holdout else DEVELOPMENT_YEARS
     results: list[BacktestResult] = []
@@ -289,6 +358,7 @@ def run(
         years=years,
         trials=trials,
         holdout=holdout,
+        series=tuple(series_paths),
     )
     return render(reports[0], reports[1], results[0].weights_by_date, scope), *reports
 
@@ -309,11 +379,17 @@ def main(argv: list[str] | None = None) -> int:
         )
     symbols = universe_symbols()
     try:
+        series = [load_series_sleeve(folder) for folder in args.series]
         bars = load_run_bars(args.root, symbols, args.holdout)
     except FileNotFoundError as error:
         parser.exit(2, f"error: {error}\n")
     text, report_1x, report_3x = run(
-        bars, universe_half_spreads(list(bars.symbols)), args.holdout, args.ledger
+        bars,
+        universe_half_spreads(list(bars.symbols)),
+        args.holdout,
+        args.ledger,
+        series,
+        [_series_label(folder) for folder in args.series],
     )
     args.out.write_text(text)
     for label, report in (("1x", report_1x), ("3x", report_3x)):

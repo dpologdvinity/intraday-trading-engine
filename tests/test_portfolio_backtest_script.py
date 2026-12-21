@@ -189,3 +189,55 @@ def test_render_verdict_needs_a_positive_3x_run():
     assert "**Result: FAIL.**" in text
     assert "3x-cost run must have a positive total return" in text
     assert "**Result: PASS.**" in module.render(_report(True), _report(True), _weights(3))
+
+
+def _series_dir(root: Path, variant: str = "abc123def456", horizon: str = "overnight") -> Path:
+    """A variant directory like `artifacts/sleeves/<id>`: config, out-of-sample returns, dates."""
+    folder = root / variant
+    folder.mkdir(parents=True)
+    days = np.arange(np.datetime64("2019-01-02"), np.datetime64("2023-01-01"))
+    days = days[np.is_busday(days)]
+    rng = np.random.default_rng(7)
+    np.save(folder / "oos-daily.npy", rng.normal(0.0004, 0.004, len(days)))
+    np.save(folder / "oos-dates.npy", days.astype("U10"))
+    (folder / "config.json").write_text(
+        f'{{"variant": "{variant}", "horizon": "{horizon}", "name": "{horizon}-m1-topall-default"}}'
+    )
+    return folder
+
+
+def test_load_series_sleeve_names_it_after_the_variant_and_takes_its_horizon(tmp_path):
+    module = _module()
+    folder = _series_dir(tmp_path)
+    sleeve = module.load_series_sleeve(folder)
+    assert sleeve.name == "sleeve-abc123def456"
+    assert sleeve.horizon == "overnight"
+    assert sleeve.covers("2019-01-02") and not sleeve.covers("2018-12-31")
+    saved = np.load(folder / "oos-daily.npy")
+    assert sleeve.daily_return("2019-01-02") == pytest.approx(float(saved[0]))
+
+
+def test_load_series_sleeve_rejects_a_directory_without_the_series(tmp_path):
+    module = _module()
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(FileNotFoundError, match="oos-daily.npy"):
+        module.load_series_sleeve(tmp_path / "empty")
+
+
+def test_cli_series_sleeve_appears_in_the_allocation_rows_and_the_command(monkeypatch, tmp_path):
+    module = _module()
+    _patch(module, monkeypatch, [])
+    first = _series_dir(tmp_path / "sleeves", "aaa111aaa111", "intraday")
+    second = _series_dir(tmp_path / "sleeves", "bbb222bbb222", "overnight")
+    ledger = tmp_path / "ledger.md"
+    ledger.write_text("")
+    out = tmp_path / "r.md"
+    args = ["--out", str(out), "--ledger", str(ledger), "--series", str(first)]
+    assert module.main([*args, "--series", str(second)]) == 0
+    text = out.read_text()
+    header = next(line for line in text.splitlines() if line.startswith("| Date |"))
+    assert "momentum" in header and "sleeve-aaa111aaa111" in header
+    assert "sleeve-bbb222bbb222" in header and header.rstrip().endswith("fallback |")
+    assert "--series" in text and "/home/" not in text
+    assert "counts 127 trials" in text  # 124 prior + no ledger rows + momentum + 2 series
+    assert "does not reprice them" in text
