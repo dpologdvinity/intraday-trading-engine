@@ -129,6 +129,7 @@ def make(tmp_path, clock, exchange, *, shadow_only=False, bars=history, calls=No
             identity="run",
             clock=clock,
             book_class=OvernightBook,
+            total_budget=portfolio.total_budget,
         )
     config = OvernightConfig(
         "test",
@@ -199,8 +200,8 @@ def test_config_loads_the_paper_file_and_rejects_bad_settings(tmp_path):
     assert paper.sleeves[1].validation_series == ROOT / "artifacts/portfolio/momentum-oos"
     assert 0 < len(paper.symbols) <= SCHEDULED_SYMBOLS
     budgets = book_budgets(paper)
-    assert budgets[("momentum", "AAPL")] == Decimal("200.00")  # 0.40 x 5000 / 10
-    assert budgets[("fallback", "AAPL")] == Decimal("1000.00")  # 1.0 x 5000 / 5
+    assert budgets[("momentum", "AAPL")] == Decimal("2000.00")  # the sleeve's 0.40 x 5000
+    assert budgets[("fallback", "AAPL")] == Decimal("5000.00")  # the fallback's 1.0 x 5000
 
     def broken(old, new):
         path = tmp_path / "bad.toml"
@@ -344,7 +345,7 @@ def test_targets_sized_by_weight_times_budget_and_gated_on_traded_price(tmp_path
     clock = Clock(PRE_OPEN)
     exchange = Exchange(clock, quotes)
     broker, runner, _ = make(tmp_path, clock, exchange)
-    assert broker.book("momentum", "AAPL").account.initial_cash == Decimal(200)  # 0.4 x 1000 / 2
+    assert broker.book("momentum", "AAPL").account.initial_cash == Decimal(400)  # 0.4 x 1000
     summary = run(broker, runner, DAY1.open_ns + 30 * MINUTE)
     assert broker.extra["portfolio"]["weights"]["momentum"] == pytest.approx(0.05)  # probation
     # Only AAPL: BAC's $1.40 traded price fails the gate; AAPL passes because its traded
@@ -384,6 +385,33 @@ def test_a_sleeve_cut_to_weight_zero_sells_its_holdings_then_goes_shadow(tmp_pat
     assert Decimal(summary["momentum/AAPL"]["position"]) == 0
     shadow = [r for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "shadow"]
     assert [(r["session"], r["target_weight"]) for r in shadow] == [("2025-01-07", 0.5)]
+
+
+def test_a_sleeve_run_needs_only_the_total_budget_in_free_cash(tmp_path):
+    from hft.trading.command import ROOT
+
+    paper = load_config(ROOT / "configs" / "portfolio-paper.toml")
+    budgets = book_budgets(paper)
+    assert paper.total_budget == Decimal(5000)
+
+    def start(cash):
+        clock = Clock(PRE_OPEN)
+        broker = PortfolioBroker(
+            Exchange(clock, quotes, cash=cash),
+            budgets,
+            Costs(0, 0),
+            lambda key: budget_gateway(budgets[key]),
+            run_dir=tmp_path / f"state-{cash}",
+            identity="run",
+            clock=clock,
+            book_class=OvernightBook,
+            total_budget=paper.total_budget,
+        )
+        broker.close()
+
+    start(Decimal(5000))  # exactly the total budget: the run starts
+    with pytest.raises(ValueError, match="cash"):
+        start(Decimal("4999.99"))
 
 
 def test_a_holding_is_trimmed_only_in_a_resizing_session(tmp_path):

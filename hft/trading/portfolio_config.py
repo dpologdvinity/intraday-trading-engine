@@ -35,9 +35,17 @@ Semantics:
   is clipped to it. The non-fallback fractions must sum to at most 1. The single fallback
   sleeve receives the allocator's remainder, clipped to its own fraction.
 - Every traded sleeve (momentum, fallback) gets one book per symbol. A book's budget is
-  `fraction x total_budget / slots`, where `slots` is how many names the sleeve holds at
-  most (`top` or `names`), so a book can always hold its largest possible target. Books
-  of names a sleeve does not hold keep their budget as idle cash (see `book_budgets`).
+  its sleeve's whole capital, `fraction x total_budget`, as a soft cap (see
+  `book_budgets`): the books of one sleeve share that capital, so their budgets overlap.
+  The broker's start check needs only `total_budget` in free cash (the non-fallback
+  fractions sum to at most 1 and the fallback gets only the remainder). In a portfolio run
+  the operative limits are the account-wide `AccountGuard` (daily loss and drawdown on
+  `total_budget` plus profit), the broker's own cash check on every buy and, from Task 4,
+  the per-sleeve multi-day drawdown guard. The per-book budget gateway limits (fractions
+  of a book's budget) are not operative.
+- The run identity hashes this file's bytes. Things it only points to are not part of
+  the identity: the membership of `universe = "ml"` (`hft.ml.universe`) and the contents
+  of `validation_series` directories (the evidence is expected to change).
 - `validation_series` is a directory with `oos-daily.npy`, `oos-dates.npy` and
   `config.json` (the `scripts/portfolio_backtest.py --series` layout), relative to the
   repository root. It may be absent: the runner then treats the validation evidence as
@@ -227,18 +235,19 @@ class PortfolioConfig:
 
 
 def book_budgets(config: PortfolioConfig) -> dict[BookKey, Decimal]:
-    """Dollar budget per `(sleeve, symbol)` book: `fraction x total_budget / slots`.
+    """Dollar budget per `(sleeve, symbol)` book: the sleeve's capital, `fraction x total`.
 
-    Every traded sleeve gets a book for every symbol, because any symbol may be chosen.
-    The sum over books is larger than `total_budget` (idle cash in books of names a sleeve
-    does not hold) and must fit the paper account's cash; the runner sizes positions
-    against `total_budget`, never against the sum. Cents are rounded down.
+    Every traded sleeve gets a book for every symbol, because any symbol may be chosen, and
+    each book may hold up to the sleeve's whole capital (a soft cap; the books of a sleeve
+    share it). The sum over books is therefore not the cash the run needs: the broker is
+    started with `total_budget` for that, and the runner sizes positions against
+    `total_budget`, never against book cash. Cents are rounded down.
     """
     budgets: dict[BookKey, Decimal] = {}
     for sleeve in config.sleeves:
         if not sleeve.traded:
             continue
-        per_book = config.total_budget * Decimal(str(sleeve.fraction)) / sleeve.slots
+        per_book = config.total_budget * Decimal(str(sleeve.fraction))
         per_book = per_book.quantize(CENT, ROUND_DOWN)
         if per_book <= 0:
             raise ValueError(f"sleeve {sleeve.name}: book budget rounds to zero")

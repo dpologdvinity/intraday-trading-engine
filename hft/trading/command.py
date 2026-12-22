@@ -63,6 +63,12 @@ def _budget_key(key) -> str:
 def run_identity(
     budgets, strategy, *, daily_loss, max_drawdown, max_spread_bps, engine, engine_version, feed
 ):
+    """Hash of everything that must not change within one run (state refuses a new one).
+
+    For `portfolio:<toml>` the config file's bytes are hashed, not what it points to: the
+    membership of `universe = "ml"` and the validation series' contents are outside the
+    identity (the evidence is meant to change from week to week).
+    """
     bundle = None
     if strategy.name == "portfolio":
         bundle = hashlib.sha256(Path(strategy.bundle).read_bytes()).hexdigest()
@@ -230,6 +236,9 @@ def _run_overnight(args, name, budgets, strategy, identity, client, calendar, po
             identity=identity,
             clock=time.time_ns,
             book_class=OvernightBook,
+            # A portfolio's books overlap (each may hold its sleeve's capital): the account
+            # needs only the total budget in free cash.
+            total_budget=None if portfolio is None else portfolio.total_budget,
         )
     symbols = portfolio.symbols if portfolio is not None else tuple(budgets)
     try:

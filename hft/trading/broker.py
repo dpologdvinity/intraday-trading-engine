@@ -89,8 +89,26 @@ class SymbolBook(AlpacaBroker):
 
 class PortfolioBroker:
     def __init__(
-        self, client, budgets, costs, risk_factory, *, run_dir, identity, clock, book_class=None
+        self,
+        client,
+        budgets,
+        costs,
+        risk_factory,
+        *,
+        run_dir,
+        identity,
+        clock,
+        book_class=None,
+        total_budget=None,
     ):
+        """`total_budget` (sleeve runs only) is the most the run ever deploys; the start
+        check compares the account's free cash with it instead of the sum of book budgets.
+
+        A portfolio run gives every book its sleeve's whole capital as a soft cap, so books
+        of the same sleeve share one capital and their budgets overlap: their sum says
+        nothing about the cash the run needs. Legacy runs (and sleeve runs without it) keep
+        the sum of the book budgets.
+        """
         if client.mode != "broker-paper":
             raise ValueError("multi-stock trading runs on the paper account only")
         if not budgets:
@@ -98,6 +116,10 @@ class PortfolioBroker:
         self.client, self.clock, self.identity = client, clock, identity
         book_class = book_class or SymbolBook
         self.sleeved = self._sleeved(budgets)
+        if total_budget is not None:
+            total_budget = decimal(total_budget)
+            if not self.sleeved or not total_budget.is_finite() or total_budget <= 0:
+                raise ValueError("total_budget is a positive amount for sleeve runs only")
         self.budgets = {
             key if self.sleeved else (DEFAULT_SLEEVE, key): decimal(b) for key, b in budgets.items()
         }
@@ -163,7 +185,10 @@ class PortfolioBroker:
                         )
                     ),
                 )
-                if sum(self.budgets.values(), Decimal(0)) > free:
+                needed = (
+                    sum(self.budgets.values(), Decimal(0)) if total_budget is None else total_budget
+                )
+                if needed > free:
                     raise ValueError("stock budgets exceed the paper account's non-borrowed cash")
                 self.remote_initial_cash = decimal(self.account_snapshot["cash"])
                 self.cash_anchor = None
