@@ -1,4 +1,6 @@
 import importlib.util
+import json
+from decimal import Decimal
 from pathlib import Path
 
 from hft.calendar import calendar_from_records
@@ -360,3 +362,135 @@ def test_stray_subfolders_do_not_add_sleeves_to_a_legacy_report(tmp_path):
         "demo", module.load_trades(tmp_path), module.load_sessions(tmp_path), (), []
     )
     assert again == plain
+
+
+def _write_allocator(path, rows):
+    """`allocator.jsonl` as the portfolio runner writes it: plain JSON lines, no hash chain."""
+    path.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+
+
+def _write_capital(path, sleeve, symbol, capitals):
+    """A sleeve journal with one equity row per session carrying `sleeve_capital`."""
+    log = EventLog(path, clock=lambda: 1_760_124_900 * NS)
+    log.write("start", event_ns=1, sleeve=sleeve)
+    for session, capital in capitals.items():
+        log.write(
+            "equity",
+            event_ns=1_759_952_100 * NS,
+            symbol=symbol,
+            equity="100",
+            cash="100",
+            position="0",
+            session=session,
+            sleeve_capital=capital,
+        )
+    log.close()
+
+
+ALLOCATIONS = [
+    {
+        "session": "2025-10-06",
+        "weights": {"momentum": 0.0},
+        "fallback": 1.0,
+        "reasons": {"momentum": "no validation evidence"},
+        "evidence": {"applied_weights": {"fallback": 1.0, "momentum": 0.0}},
+    },
+    {
+        "session": "2025-10-13",
+        "weights": {"momentum": 0.4},
+        "fallback": 0.6,
+        "reasons": {"momentum": "kelly weight 0.4"},
+        "evidence": {"applied_weights": {"fallback": 0.6, "momentum": 0.4}},
+    },
+]
+
+
+def _write_portfolio_run(tmp_path):
+    day8, day9 = 1_759_952_100 * NS, 1_760_038_500 * NS
+    entry = day8 - 3600 * NS
+    _write_trade(tmp_path / "fallback" / "KO-1.jsonl", "KO", entry, day8, "4")
+    _write_trade(tmp_path / "fallback" / "KO-2.jsonl", "KO", entry + NS * 86400, day9, "2")
+    _write_trade(tmp_path / "momentum" / "KO-1.jsonl", "KO", entry, day8, "-1")
+    capital = {"2025-10-08": "3000", "2025-10-09": "3000"}
+    _write_capital(tmp_path / "fallback" / "KO-3.jsonl", "fallback", "KO", capital)
+    capital = {"2025-10-08": "2000", "2025-10-09": "2000"}
+    _write_capital(tmp_path / "momentum" / "KO-3.jsonl", "momentum", "KO", capital)
+    _write_allocator(tmp_path / "allocator.jsonl", ALLOCATIONS)
+
+
+def test_allocator_log_in_the_run_folder_is_not_read_as_a_journal(tmp_path):
+    """allocator.jsonl is plain JSON lines: the journal readers must skip it, not fail on it."""
+    _write_portfolio_run(tmp_path)
+    module = _module()
+    assert "allocator.jsonl" not in {p.name for _, _, p in module.journal_files(tmp_path)}
+    assert len(module.load_trades(tmp_path)) == 3
+    module.load_sessions(tmp_path)
+    module.load_open_lots(tmp_path)
+    rows = module.load_allocations(tmp_path)
+    assert [r["session"] for r in rows] == ["2025-10-06", "2025-10-13"]
+
+
+def test_load_allocations_skips_a_torn_last_line_and_a_missing_file(tmp_path):
+    module = _module()
+    assert module.load_allocations(tmp_path) == []
+    (tmp_path / "allocator.jsonl").write_text(
+        json.dumps(ALLOCATIONS[0]) + '\n{"session": "2025-10-13", "wei'
+    )
+    assert [r["session"] for r in module.load_allocations(tmp_path)] == ["2025-10-06"]
+
+
+def test_load_capitals_keeps_one_value_per_sleeve_and_session(tmp_path):
+    _write_portfolio_run(tmp_path)
+    capitals = _module().load_capitals(tmp_path)
+    assert capitals == {
+        "fallback": {"2025-10-08": Decimal(3000), "2025-10-09": Decimal(3000)},
+        "momentum": {"2025-10-08": Decimal(2000), "2025-10-09": Decimal(2000)},
+    }
+
+
+def test_portfolio_markdown_reports_percent_on_sleeve_capital_weights_and_months(tmp_path):
+    _write_portfolio_run(tmp_path)
+    module = _module()
+    text = module.markdown(
+        "portfolio",
+        module.load_trades(tmp_path),
+        module.load_sessions(tmp_path),
+        (),
+        module.load_open_lots(tmp_path),
+        allocations=module.load_allocations(tmp_path),
+        capitals=module.load_capitals(tmp_path),
+    )
+    assert (
+        "| Sleeve | Trades | Net $ | Capital | Net % of capital | Win days | Win-day share |"
+        in text
+    )
+    assert "| fallback | 2 | +6.00 | 3000.00 | +0.20% | 2 | 100% |" in text
+    assert "| momentum | 1 | -1.00 | 2000.00 | -0.05% | 0 | 0% |" in text
+    assert "| Portfolio | 3 | +5.00 | 5000.00 | +0.10% | 2 | 100% |" in text
+    assert "## Allocator weights" in text
+    assert "| Session | fallback | momentum |" in text
+    assert "| 2025-10-06 | 100.0% | 0.0% |" in text
+    assert "| 2025-10-13 | 60.0% | 40.0% |" in text
+    assert "- momentum: kelly weight 0.4" in text
+    assert "| Month | Net $ | Capital | Net % |" in text
+    assert "| 2025-10 | +5.00 | 5000.00 | +0.10% |" in text
+
+
+def test_portfolio_markdown_without_capital_shows_dashes_not_zero(tmp_path):
+    """A sleeve that never marked has no capital: its percent is unknown, not 0%."""
+    _write_trade(
+        tmp_path / "alpha" / "KO-1.jsonl", "KO", 1_759_948_500 * NS, 1_759_952_100 * NS, "4"
+    )
+    module = _module()
+    text = module.markdown(
+        "portfolio",
+        module.load_trades(tmp_path),
+        module.load_sessions(tmp_path),
+        (),
+        (),
+        allocations=ALLOCATIONS,
+        capitals={},
+    )
+    assert "| alpha | 1 | +4.00 | - | - | 1 | 100% |" in text
+    assert "| 2025-10 | +4.00 | - | - |" in text
+    assert "| momentum | 0 | +0.00 | - | - | 0 | - |" in text  # allocated but never traded
