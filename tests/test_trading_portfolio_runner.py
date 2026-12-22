@@ -1,0 +1,503 @@
+"""Tests for the portfolio paper runner: config, allocation, shadow rows, sizing, restarts.
+
+Everything is synthetic: the fake paper exchange and clock from
+`tests/test_trading_overnight.py`, hand-made daily bars, a patched daily refresh and bars
+loader, so no network, no credentials and no read of the real `data/`. These tests take
+the same account lock as the broker and overnight tests: run them one file at a time.
+"""
+
+import asyncio
+import json
+from datetime import date
+from decimal import Decimal
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from test_trading_overnight import DAY1, DAY2, Clock, Exchange
+
+from hft.account import Costs
+from hft.data import NS
+from hft.ideas.signals import Bars
+from hft.logs import EventLog
+from hft.state import AccountStateStore
+from hft.strategies import parse_strategy
+from hft.trading.broker import PortfolioBroker
+from hft.trading.budget import budget_gateway
+from hft.trading.overnight import OvernightBook, OvernightConfig
+from hft.trading.portfolio_config import book_budgets, load_config
+from hft.trading.portfolio_runner import PortfolioRunner, ShadowBroker, at_new_york
+
+MINUTE = 60 * NS
+PRE_OPEN = DAY1.open_ns - 90 * MINUTE  # 08:00 New York
+SYMBOLS = ("AAPL", "AMD", "BAC")  # real tickers, so the universe's half-spreads apply
+# Latest trades: AAPL is the strongest name, BAC the second but trades at $1.40, where the
+# half-cent floor alone costs 36 bp a side; AMD is the weakest.
+LIVE = {"AAPL": Decimal(75), "AMD": Decimal(400), "BAC": Decimal("1.4")}
+
+CONFIG = """
+total_budget = 1000
+k = 2.0
+symbols = ["AAPL", "AMD", "BAC"]
+allocate_weekday = 0
+
+[multiday_drawdown]
+momentum = 0.08
+fallback = 0.10
+
+[[sleeves]]
+name = "fallback"
+kind = "fallback"
+fraction = 1.0
+names = 2
+trend_window = 1000   # longer than the history: the fallback stays in cash
+
+[[sleeves]]
+name = "momentum"
+kind = "momentum"
+fraction = 0.4
+top = 2
+validation_series = "series/momentum"
+"""
+
+
+def quotes(symbol, at):
+    return LIVE[symbol]
+
+
+def history(through="2024-12-31", *, factors=True) -> Bars:
+    """Daily rows from 2023-12-01 through `through`, as the live loader returns them.
+
+    Closes exist only where 12-1 momentum looks (December 2023, and from November 2024
+    on). AAPL's adjusted closes are 0.50 -> 0.75 with a factor of 100 (traded $50 -> $75,
+    a later split), BAC 1.00 -> 1.40 with no adjustment, AMD 400 -> 404.
+    """
+    end = np.datetime64(through) + np.timedelta64(1, "D")
+    dates = np.arange(np.datetime64("2023-12-01"), end)
+    months = dates.astype("datetime64[M]")
+    closes = np.full((len(dates), 3), np.nan)
+    for column, (early, late) in enumerate([(0.5, 0.75), (400.0, 404.0), (1.0, 1.4)]):
+        closes[months == np.datetime64("2023-12"), column] = early
+        closes[months >= np.datetime64("2024-11"), column] = late
+    table = np.ones_like(closes)
+    table[:, 0] = 100.0
+    return Bars(
+        dates.astype(str),
+        closes.copy(),
+        closes.copy(),
+        closes.copy(),
+        closes,
+        np.ones_like(closes),
+        SYMBOLS,
+        table if factors else None,
+    )
+
+
+def write_series(tmp_path, daily):
+    """A validation series directory in the `portfolio_backtest.py --series` layout."""
+    folder = tmp_path / "series" / "momentum"
+    folder.mkdir(parents=True)
+    days = np.arange(
+        np.datetime64("2021-01-04"), np.datetime64("2021-01-04") + np.timedelta64(len(daily), "D")
+    )
+    np.save(folder / "oos-daily.npy", np.asarray(daily, float))
+    np.save(folder / "oos-dates.npy", days.astype(str))
+    (folder / "config.json").write_text(json.dumps({"variant": "momentum", "horizon": "weeks"}))
+
+
+PROBATION_SERIES = np.full(30, 0.001)  # positive but flat: probation, never DSR-funded
+
+
+def make(tmp_path, clock, exchange, *, shadow_only=False, bars=history, calls=None, prices=None):
+    """A broker and runner on the fake exchange; `calls` records refreshes and bar loads."""
+    path = tmp_path / "portfolio.toml"
+    if not path.exists():
+        path.write_text(CONFIG)
+    portfolio = load_config(path, root=tmp_path)
+    budgets = book_budgets(portfolio)
+    if shadow_only:
+        broker = ShadowBroker(
+            exchange, budgets, Costs(0, 0), run_dir=tmp_path / "state", identity="run", clock=clock
+        )
+    else:
+        broker = PortfolioBroker(
+            exchange,
+            budgets,
+            Costs(0, 0),
+            lambda key: budget_gateway(budgets[key]),
+            run_dir=tmp_path / "state",
+            identity="run",
+            clock=clock,
+            book_class=OvernightBook,
+        )
+    config = OvernightConfig(
+        "test",
+        portfolio.symbols,
+        budgets,
+        parse_strategy(f"portfolio:{path}"),
+        log_dir=tmp_path / "logs",
+        run_dir=tmp_path / "state",
+    )
+    calls = {"refresh": [], "bars": []} if calls is None else calls
+
+    def refresh(root, symbols, *, end):
+        calls["refresh"].append((end, clock()))
+
+    def load(root, symbols, *, through):
+        calls["bars"].append((through, clock()))
+        return bars(through)
+
+    latest = prices or quotes
+    runner = PortfolioRunner(
+        config,
+        broker,
+        [DAY1, DAY2],
+        portfolio=portfolio,
+        data_root=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+        clock=clock,
+        sleep=clock.sleep,
+        prices=lambda symbols: {s: (latest(s, clock()), clock()) for s in symbols},
+        refresh=refresh,
+        load_bars=load,
+        shadow_only=shadow_only,
+        trials=1,
+    )
+    return broker, runner, calls
+
+
+def run(broker, runner, until):
+    try:
+        return asyncio.run(runner.run(until_ns=until))
+    finally:
+        broker.close()
+
+
+def rows(tmp_path, sleeve, symbol):
+    found = []
+    for path in sorted((tmp_path / "logs" / sleeve).glob(f"{symbol}-*.jsonl")):
+        found += [json.loads(line) for line in path.read_text().splitlines()]
+    return found
+
+
+def allocator_rows(tmp_path):
+    path = tmp_path / "logs" / "allocator.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_config_loads_the_paper_file_and_rejects_bad_settings(tmp_path):
+    from hft.trading.command import ROOT, SCHEDULED_SYMBOLS
+
+    paper = load_config(ROOT / "configs" / "portfolio-paper.toml")
+    assert paper.total_budget == Decimal(5000) and paper.k == 2.0
+    assert [(s.name, s.kind, s.fraction) for s in paper.sleeves] == [
+        ("fallback", "fallback", 1.0),
+        ("momentum", "momentum", 0.4),
+    ]
+    assert paper.multiday_drawdown == {"momentum": 0.08, "fallback": 0.10}
+    assert paper.sleeves[1].params["top"] == 10 and paper.fallback.params["names"] == 5
+    assert paper.sleeves[1].validation_series == ROOT / "artifacts/portfolio/momentum-oos"
+    assert 0 < len(paper.symbols) <= SCHEDULED_SYMBOLS
+    budgets = book_budgets(paper)
+    assert budgets[("momentum", "AAPL")] == Decimal("200.00")  # 0.40 x 5000 / 10
+    assert budgets[("fallback", "AAPL")] == Decimal("1000.00")  # 1.0 x 5000 / 5
+
+    def broken(old, new):
+        path = tmp_path / "bad.toml"
+        assert old in CONFIG
+        path.write_text(CONFIG.replace(old, new))
+        with pytest.raises((ValueError, TypeError)):
+            load_config(path, root=tmp_path)
+
+    broken('kind = "momentum"', 'kind = "magic"')  # unknown kind
+    broken('kind = "fallback"', 'kind = "momentum"\ntop = 2')  # no fallback sleeve
+    broken("fraction = 0.4", "fraction = 1.5")  # fraction above 1
+    broken("top = 2", "top = 2\ncolour = 1")  # unknown sleeve setting
+    broken("k = 2.0", "k = 2.0\nspeed = 3")  # unknown portfolio setting
+    broken("allocate_weekday = 0", 'refresh_time = "9:00"')  # not HH:MM
+    broken("momentum = 0.08", "nosuch = 0.08")  # drawdown for an unknown sleeve
+    broken('symbols = ["AAPL", "AMD", "BAC"]', 'symbols = ["AAPL", "AAPL"]')
+    broken('symbols = ["AAPL", "AMD", "BAC"]', 'universe = "ml"\nsymbols = ["AAPL"]')
+    # Two non-fallback sleeves whose fractions sum above 1.
+    two = CONFIG + '\n[[sleeves]]\nname = "momentum2"\nkind = "momentum"\nfraction = 0.7\n'
+    (tmp_path / "two.toml").write_text(two)
+    with pytest.raises(ValueError, match="sum to"):
+        load_config(tmp_path / "two.toml", root=tmp_path)
+
+
+def test_runner_refreshes_once_per_session_then_rebuilds_bars(tmp_path):
+    clock = Clock(PRE_OPEN)
+    exchange = Exchange(clock, quotes)
+    broker, runner, calls = make(tmp_path, clock, exchange)
+    run(broker, runner, DAY2.close_ns + 10 * MINUTE)
+    assert [end for end, _ in calls["refresh"]] == [date(2025, 1, 5), date(2025, 1, 6)]
+    assert [through for through, _ in calls["bars"]] == ["2025-01-05", "2025-01-06"]
+    for window, (_, refreshed), (_, loaded) in zip(
+        (DAY1, DAY2), calls["refresh"], calls["bars"], strict=True
+    ):
+        assert at_new_york(window.session_id, "08:55") <= refreshed < window.open_ns
+        assert refreshed <= loaded < window.open_ns  # bars rebuilt right after the refresh
+    # A restart later in the same session rebuilds the bars without downloading again.
+    clock.now = DAY2.open_ns + 3 * 3600 * NS
+    broker, runner, calls = make(tmp_path, clock, exchange)
+    run(broker, runner, DAY2.open_ns + 3 * 3600 * NS + 5 * MINUTE)
+    assert calls["refresh"] == []
+    assert [through for through, _ in calls["bars"]] == ["2025-01-06"]
+
+
+def test_weight_zero_sleeve_journals_shadow_rows_and_sends_no_orders(tmp_path):
+    """No validation series: momentum is unfunded (weight 0) and only shadow-tracked."""
+    clock = Clock(PRE_OPEN)
+
+    def rising(symbol, at):  # AAPL opens 4% higher on the second session
+        return LIVE[symbol] * (Decimal("1.04") if symbol == "AAPL" and at >= DAY2.open_ns else 1)
+
+    exchange = Exchange(clock, rising)
+    broker, runner, _ = make(tmp_path, clock, exchange, prices=rising)
+    run(broker, runner, DAY2.open_ns + 40 * MINUTE)
+    assert exchange.posts == []
+    shadow = [r for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "shadow"]
+    assert [(r["session"], r["target_weight"], r["open"]) for r in shadow] == [
+        ("2025-01-06", 0.5, "75"),
+        ("2025-01-07", 0.5, "78.00"),
+    ]
+    assert all(r["sleeve"] == "momentum" and r["symbol"] == "AAPL" for r in shadow)
+    # BAC was chosen but the edge gate dropped it, so it is not shadow-held either.
+    assert not [r for r in rows(tmp_path, "momentum", "BAC") if r["event"] == "shadow"]
+    picks = next(r for r in rows(tmp_path, "momentum", "BAC") if r["event"] == "picks")
+    assert picks["gated"] == ["BAC"] and picks["picked"] is False
+    (first,) = allocator_rows(tmp_path)  # one allocation for the week
+    assert first["weights"]["momentum"] == 0.0 and first["reasons"]["momentum"] == "unfunded"
+    assert first["evidence"]["sleeves"]["momentum"]["validation_missing"]
+    assert broker.extra["portfolio"]["weights"] == {"momentum": 0.0, "fallback": 1.0}
+    quality = [r for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "quality"]
+    assert sum("validation evidence is empty" in r["reason"] for r in quality) == 1
+    # The shadow marks are the sleeve's tracked record, never its paper record.
+    tracked = runner.paper_daily("momentum", before="2025-01-08", shadow=True)
+    assert tracked == pytest.approx([0.5 * 0.04])
+    assert len(runner.paper_daily("momentum", before="2025-01-08")) == 0
+
+
+def test_allocator_sees_only_completed_sessions(tmp_path, monkeypatch):
+    from hft.trading import portfolio_runner
+
+    # No validation series: momentum stays at weight 0, so this run adds no equity marks
+    # of its own and the seeded marks below are the whole paper record.
+    journal = EventLog(tmp_path / "logs" / "momentum" / "AAPL-1.jsonl")
+    for session, equity in (("2025-01-02", 200), ("2025-01-03", 210), ("2025-01-06", 260)):
+        journal.write(
+            "equity",
+            event_ns=0,
+            symbol="AAPL",
+            equity=Decimal(equity),
+            cash=Decimal(0),
+            position=Decimal(1),
+            session=session,
+            sleeve_capital=Decimal(100),
+        )
+    shadow = {"sleeve": "momentum", "symbol": "AAPL", "target_weight": 0.5, "open": "75"}
+    journal.write("shadow", session="2025-01-06", **shadow)  # the session in progress
+    journal.close()
+    seen = []
+
+    def spy(evidence, config, **kwargs):
+        seen.append(evidence)
+        return allocate(evidence, config, **kwargs)
+
+    allocate = portfolio_runner.allocate
+    monkeypatch.setattr(portfolio_runner, "allocate", spy)
+    clock = Clock(DAY1.open_ns + 30 * MINUTE)  # the 2025-01-06 session is in progress
+    broker, runner, _ = make(tmp_path, clock, Exchange(clock, quotes))
+    run(broker, runner, clock.now + 2 * MINUTE)
+    (evidence,) = seen
+    assert evidence["momentum"].paper_daily == pytest.approx([0.1])  # (210 - 200) / 100
+    assert evidence["momentum"].tracked_daily == pytest.approx([0.1])
+    assert len(evidence["momentum"].validation_daily) == 0
+    assert "fallback" not in evidence  # the fallback takes the remainder
+    # Once the session is over, its mark counts.
+    later = runner.paper_daily("momentum", before="2025-01-07")
+    assert later == pytest.approx([0.1, 0.5])  # (260 - 210) / 100
+
+
+def test_restart_mid_session_does_not_resend_attempted_entries(tmp_path):
+    write_series(tmp_path, PROBATION_SERIES)
+    clock = Clock(PRE_OPEN)
+
+    def away(symbol, at):  # the market trades 5% above the last trade: day limits rest
+        return LIVE[symbol] * Decimal("1.05")
+
+    exchange = Exchange(clock, away)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    run(broker, runner, DAY1.open_ns + 20 * MINUTE)  # shutdown cancels the resting buy
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy")]
+    saved = broker.extra["portfolio"]["attempted"]
+    assert saved == {"session": "2025-01-06", "keys": [["momentum", "AAPL", "entry"]]}
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    assert ("momentum", "AAPL", "2025-01-06", "entry") in runner.attempted
+    run(broker, runner, DAY1.close_ns + 10 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy")]
+    assert [o["status"] for o in exchange.orders.values()] == ["canceled"]
+
+
+def test_targets_sized_by_weight_times_budget_and_gated_on_traded_price(tmp_path):
+    write_series(tmp_path, PROBATION_SERIES)
+    clock = Clock(PRE_OPEN)
+    exchange = Exchange(clock, quotes)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    assert broker.book("momentum", "AAPL").account.initial_cash == Decimal(200)  # 0.4 x 1000 / 2
+    summary = run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    assert broker.extra["portfolio"]["weights"]["momentum"] == pytest.approx(0.05)  # probation
+    # Only AAPL: BAC's $1.40 traded price fails the gate; AAPL passes because its traded
+    # price is $75 (its adjusted 0.75 would fail too).
+    assert [(s, side, tif) for s, side, tif, _ in exchange.posts] == [("AAPL", "buy", "day")]
+    order = next(iter(exchange.orders.values()))
+    notional = Decimal(order["qty"]) * Decimal(order["limit_price"])
+    assert Decimal("24.9") < notional <= Decimal(25)  # 0.5 of 0.05 x 1000
+    assert order["limit_price"] == "75.75"  # 1% above the latest trade
+    assert DAY1.open_ns + MINUTE <= exchange.posts[0][3] < DAY1.open_ns + 60 * MINUTE
+    assert Decimal(summary["momentum/AAPL"]["position"]) > 0
+    assert summary["fallback/AAPL"]["position"] == "0"
+    marks = [r for r in rows(tmp_path, "momentum", "AAPL") if r.get("sleeve_capital")]
+    assert [(r["session"], r["sleeve_capital"]) for r in marks] == [("2025-01-06", "50.00")]
+
+
+def _bought_on_day_one(tmp_path):
+    """Momentum on probation buys AAPL on the first session; the run then stops."""
+    write_series(tmp_path, PROBATION_SERIES)
+    clock = Clock(PRE_OPEN)
+    exchange = Exchange(clock, quotes)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy")]
+    clock.now = DAY2.open_ns - 90 * MINUTE  # restarted before the next session
+    return clock, exchange
+
+
+def test_a_sleeve_cut_to_weight_zero_sells_its_holdings_then_goes_shadow(tmp_path):
+    clock, exchange = _bought_on_day_one(tmp_path)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.state["weights"]["momentum"] = 0.0  # as if this week's allocation defunded it
+    summary = run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    sides = [(s, side, at) for s, side, _, at in exchange.posts]
+    assert [(s, side) for s, side, _ in sides] == [("AAPL", "buy"), ("AAPL", "sell")]
+    assert DAY2.open_ns + MINUTE <= sides[1][2] < DAY2.open_ns + 60 * MINUTE  # exits run
+    assert Decimal(summary["momentum/AAPL"]["position"]) == 0
+    shadow = [r for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "shadow"]
+    assert [(r["session"], r["target_weight"]) for r in shadow] == [("2025-01-07", 0.5)]
+
+
+def test_a_holding_is_trimmed_only_in_a_resizing_session(tmp_path):
+    clock, exchange = _bought_on_day_one(tmp_path)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.state["weights"]["momentum"] = 0.02  # capital 20: AAPL's target is now $10
+    run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    # Same ISO week and no new decision (the month started on day one): weights drift.
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy")]
+    clock.now = DAY2.open_ns + 30 * MINUTE
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.state["allocation"]["session"] = "2025-01-07"  # this session reallocated
+    run(broker, runner, DAY2.open_ns + 50 * MINUTE)
+    posts = [(s, side) for s, side, _, _ in exchange.posts]
+    assert posts == [("AAPL", "buy"), ("AAPL", "sell")]
+    sold = Decimal(list(exchange.orders.values())[-1]["qty"]) * LIVE["AAPL"]
+    assert Decimal(14) < sold <= Decimal(15)  # $25 held down to the $10 target
+    trims = [r for r in rows(tmp_path, "momentum", "AAPL") if r.get("step") == "trim"]
+    assert len(trims) == 1
+
+
+def test_adjusted_prices_alone_would_gate_out_every_target(tmp_path):
+    write_series(tmp_path, PROBATION_SERIES)
+    clock = Clock(PRE_OPEN)
+    exchange = Exchange(clock, quotes)
+    broker, runner, _ = make(
+        tmp_path, clock, exchange, bars=lambda through: history(through, factors=False)
+    )
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    assert exchange.posts == []
+    picks = next(r for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "picks")
+    assert picks["picks"] == [] and picks["gated"] == ["AAPL", "BAC"]
+
+
+class Watched(Exchange):
+    """The paper account of another bot: it holds a stock and has an open order."""
+
+    def __init__(self, clock, prices):
+        super().__init__(clock, prices)
+        self.positions = {"XYZ": Decimal(3)}
+        self.orders["other"] = {"id": "other", "symbol": "XYZ", "status": "new", "_due": None}
+        self.requests = []
+
+    def request(self, method, path, body=None):
+        self.requests.append((method, path.split("?")[0]))
+        return super().request(method, path, body)
+
+
+def test_shadow_only_flag_sends_nothing(tmp_path, monkeypatch):
+    from hft.trading import command, portfolio_runner
+
+    (tmp_path / "portfolio.toml").write_text(CONFIG)
+    write_series(tmp_path, PROBATION_SERIES)  # momentum would get probation money if trading
+    clock = Clock(PRE_OPEN)
+    exchange = Watched(clock, quotes)
+    started = {}
+
+    async def run_until(runner):
+        started["runner"] = runner
+        runner.clock, runner.sleep = clock, clock.sleep
+        return await runner.run(until_ns=DAY1.close_ns + 10 * MINUTE)
+
+    monkeypatch.setattr("hft.broker.AlpacaClient", lambda mode: exchange)
+    monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
+    monkeypatch.setattr("hft.runtime.fetch_calendar", lambda client: [DAY1, DAY2])
+    monkeypatch.setattr("hft.calendar.calendar_from_records", lambda records: list(records))
+    monkeypatch.setattr(command, "_run_until_signal", run_until)
+    monkeypatch.setattr(command, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        command, "run_paths", lambda name: (tmp_path / "state" / name, tmp_path / "logs")
+    )
+    monkeypatch.setattr(portfolio_runner, "refresh_daily", lambda root, symbols, *, end: None)
+    monkeypatch.setattr(
+        portfolio_runner, "load_live_bars", lambda root, s, *, through: history(through)
+    )
+    monkeypatch.setattr(
+        portfolio_runner,
+        "last_trade_prices",
+        lambda symbols: {s: (quotes(s, clock()), clock()) for s in symbols},
+    )
+    args = SimpleNamespace(
+        status=False,
+        replay=None,
+        live=False,
+        paper=True,
+        symbols=None,
+        strategy=f"portfolio:{tmp_path / 'portfolio.toml'}",
+        name="portfolio-shadow",
+        daily_loss=0.02,
+        max_drawdown=0.05,
+        max_spread_bps=10.0,
+        engine="auto",
+        frames="python",
+        shadow_only=True,
+    )
+    # Another bot owns the account's state lock: a shadow run must not need it.
+    owner = AccountStateStore("paper-1", "broker-paper", root=tmp_path / "other")
+    owner.__enter__()
+    try:
+        summary = command.handle_trade(args)
+    finally:
+        owner.__exit__()
+    runner = started["runner"]
+    assert isinstance(runner.broker, ShadowBroker) and runner.shadow_only
+    assert {method for method, _ in exchange.requests} <= {"GET"}
+    assert {path for _, path in exchange.requests} <= {"/v2/clock"}  # no positions, no cash
+    assert exchange.posts == []
+    shadow = [r for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "shadow"]
+    assert [(r["session"], r["target_weight"]) for r in shadow] == [("2025-01-06", 0.5)]
+    (allocation,) = allocator_rows(tmp_path)
+    assert allocation["reasons"]["momentum"] == "probation"
+    assert allocation["evidence"]["shadow_only"] is True
+    assert all(v["position"] == "0" for v in summary.values())
+    # A shadow-only flag on any other strategy is refused.
+    args.strategy, args.symbols = "momentum", ["AAPL=100"]
+    with pytest.raises(ValueError, match="shadow-only"):
+        command.handle_trade(args)
