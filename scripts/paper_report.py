@@ -1,8 +1,10 @@
 """Summarize a paper run's completed trades from its hash-chained journals.
 
 Reads `logs/trade/<run>/<SYMBOL>-<start_ns>.jsonl` (every restart of the run writes
-a new file), verifies each hash chain, and reports per-stock and per-day results
-from the broker fills recorded there. Paper fills are simulated by the broker and
+a new file) and, for runs with several sleeves (strategies sharing one account),
+`logs/trade/<run>/<sleeve>/<SYMBOL>-<start_ns>.jsonl`; the first layout is sleeve
+"default". It verifies each hash chain, and reports per-stock and per-day results
+from the broker fills recorded there, plus per-sleeve totals when there are several. Paper fills are simulated by the broker and
 rule-strategy runs never count as graduation evidence.
 
     .venv/bin/python scripts/paper_report.py --run overnight
@@ -25,21 +27,31 @@ from hft.calendar import calendar_from_records, session_at
 from hft.logs import iter_log
 
 NEW_YORK = ZoneInfo("America/New_York")
+DEFAULT_SLEEVE = "default"
+
+
+def journal_files(log_dir):
+    """(sleeve, symbol, path) of every journal: legacy files first, then one folder per sleeve."""
+    log_dir = Path(log_dir)
+    files = [(DEFAULT_SLEEVE, path.name.split("-")[0], path) for path in log_dir.glob("*.jsonl")]
+    for folder in sorted(p for p in log_dir.iterdir() if p.is_dir()) if log_dir.is_dir() else []:
+        files += [(folder.name, path.name.split("-")[0], path) for path in folder.glob("*.jsonl")]
+    return sorted(files, key=lambda f: (f[2].parent != log_dir, str(f[2])))
 
 
 def load_trades(log_dir):
     trades, seen = [], set()
-    for path in sorted(Path(log_dir).glob("*.jsonl")):
-        symbol = path.name.split("-")[0]
+    for sleeve, symbol, path in journal_files(log_dir):
         for row in iter_log(path):  # raises on a broken hash chain
             if row.get("event") != "trade":
                 continue
-            key = (symbol, row["entry_ns"], row["exit_ns"])
+            key = (sleeve, symbol, row["entry_ns"], row["exit_ns"])
             if key in seen:
                 continue
             seen.add(key)
             trades.append(
                 {
+                    "sleeve": sleeve,
                     "symbol": symbol,
                     "entry_ns": row["entry_ns"],
                     "exit_ns": row["exit_ns"],
@@ -59,8 +71,7 @@ def load_sessions(log_dir, windows=()):
     must not hide a missed session. Without windows, any row marks its New York day.
     """
     sessions, seen = defaultdict(lambda: {"picks": None, "fills": defaultdict(list)}), set()
-    for path in sorted(Path(log_dir).glob("*.jsonl")):
-        symbol = path.name.split("-")[0]
+    for _, symbol, path in journal_files(log_dir):
         for row in iter_log(path):
             if not windows:
                 sessions[exit_day(row["wall_ns"])]  # any row marks the day as running
@@ -91,14 +102,14 @@ def load_open_lots(log_dir):
     the equity row's quantity is the broker's, so cost is spread over that quantity.
     """
     fills, marks, seen = defaultdict(list), {}, set()
-    for path in sorted(Path(log_dir).glob("*.jsonl")):
-        symbol = path.name.split("-")[0]
+    for sleeve, symbol, path in journal_files(log_dir):
+        key = (sleeve, symbol)
         for row in iter_log(path):
             if row.get("event") == "fill":
                 execution = row["execution"]
                 if execution["execution_id"] not in seen:
                     seen.add(execution["execution_id"])
-                    fills[symbol].append(
+                    fills[key].append(
                         (
                             execution["timestamp_ns"],
                             Decimal(str(execution["signed_quantity"])),
@@ -106,13 +117,13 @@ def load_open_lots(log_dir):
                         )
                     )
             elif row.get("event") == "equity" and Decimal(str(row["position"])) > 0:
-                if symbol not in marks or row["wall_ns"] >= marks[symbol][0]:
+                if key not in marks or row["wall_ns"] >= marks[key][0]:
                     equity, cash, position = (
                         Decimal(str(row[k])) for k in ("equity", "cash", "position")
                     )
-                    marks[symbol] = (row["wall_ns"], position, (equity - cash) / position)
+                    marks[key] = (row["wall_ns"], position, (equity - cash) / position)
     lots = []
-    for symbol, rows in sorted(fills.items()):
+    for (sleeve, symbol), rows in sorted(fills.items()):
         held, cost, entered_ns, last_ns = Decimal(0), Decimal(0), 0, 0
         for stamp, quantity, price in sorted(rows):
             if quantity > 0:
@@ -126,7 +137,7 @@ def load_open_lots(log_dir):
             last_ns = stamp
         if held <= 0:
             continue
-        mark_ns, mark_quantity, mark = marks.get(symbol, (0, None, None))
+        mark_ns, mark_quantity, mark = marks.get((sleeve, symbol), (0, None, None))
         if mark is not None and mark_ns >= last_ns:  # an equity row newer than the last fill
             held = mark_quantity
         else:
@@ -134,6 +145,7 @@ def load_open_lots(log_dir):
         entry = cost / held
         lots.append(
             {
+                "sleeve": sleeve,
                 "symbol": symbol,
                 "entered": exit_day(entered_ns),
                 "quantity": held,
@@ -239,22 +251,30 @@ def markdown(run, trades, sessions, market_days=(), open_lots=()):
         running += net
         lines.append(f"| {day} | {net:+.2f} | {net / notional * 100:+.2f}% | {running:+.2f} |")
     lines += ["", f"Total {total:+.2f} over {len(trades)} trades on {len(days)} sessions.", ""]
+    sleeves = {t.get("sleeve", DEFAULT_SLEEVE) for t in trades}
+    sleeves |= {lot.get("sleeve", DEFAULT_SLEEVE) for lot in open_lots}
+    if len(sleeves) > 1:
+        lines += _sleeve_section(trades, sorted(sleeves))
     if open_lots:
         calendar = list(market_days) or [d for d in sorted(sessions) if _weekday(d)]
         last_day = max(sessions, default="")
+        by_sleeve = len(sleeves) > 1  # several sleeves: say which one holds each lot
         lines += [
             "## Open positions",
             "",
-            "| Symbol | Entered | Sessions | Quantity | Entry | Last | Unrealised % | Unrealised $ |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ("| Sleeve " if by_sleeve else "")
+            + "| Symbol | Entered | Sessions | Quantity | Entry | Last | Unrealised % | Unrealised $ |",
+            ("| --- " if by_sleeve else "")
+            + "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         for lot in open_lots:
             count = _sessions_in_position(lot, calendar, last_day)
             last = f"{lot['mark']:.2f}" if lot["mark"] is not None else "-"
             pct = f"{lot['pct']:+.2f}%" if lot["mark"] is not None else "-"
             usd = f"{lot['pnl']:+.2f}" if lot["mark"] is not None else "-"
+            owner = f"| {lot.get('sleeve', DEFAULT_SLEEVE)} " if by_sleeve else ""
             lines.append(
-                f"| {lot['symbol']} | {lot['entered']} | {count} | {_quantity(lot['quantity'])} | "
+                f"{owner}| {lot['symbol']} | {lot['entered']} | {count} | {_quantity(lot['quantity'])} | "
                 f"{lot['entry_price']:.2f} | {last} | {pct} | {usd} |"
             )
         marked = [lot for lot in open_lots if lot["mark"] is not None]
@@ -271,6 +291,40 @@ def markdown(run, trades, sessions, market_days=(), open_lots=()):
                 "",
             ]
     return "\n".join(lines)
+
+
+def _sleeve_row(label, trades):
+    """One table row: trades, net $, net % of the summed opening notional, winning exit days."""
+    net = sum((t["pnl"] for t in trades), Decimal(0))
+    notional = sum((t["notional"] for t in trades), Decimal(0))
+    by_day = defaultdict(Decimal)
+    for t in trades:
+        by_day[exit_day(t["exit_ns"])] += t["pnl"]
+    pct = f"{net / notional * 100:+.2f}%" if notional else "-"
+    wins = sum(pnl > 0 for pnl in by_day.values())
+    return f"| {label} | {len(trades)} | {net:+.2f} | {pct} | {wins} |"
+
+
+def _sleeve_section(trades, sleeves):
+    """Per-sleeve results and a portfolio total, for runs with more than one sleeve."""
+    lines = [
+        "## Sleeves",
+        "",
+        "| Sleeve | Trades | Net $ | Net % | Win days |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for sleeve in sleeves:
+        lines.append(
+            _sleeve_row(sleeve, [t for t in trades if t.get("sleeve", DEFAULT_SLEEVE) == sleeve])
+        )
+    lines += [
+        _sleeve_row("Portfolio", trades),
+        "",
+        "Net % is net $ over the summed opening notional of the trades; a win day is an exit",
+        "day with a positive net.",
+        "",
+    ]
+    return lines
 
 
 def _weekday(day):

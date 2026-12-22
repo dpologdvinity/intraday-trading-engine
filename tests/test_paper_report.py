@@ -205,3 +205,92 @@ def test_an_open_lot_without_a_mark_still_lists_its_cost(tmp_path):
     assert lots[0]["mark"] is None and lots[0]["pct"] is None
     text = module.report([], lots)
     assert "AMD" in text and "no mark yet" in text
+
+
+GOLDEN_LEGACY_MARKDOWN = (
+    "# Paper forward record: `demo`\n\nGenerated each trading day from the run's hash-chained "
+    "journals by\n`scripts/paper_report.py --run demo --markdown`. Paper fills are simulated by "
+    "the\nbroker; results over a few days cannot establish an edge.\n\n"
+    "| Session | Picks | Stock | Bought | Sold | Net $ | bp |\n"
+    "| --- | --- | --- | ---: | ---: | ---: | ---: |\n"
+    "| 2025-10-08 | KO, BAC | BAC | - | - | +4.00 | +164 |\n"
+    "| 2025-10-08 | KO, BAC | SNDK | 61.00 | - | open | |\n\n"
+    "| Session | Net $ | Return on invested | Cumulative $ |\n| --- | ---: | ---: | ---: |\n"
+    "| 2025-10-08 | +4.00 | +1.64% | +4.00 |\n\n"
+    "Total +4.00 over 1 trades on 1 sessions.\n\n## Open positions\n\n"
+    "| Symbol | Entered | Sessions | Quantity | Entry | Last | Unrealised % | Unrealised $ |\n"
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+    "| SNDK | 2025-10-08 | 3 | 4 | 61.00 | 62.50 | +2.46% | +6.00 |\n\n"
+    "Unrealised +2.46% (+6.00) on 244.00; marks from each stock's newest equity row, "
+    "latest 2025-10-10.\n"
+)
+
+
+def _write_trade(path, symbol, entry, exit_, pnl, notional="244"):
+    log = EventLog(path)
+    log.write("start", event_ns=1)
+    log.write(
+        "trade", event_ns=exit_, entry_ns=entry, exit_ns=exit_, pnl=pnl, opening_notional=notional
+    )
+    log.close()
+
+
+def test_legacy_single_sleeve_markdown_is_unchanged(tmp_path):
+    """A pre-sleeve run's forward record must stay byte-identical (golden text)."""
+    _write_hold_the_month_journals(tmp_path)
+    entry, exit_ = 1_759_930_260 * NS, 1_759_952_100 * NS
+    log = EventLog(tmp_path / "BAC-1.jsonl")
+    log.write("start", event_ns=1)
+    log.write("picks", event_ns=entry, session="2025-10-08", picks=["KO", "BAC"], picked=True)
+    log.write(
+        "trade", event_ns=exit_, entry_ns=entry, exit_ns=exit_, pnl="4", opening_notional="244"
+    )
+    log.close()
+    module = _module()
+    trades = module.load_trades(tmp_path)
+    assert {t["sleeve"] for t in trades} == {"default"}
+    text = module.markdown(
+        "demo", trades, module.load_sessions(tmp_path), (), module.load_open_lots(tmp_path)
+    )
+    assert text == GOLDEN_LEGACY_MARKDOWN
+
+
+def test_paper_report_reads_sleeve_layout_and_totals_per_sleeve(tmp_path):
+    day8, day9, day10 = 1_759_952_100 * NS, 1_760_038_500 * NS, 1_760_124_900 * NS
+    entry = day8 - 3600 * NS
+    # Sleeve "alpha" wins on two days, "beta" loses once and holds an open KO lot; both
+    # trade KO, so the symbol alone cannot identify a trade.
+    _write_trade(tmp_path / "alpha" / "KO-1.jsonl", "KO", entry, day8, "4")
+    _write_trade(tmp_path / "alpha" / "KO-2.jsonl", "KO", entry + NS * 86400, day9, "2")
+    _write_trade(tmp_path / "beta" / "KO-1.jsonl", "KO", entry, day8, "-1")
+    log = EventLog(tmp_path / "beta" / "BAC-1.jsonl", clock=lambda: day10)
+    log.write("start", event_ns=1, sleeve="beta")
+    log.write(
+        "fill",
+        event_ns=day9,
+        execution={
+            "execution_id": "x1",
+            "signed_quantity": "2",
+            "price": "50",
+            "timestamp_ns": day9,
+        },
+    )
+    log.write("equity", event_ns=day10, equity="1000", cash="898", position="2")
+    log.close()
+    module = _module()
+    trades = module.load_trades(tmp_path)
+    assert sorted((t["sleeve"], t["symbol"], t["pnl"]) for t in trades) == [
+        ("alpha", "KO", 2),
+        ("alpha", "KO", 4),
+        ("beta", "KO", -1),
+    ]
+    lots = module.load_open_lots(tmp_path)
+    assert [(lot["sleeve"], lot["symbol"]) for lot in lots] == [("beta", "BAC")]
+    sessions = module.load_sessions(tmp_path)
+    assert sessions["2025-10-09"]["fills"]["BAC"]
+    text = module.markdown("demo", trades, sessions, (), lots)
+    assert "| Sleeve | Trades | Net $ | Net % | Win days |" in text
+    assert "| alpha | 2 | +6.00 | +1.23% | 2 |" in text
+    assert "| beta | 1 | -1.00 | -0.41% | 0 |" in text
+    assert "| Portfolio | 3 | +5.00 | +0.68% | 2 |" in text
+    assert "| Sleeve | Symbol |" in text  # open positions say which sleeve holds the lot
