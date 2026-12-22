@@ -6,8 +6,9 @@ a new file) and, for runs with several sleeves (strategies sharing one account),
 "default". It verifies each hash chain, and reports per-stock and per-day results
 from the broker fills recorded there, plus per-sleeve totals when there are several. For a
 portfolio run it also reads `allocator.jsonl` (the run folder's plain JSON-lines allocation
-log, not a journal) and the equity rows' `sleeve_capital`, and reports percent on each
-sleeve's own capital, the allocator weight history and net percent per month.
+log, not a journal) and the equity rows' `sleeve_capital`, and reports each sleeve's chain-linked return on its
+own capital (`hft/trading/sleeve_return.py`, also used by the dashboard), the allocator
+weight history and the portfolio return per month.
 Paper fills are simulated by the broker and rule-strategy runs never count as graduation
 evidence.
 
@@ -31,6 +32,7 @@ sys.path.insert(0, str(ROOT))
 
 from hft.calendar import calendar_from_records, session_at
 from hft.logs import iter_log
+from hft.trading.sleeve_return import chained_return, sleeve_marks
 
 NEW_YORK = ZoneInfo("America/New_York")
 DEFAULT_SLEEVE = "default"
@@ -102,19 +104,22 @@ def load_allocations(log_dir):
     return rows
 
 
-def load_capitals(log_dir):
-    """{sleeve: {session: capital}} from the equity rows that carry `sleeve_capital`.
+def load_marks(log_dir):
+    """{sleeve: [SleeveMark]} from the equity rows that carry `sleeve_capital`.
 
-    The portfolio runner journals the sleeve's allocator capital (applied weight x total
-    budget) on each book's equity row at every session mark; the books of one sleeve repeat
-    the same value, so each (sleeve, session) is kept once.
+    The portfolio runner journals one such row per book at every session mark (its
+    `sleeve_capital` is the allocator capital: applied weight x total budget); the marks
+    feed the chain-linked return of `hft.trading.sleeve_return`.
     """
-    capitals = defaultdict(dict)
+    rows = defaultdict(list)
     for sleeve, _, path in journal_files(log_dir):
         for row in iter_log(path):
-            if row.get("event") == "equity" and "sleeve_capital" in row and "session" in row:
-                capitals[sleeve][row["session"]] = Decimal(str(row["sleeve_capital"]))
-    return dict(capitals)
+            if (
+                row.get("event") == "equity"
+                and {"session", "symbol", "equity", "sleeve_capital"} <= row.keys()
+            ):
+                rows[sleeve].append(row)
+    return {sleeve: sleeve_marks(found) for sleeve, found in rows.items()}
 
 
 def load_sessions(log_dir, windows=()):
@@ -243,7 +248,7 @@ def _average(fills, sign):
     return sum((abs(q) * p for q, p in rows), Decimal(0)) / quantity if quantity else None
 
 
-def markdown(run, trades, sessions, market_days=(), open_lots=(), allocations=(), capitals=None):
+def markdown(run, trades, sessions, market_days=(), open_lots=(), allocations=(), marks=None):
     """Daily forward record: picks, average fill prices and results per session.
 
     Market days (session dates, YYYY-MM-DD) from the run's first journal day through
@@ -252,7 +257,7 @@ def markdown(run, trades, sessions, market_days=(), open_lots=(), allocations=()
     are listed as "open" on their buy day and, with `open_lots` (see `load_open_lots`),
     in an "Open positions" table with unrealised results.
 
-    With `allocations` (`load_allocations`) or `capitals` (`load_capitals`), the run is a
+    With `allocations` (`load_allocations`) or `marks` (`load_marks`), the run is a
     portfolio run: the sleeve table reports percent on each sleeve's allocator capital and
     is followed by the allocator weight history and a monthly table. Without them the
     output is unchanged.
@@ -264,10 +269,10 @@ def markdown(run, trades, sessions, market_days=(), open_lots=(), allocations=()
     sleeves |= {lot.get("sleeve", DEFAULT_SLEEVE) for lot in open_lots}
     for session in sessions.values():
         sleeves |= {sleeve for sleeve, _ in session["fills"]}
-    capitals = capitals or {}
-    portfolio_run = bool(allocations) or bool(capitals)
+    marks = marks or {}
+    portfolio_run = bool(allocations) or bool(marks)
     if portfolio_run:
-        sleeves |= set(capitals)
+        sleeves |= set(marks)
         for row in allocations:
             sleeves |= set(_applied_weights(row))
     # Several sleeves (always for a portfolio run): rows say which sleeve they belong to.
@@ -345,9 +350,9 @@ def markdown(run, trades, sessions, market_days=(), open_lots=(), allocations=()
         lines.append(f"| {day} | {net:+.2f} | {net / notional * 100:+.2f}% | {running:+.2f} |")
     lines += ["", f"Total {total:+.2f} over {len(trades)} trades on {len(days)} sessions.", ""]
     if portfolio_run:
-        lines += _portfolio_section(trades, sorted(sleeves), capitals)
+        lines += _portfolio_section(trades, sorted(sleeves), marks)
         lines += _allocator_section(allocations)
-        lines += _monthly_section(trades, capitals)
+        lines += _monthly_section(trades, marks)
     elif by_sleeve:
         lines += _sleeve_section(trades, sorted(sleeves))
     if open_lots:
@@ -435,15 +440,13 @@ def _applied_weights(row):
     return {**(row.get("weights") or {}), "fallback": row.get("fallback", 0.0)}
 
 
-def _mean_capital(by_session):
-    """Average capital over the marked sessions, or None when none is positive."""
-    values = list(by_session.values())
-    mean = sum(values, Decimal(0)) / len(values) if values else Decimal(0)
-    return mean if mean > 0 else None
+def _percent(change):
+    """A chain-linked return (fraction) as a signed percent; "-" when unavailable."""
+    return f"{change * 100:+.2f}%" if change is not None else "-"
 
 
-def _portfolio_row(label, trades, capital):
-    """Trades, net $, capital, net % of capital, win days and their share of exit days."""
+def _portfolio_row(label, trades, capital, change):
+    """Trades, net $, capital, return, win days and their share of exit days."""
     net = sum((t["pnl"] for t in trades), Decimal(0))
     by_day = defaultdict(Decimal)
     for t in trades:
@@ -451,36 +454,43 @@ def _portfolio_row(label, trades, capital):
     wins = sum(pnl > 0 for pnl in by_day.values())
     share = f"{wins / len(by_day) * 100:.0f}%" if by_day else "-"
     cap = f"{capital:.2f}" if capital else "-"
-    pct = f"{net / capital * 100:+.2f}%" if capital else "-"
-    return f"| {label} | {len(trades)} | {net:+.2f} | {cap} | {pct} | {wins} | {share} |"
+    return (
+        f"| {label} | {len(trades)} | {net:+.2f} | {cap} | {_percent(change)} | {wins} | {share} |"
+    )
 
 
-def _portfolio_section(trades, sleeves, capitals):
-    """Per-sleeve results on each sleeve's own capital, then the portfolio.
+def _portfolio_section(trades, sleeves, marks):
+    """Per-sleeve results with the return on each sleeve's own capital, then the portfolio.
 
     A book's own cash is the sleeve's whole capital, so a percent on the book would
-    overstate; the capital here is the sleeve's allocator capital averaged over the
-    sessions it was marked. A sleeve without a mark has no capital and shows "-".
+    overstate. The return is the chain-linked one of `hft.trading.sleeve_return` (the same
+    number as the dashboard): each mark is measured on the capital (or held value) of the
+    previous mark, so a weekly reweight is neither a gain nor a loss. A sleeve with fewer
+    than two marks shows "-".
     """
     lines = [
         "## Sleeves",
         "",
-        "| Sleeve | Trades | Net $ | Capital | Net % of capital | Win days | Win-day share |",
+        "| Sleeve | Trades | Net $ | Capital | Return on capital | Win days | Win-day share |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    known = []
+    latest = []
     for sleeve in sleeves:
-        capital = _mean_capital(capitals.get(sleeve, {}))
-        known.append(capital or Decimal(0))
+        found = marks.get(sleeve, [])
+        capital = found[-1].capital if found and found[-1].capital > 0 else None
+        latest.append(capital or Decimal(0))
         own = [t for t in trades if t.get("sleeve", DEFAULT_SLEEVE) == sleeve]
-        lines.append(_portfolio_row(sleeve, own, capital))
+        lines.append(_portfolio_row(sleeve, own, capital, chained_return(found)))
+    portfolio = chained_return(*marks.values())
     lines += [
-        _portfolio_row("Portfolio", trades, sum(known, Decimal(0)) or None),
+        _portfolio_row("Portfolio", trades, sum(latest, Decimal(0)) or None, portfolio),
         "",
-        "Net $ is realised on completed trades. Capital is the sleeve's allocator capital",
-        "(applied weight x total budget) averaged over its marked sessions; the portfolio",
-        "capital is the sum over sleeves with a mark. A win day is an exit day with a",
-        "positive net; the share is of that sleeve's exit days.",
+        "Net $ is realised on completed trades. Capital is the sleeve's allocator capital at",
+        "its newest mark (applied weight x total budget). Return on capital chains the session",
+        "marks: each link is the change in the sleeve's marked profit over the larger of the",
+        "previous mark's capital and held value, as in the multi-day guard's return index.",
+        "The portfolio row chains all sleeves' links by the session they end in. A win day is",
+        "an exit day with a positive net; the share is of that sleeve's exit days.",
         "",
     ]
     return lines
@@ -509,34 +519,28 @@ def _allocator_section(allocations):
     return lines
 
 
-def _monthly_section(trades, capitals):
-    """Net $ per exit month over the portfolio's capital, averaged over the month's marks."""
+def _monthly_section(trades, marks):
+    """Realised net $ and the chain-linked portfolio return per month."""
     net = defaultdict(Decimal)
     for t in trades:
         net[exit_day(t["exit_ns"])[:7]] += t["pnl"]
-    totals = defaultdict(Decimal)  # session -> capital of all sleeves marked that session
-    for by_session in capitals.values():
-        for session, capital in by_session.items():
-            totals[session] += capital
-    months = defaultdict(list)
-    for session, capital in totals.items():
-        months[session[:7]].append(capital)
+    months = set(net)
+    for found in marks.values():
+        months |= {mark.session[:7] for mark in found}
     lines = [
         "## Monthly",
         "",
-        "| Month | Net $ | Capital | Net % |",
-        "| --- | ---: | ---: | ---: |",
+        "| Month | Net $ | Return on capital |",
+        "| --- | ---: | ---: |",
     ]
-    for month in sorted(set(net) | set(months)):
-        values = months.get(month)
-        capital = sum(values, Decimal(0)) / len(values) if values else Decimal(0)
-        cap = f"{capital:.2f}" if capital > 0 else "-"
-        pct = f"{net[month] / capital * 100:+.2f}%" if capital > 0 else "-"
-        lines.append(f"| {month} | {net[month]:+.2f} | {cap} | {pct} |")
+    for month in sorted(months):
+        change = chained_return(*marks.values(), month=month)
+        lines.append(f"| {month} | {net[month]:+.2f} | {_percent(change)} |")
     lines += [
         "",
-        "Percent is realised net over the portfolio's allocator capital, averaged over the",
-        "month's marked sessions; months do not compound here.",
+        "Net $ is realised on completed trades. The return chains the portfolio's session",
+        "marks that end in the month (same definition as the sleeve table); '-' means fewer",
+        "than two marks.",
         "",
     ]
     return lines
@@ -616,7 +620,7 @@ def main():
             market_days,
             open_lots,
             load_allocations(args.logs / args.run),
-            load_capitals(args.logs / args.run),
+            load_marks(args.logs / args.run),
         )
         args.markdown.write_text(text)
 

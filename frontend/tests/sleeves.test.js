@@ -1,3 +1,6 @@
+// These tests cover the display model only (rows, hidden table, "No allocation yet"). The
+// repo has no JSX render harness: the rendered markup is verified in the browser (see
+// docs/img/portfolio-sleeves.png), not here.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sleeveTable } from '../src/sleeves.js';

@@ -4,15 +4,19 @@ Saved state keys are plain symbols (legacy runs, sleeve `"default"`) or `"sleeve
 (sleeve runs, journals in `<run>/<sleeve>/`); every row carries its `sleeve`.
 
 `run_summary` adds what the dashboard shows for a portfolio run: one row per sleeve (the
-applied allocator weight, the sleeve's capital, its profit as a percent of that capital and
+applied allocator weight, the sleeve's capital, its chain-linked return on that capital and
 its open positions) and the latest allocation from `allocator.jsonl`. Everything is read from
 saved state and journals; an unknown value is `None`, never zero.
 """
 
 import json
 import math
+import re
 from decimal import Decimal
 from pathlib import Path
+
+# A sleeve folder is a plain name (same rule as `hft.trading.broker.SLEEVE_NAME`).
+SLEEVE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def _journals(log_dir: Path, symbol: str, sleeve: str | None = None):
@@ -36,21 +40,17 @@ def _last_equity_row(journals, tail):
 
 
 def _scan(root: Path, name: str):
-    """(rows, marks, weights): per-stock rows, each book's latest mark, saved sleeve weights.
-
-    `marks` maps `(sleeve, symbol)` to the book's newest equity row (a dict) so that the
-    sleeve summary needs no second read of the journals.
-    """
+    """(rows, weights): per-stock rows and the saved sleeve weights of one run."""
     from .command import tail_rows
 
     state_dir, log_dir = root / ".state" / "trade" / name, root / "logs" / "trade" / name
     states = sorted(state_dir.glob("*.json"))
     if not states:
-        return [], {}, {}
+        return [], {}
     state = json.loads(states[0].read_text())["state"]
     books = state["books"]
     weights = ((state.get("extra") or {}).get("portfolio") or {}).get("weights") or {}
-    rows, marks = [], {}
+    rows = []
     for key, book in books.items():
         sleeve, separator, symbol = key.rpartition("/")
         account, risk = book["account"], book["risk"]
@@ -59,7 +59,6 @@ def _scan(root: Path, name: str):
         journals = _journals(log_dir, symbol, sleeve if separator else None)
         tail = tail_rows(journals[0]) if journals else []
         mark = _last_equity_row(journals, tail)
-        marks[(sleeve if separator else "default", symbol)] = mark
         equity = None if mark is None else Decimal(str(mark["equity"]))
         if equity is None:
             equity = cash if position == 0 else None  # a holding is never shown at zero
@@ -86,7 +85,7 @@ def _scan(root: Path, name: str):
                 "updated_ns": tail[-1].get("wall_ns") if tail else None,
             }
         )
-    return rows, marks, weights
+    return rows, weights
 
 
 def stock_rows(root: Path, name: str):
@@ -100,46 +99,62 @@ def _weight(value):
     return float(value) if ok else None
 
 
-def sleeve_rows(rows, marks, weights):
+def _mark_rows(log_dir: Path, sleeve: str):
+    """Every session-mark equity row of the sleeve's journals, oldest file first.
+
+    The rows are the ones carrying `sleeve_capital` (written once per book at each session
+    mark). A cheap text filter avoids parsing every journal line; the hash chain is not
+    verified here (this view is read-only and the paper report verifies it), and a line cut
+    short by a write in progress is skipped.
+    """
+    rows = []
+    for path in sorted((log_dir / sleeve).glob("*.jsonl")):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if '"sleeve_capital"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("event") == "equity" and {"session", "symbol", "equity"} <= row.keys():
+                rows.append(row)
+    return rows
+
+
+def sleeve_rows(root: Path, name: str, rows, weights):
     """One row per sleeve: `name`, `weight`, `budget`, `equity_pct`, `positions`.
 
     `weight` is the applied allocator weight (None before any allocation). `budget` is the
-    sleeve's capital at its newest session mark (the equity rows' `sleeve_capital`, which is
-    the weight at that mark times the total budget), as dollars with cents, and None until
-    a mark exists. `equity_pct` is the sleeve's profit over that capital in percent points:
-    a flat book's profit is its cash minus its starting cash, a held book's is its latest
-    equity row minus its starting cash. A book's budget is the sleeve's whole capital,
-    so a percent on a single book would overstate. It is None when the capital is unknown
-    or zero, or when a holding has no mark, never 0. Legacy runs (only sleeve `default`)
+    sleeve's capital at its newest session mark (the equity rows' `sleeve_capital`, the
+    weight at that mark times the total budget), as dollars with cents; None until a mark
+    exists. `equity_pct` is the sleeve's chain-linked return in percent points over its own
+    capital, as defined in `hft.trading.sleeve_return` (the same number as the paper report;
+    the construction of the multi-day guard's return index): None, never 0, when fewer than
+    two marks exist or the return is otherwise unavailable. A book's own budget is the
+    sleeve's whole capital, so a percent per book would overstate. `positions` counts the
+    sleeve's books that hold shares in the saved state. Legacy runs (only sleeve `default`)
     have no sleeve rows.
     """
+    from .sleeve_return import chained_return, sleeve_marks
+
+    log_dir = root / "logs" / "trade" / name
     names = {r["sleeve"] for r in rows if r["sleeve"] != "default"}
     names |= {n for n in weights if isinstance(n, str)}
     result = []
     for sleeve in sorted(names):
         own = [r for r in rows if r["sleeve"] == sleeve]
-        capital = None
-        newest = ""
-        for row in own:
-            mark = marks.get((sleeve, row["symbol"]))
-            if mark and "sleeve_capital" in mark and str(mark.get("session", "")) >= newest:
-                newest, capital = str(mark.get("session", "")), Decimal(str(mark["sleeve_capital"]))
-        profit = Decimal(0)
-        for row in own:
-            if Decimal(row["position"]) == 0:
-                profit += Decimal(row["cash"]) - Decimal(row["budget"])
-            elif row["profit"] is None:
-                profit = None
-                break
-            else:
-                profit += Decimal(row["profit"])
-        known = capital is not None and capital > 0 and profit is not None
+        marks = sleeve_marks(_mark_rows(log_dir, sleeve)) if SLEEVE_NAME.fullmatch(sleeve) else []
+        change = chained_return(marks)
         result.append(
             {
                 "name": sleeve,
                 "weight": _weight(weights.get(sleeve)),
-                "budget": None if capital is None else str(capital.quantize(Decimal("0.01"))),
-                "equity_pct": round(float(profit / capital * 100), 2) if known else None,
+                "budget": str(marks[-1].capital.quantize(Decimal("0.01"))) if marks else None,
+                "equity_pct": None if change is None else round(float(change * 100), 2),
                 "positions": sum(Decimal(r["position"]) != 0 for r in own),
             }
         )
@@ -172,11 +187,11 @@ def allocator_summary(root: Path, name: str):
 
 def run_summary(root: Path, name: str):
     """What the dashboard shows for one run: stocks, sleeves and the latest allocation."""
-    rows, marks, weights = _scan(root, name)
+    rows, weights = _scan(root, name)
     return {
         "name": name,
         "stocks": rows,
-        "sleeves": sleeve_rows(rows, marks, weights),
+        "sleeves": sleeve_rows(root, name, rows, weights),
         "allocator": allocator_summary(root, name),
     }
 

@@ -1,6 +1,5 @@
 import importlib.util
 import json
-from decimal import Decimal
 from pathlib import Path
 
 from hft.calendar import calendar_from_records
@@ -369,16 +368,16 @@ def _write_allocator(path, rows):
     path.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
 
 
-def _write_capital(path, sleeve, symbol, capitals):
-    """A sleeve journal with one equity row per session carrying `sleeve_capital`."""
+def _write_capital(path, sleeve, symbol, marks):
+    """A sleeve journal with one mark row per session: {session: (equity, capital)}."""
     log = EventLog(path, clock=lambda: 1_760_124_900 * NS)
     log.write("start", event_ns=1, sleeve=sleeve)
-    for session, capital in capitals.items():
+    for session, (equity, capital) in marks.items():
         log.write(
             "equity",
             event_ns=1_759_952_100 * NS,
             symbol=symbol,
-            equity="100",
+            equity=equity,
             cash="100",
             position="0",
             session=session,
@@ -411,10 +410,11 @@ def _write_portfolio_run(tmp_path):
     _write_trade(tmp_path / "fallback" / "KO-1.jsonl", "KO", entry, day8, "4")
     _write_trade(tmp_path / "fallback" / "KO-2.jsonl", "KO", entry + NS * 86400, day9, "2")
     _write_trade(tmp_path / "momentum" / "KO-1.jsonl", "KO", entry, day8, "-1")
-    capital = {"2025-10-08": "3000", "2025-10-09": "3000"}
-    _write_capital(tmp_path / "fallback" / "KO-3.jsonl", "fallback", "KO", capital)
-    capital = {"2025-10-08": "2000", "2025-10-09": "2000"}
-    _write_capital(tmp_path / "momentum" / "KO-3.jsonl", "momentum", "KO", capital)
+    # Marked profit +6 on capital 3000 (fallback) and -1 on 2000 (momentum).
+    marks = {"2025-10-08": ("100", "3000"), "2025-10-09": ("106", "3000")}
+    _write_capital(tmp_path / "fallback" / "KO-3.jsonl", "fallback", "KO", marks)
+    marks = {"2025-10-08": ("100", "2000"), "2025-10-09": ("99", "2000")}
+    _write_capital(tmp_path / "momentum" / "KO-3.jsonl", "momentum", "KO", marks)
     _write_allocator(tmp_path / "allocator.jsonl", ALLOCATIONS)
 
 
@@ -439,16 +439,16 @@ def test_load_allocations_skips_a_torn_last_line_and_a_missing_file(tmp_path):
     assert [r["session"] for r in module.load_allocations(tmp_path)] == ["2025-10-06"]
 
 
-def test_load_capitals_keeps_one_value_per_sleeve_and_session(tmp_path):
+def test_load_marks_reads_the_mark_rows_of_each_sleeve(tmp_path):
     _write_portfolio_run(tmp_path)
-    capitals = _module().load_capitals(tmp_path)
-    assert capitals == {
-        "fallback": {"2025-10-08": Decimal(3000), "2025-10-09": Decimal(3000)},
-        "momentum": {"2025-10-08": Decimal(2000), "2025-10-09": Decimal(2000)},
+    marks = _module().load_marks(tmp_path)
+    assert {s: [(m.session, m.capital, m.equity) for m in found] for s, found in marks.items()} == {
+        "fallback": [("2025-10-08", 3000, 100), ("2025-10-09", 3000, 106)],
+        "momentum": [("2025-10-08", 2000, 100), ("2025-10-09", 2000, 99)],
     }
 
 
-def test_portfolio_markdown_reports_percent_on_sleeve_capital_weights_and_months(tmp_path):
+def test_portfolio_markdown_reports_chain_linked_returns_weights_and_months(tmp_path):
     _write_portfolio_run(tmp_path)
     module = _module()
     text = module.markdown(
@@ -458,26 +458,50 @@ def test_portfolio_markdown_reports_percent_on_sleeve_capital_weights_and_months
         (),
         module.load_open_lots(tmp_path),
         allocations=module.load_allocations(tmp_path),
-        capitals=module.load_capitals(tmp_path),
+        marks=module.load_marks(tmp_path),
     )
-    assert (
-        "| Sleeve | Trades | Net $ | Capital | Net % of capital | Win days | Win-day share |"
-        in text
-    )
+    head = "| Sleeve | Trades | Net $ | Capital | Return on capital | Win days | Win-day share |"
+    assert head in text
     assert "| fallback | 2 | +6.00 | 3000.00 | +0.20% | 2 | 100% |" in text
     assert "| momentum | 1 | -1.00 | 2000.00 | -0.05% | 0 | 0% |" in text
+    # Portfolio link: (+6 - 1) over 3000 + 2000.
     assert "| Portfolio | 3 | +5.00 | 5000.00 | +0.10% | 2 | 100% |" in text
     assert "## Allocator weights" in text
     assert "| Session | fallback | momentum |" in text
     assert "| 2025-10-06 | 100.0% | 0.0% |" in text
     assert "| 2025-10-13 | 60.0% | 40.0% |" in text
     assert "- momentum: kelly weight 0.4" in text
-    assert "| Month | Net $ | Capital | Net % |" in text
-    assert "| 2025-10 | +5.00 | 5000.00 | +0.10% |" in text
+    assert "| Month | Net $ | Return on capital |" in text
+    assert "| 2025-10 | +5.00 | +0.10% |" in text
 
 
-def test_portfolio_markdown_without_capital_shows_dashes_not_zero(tmp_path):
-    """A sleeve that never marked has no capital: its percent is unknown, not 0%."""
+def test_portfolio_return_after_a_weight_change_matches_the_dashboard_definition(tmp_path):
+    """Capital doubles between marks 1 and 2: each link uses the previous mark's capital."""
+    day8, day9 = 1_759_952_100 * NS, 1_760_038_500 * NS
+    _write_trade(tmp_path / "alpha" / "KO-1.jsonl", "KO", day8 - 3600 * NS, day9, "-10")
+    marks = {
+        "2025-10-07": ("1000", "1000"),
+        "2025-10-08": ("1030", "2000"),
+        "2025-10-09": ("990", "2000"),
+    }
+    _write_capital(tmp_path / "alpha" / "KO-2.jsonl", "alpha", "KO", marks)
+    module = _module()
+    text = module.markdown(
+        "portfolio",
+        module.load_trades(tmp_path),
+        module.load_sessions(tmp_path),
+        (),
+        (),
+        allocations=ALLOCATIONS,
+        marks=module.load_marks(tmp_path),
+    )
+    # (1 + 30/1000) x (1 - 40/2000) - 1 = +0.94%; not -10/2000 = -0.50%.
+    assert "| alpha | 1 | -10.00 | 2000.00 | +0.94% | 0 | 0% |" in text
+    assert "| 2025-10 | -10.00 | +0.94% |" in text
+
+
+def test_portfolio_markdown_without_marks_shows_dashes_not_zero(tmp_path):
+    """A sleeve without two marks has no return: it is unknown, not 0%."""
     _write_trade(
         tmp_path / "alpha" / "KO-1.jsonl", "KO", 1_759_948_500 * NS, 1_759_952_100 * NS, "4"
     )
@@ -489,8 +513,8 @@ def test_portfolio_markdown_without_capital_shows_dashes_not_zero(tmp_path):
         (),
         (),
         allocations=ALLOCATIONS,
-        capitals={},
+        marks={},
     )
     assert "| alpha | 1 | +4.00 | - | - | 1 | 100% |" in text
-    assert "| 2025-10 | +4.00 | - | - |" in text
+    assert "| 2025-10 | +4.00 | - |" in text
     assert "| momentum | 0 | +0.00 | - | - | 0 | - |" in text  # allocated but never traded

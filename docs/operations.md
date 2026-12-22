@@ -259,10 +259,14 @@ state to a private backup repository (`HFT_RECORDS`, default
 
 For a portfolio run (`--strategy portfolio:<config>`) the same script works with
 `portfolio` as the name (`docs/portfolio-forward.md`). Its record adds a per-sleeve table
-with percent on each sleeve's own allocator capital, the weekly allocator weights read
-from `logs/trade/<name>/allocator.jsonl`, and net percent per month. The dashboard's paper
-trading panel shows a Sleeves table (weight, capital, profit on capital, positions) and
-the latest allocation reasons; a value that is not yet known shows as unavailable.
+with each sleeve's return on its own allocator capital, the weekly allocator weights read
+from `logs/trade/<name>/allocator.jsonl`, and the portfolio return per month. The return is
+chain-linked over the session marks: each mark is measured on the capital (or held value, if
+larger) of the previous mark, so a weekly reweight is neither a gain nor a loss. This is the
+construction of the multi-day guard's return index, and the dashboard shows the same number
+(`hft/trading/sleeve_return.py`). It is unavailable ("-") until a sleeve has two marks. The
+dashboard's paper trading panel shows a Sleeves table (weight, capital, return on capital,
+positions) and the latest allocation reasons.
 ![Sleeves table in the paper trading panel on synthetic demo data](img/portfolio-sleeves.png)
 
 The record lists market days on which the run wrote no journal row as "bot not

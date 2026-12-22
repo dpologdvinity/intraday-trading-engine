@@ -67,7 +67,7 @@ function SleevesTable({ run, table }) {
                 Capital
               </th>
               <th scope="col" className="numeric">
-                Profit on capital
+                Return on capital
               </th>
               <th scope="col" className="numeric">
                 Positions
@@ -130,7 +130,7 @@ export function TradingBots() {
         runs.map((run) => {
           const sleeves = sleeveTable(run);
           return (
-            <section key={run.name} aria-label={`Run ${run.name}`}>
+            <div key={run.name}>
               <div
                 className="table-scroll chart-table"
                 tabIndex="0"
@@ -176,7 +176,7 @@ export function TradingBots() {
                 </table>
               </div>
               {sleeves && <SleevesTable run={run} table={sleeves} />}
-            </section>
+            </div>
           );
         })
       )}

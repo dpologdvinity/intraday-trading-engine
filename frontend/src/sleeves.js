@@ -15,7 +15,8 @@ const finite = (value) => typeof value === 'number' && Number.isFinite(value);
  * sleeves (a legacy single-strategy run). Values come from /api/trading as recorded: a
  * missing weight, capital or percent stays unavailable instead of becoming zero.
  *
- * `equity_pct` is percent points of the sleeve's own capital; `weight` is a fraction.
+ * `equity_pct` is the sleeve's chain-linked return on its own capital in percent points
+ * (see hft/trading/sleeve_return.py); `weight` is a fraction.
  */
 export function sleeveTable(run) {
   const sleeves = run && Array.isArray(run.sleeves) ? run.sleeves : [];
