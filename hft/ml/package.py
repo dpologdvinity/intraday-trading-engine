@@ -2,7 +2,8 @@
 
     .venv/bin/python -m hft.ml.package --data data/ml --out dist/kaggle
 
-Writes `hft-ml-data.zip` (daily and minute bars plus the exchange calendar) and
+Writes `hft-ml-data.zip` (daily, unadjusted daily and minute bars, news and the exchange calendar;
+never `.env`, `.state/`, `logs/` or `tmp/`) and
 `hft-ml-code.zip` (the committed source tree from `git archive HEAD`), each with a
 SHA-256 in `uploads.json`. Upload both as private Kaggle datasets, attach them to
 `notebooks/kaggle_train.ipynb`, turn on a GPU and run all cells.
@@ -16,7 +17,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-from .datasets import write_data_manifest
+from .datasets import is_private, write_data_manifest
 from .train import code_commit
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,8 +38,9 @@ def package_data(data, target) -> Path:
     write_data_manifest(data)  # training refuses any copy whose files differ from this
     with zipfile.ZipFile(target, "w", zipfile.ZIP_STORED) as archive:  # Parquet is compressed
         for path in sorted(data.rglob("*")):
-            if path.is_file() and path.suffix in (".parquet", ".json"):
-                archive.write(path, Path("hft-ml-data") / path.relative_to(data))
+            relative = path.relative_to(data)
+            if path.is_file() and path.suffix in (".parquet", ".json") and not is_private(relative):
+                archive.write(path, Path("hft-ml-data") / relative)
     return target
 
 

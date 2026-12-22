@@ -18,7 +18,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from .evaluate import report
+from .evaluate import deflated_sharpe, report
 from .rl_env import (
     EPISODE_DAYS,
     MAX_STEPS_A,
@@ -509,8 +509,18 @@ def _holding_series(inputs, dates):
     return _holding(inputs.root, inputs.symbols, frame, days, inputs.trainable)
 
 
-def summarize(out):
-    """Pass rule of the design over all finished configurations."""
+def summarize(out, *, trials=None, expected=None):
+    """Pass rule of the design over all finished configurations.
+
+    `trials` re-deflates the best configuration's Sharpe ratio at that many trials from its
+    saved daily returns (a later re-run counts every idea tried since the original 124);
+    the value stored by `run_config` stays visible as `deflated_sharpe_as_run`. `expected`
+    is how many configurations must have finished for a pass (default: all 16; a bounded
+    re-run states its own count in its pre-registration).
+    """
+    if expected is not None and expected < 1:
+        raise ValueError("expected must be a positive number of configurations")
+    expected = len(grid()) if expected is None else expected
     out = Path(out)
     results = {
         c["id"]: json.loads((out / c["id"] / "result.json").read_text())
@@ -526,11 +536,16 @@ def summarize(out):
     best = max(ids, key=lambda i: results[i]["validation"]["strategy"]["sharpe"])
     r = results[best]
     total = r["validation"]["strategy"]["total"]
+    as_run = r["validation"]["deflated_sharpe"]
+    deflated = as_run
+    if trials is not None:
+        days = len(np.load(out / best / "validation-daily.npy"))
+        deflated = deflated_sharpe(r["validation"]["strategy"]["sharpe"], trials, days)
     checks = {
         "edge_over_holding_interval_above_zero": r["validation"]["beats_holding"],
         "beats_baselines": all(total > v for v in r["baselines"].values()) and total > 0,
         "beats_news_model": news is None or total > news["strategy"]["total"],
-        "deflated_sharpe_at_least_0.95": r["validation"]["deflated_sharpe"] >= 0.95,
+        "deflated_sharpe_at_least_0.95": deflated >= 0.95,
         "pbo_below_0.2": overfit is not None and overfit < 0.2,
         "positive_at_3x_costs": r["validation_3x"]["strategy"]["total"] > 0,
     }
@@ -541,8 +556,12 @@ def summarize(out):
         "best_baselines": r["baselines"],
         "news_model_total": news["strategy"]["total"] if news else None,
         "pbo": overfit,
+        "trials": trials,
+        "deflated_sharpe": deflated,
+        "deflated_sharpe_as_run": as_run,
+        "expected": expected,
         "checks": checks,
-        "passes": all(checks.values()) and len(ids) == len(grid()),
+        "passes": all(checks.values()) and len(ids) == expected,
         "table": {
             i: {
                 "total": results[i]["validation"]["strategy"]["total"],
@@ -570,9 +589,21 @@ def main(argv=None):
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument("--envs", type=int, help="smoke runs only: parallel episodes")
     parser.add_argument("--summarize", action="store_true")
+    parser.add_argument(
+        "--trials", type=int, help="with --summarize: deflate the Sharpe at N trials"
+    )
+    parser.add_argument(
+        "--expected", type=int, help="with --summarize: configurations that must finish (16)"
+    )
     args = parser.parse_args(argv)
     if args.summarize:
-        print(json.dumps(summarize(args.out), indent=2, default=float))
+        print(
+            json.dumps(
+                summarize(args.out, trials=args.trials, expected=args.expected),
+                indent=2,
+                default=float,
+            )
+        )
         return 0
     if (args.symbols or args.decisions or args.envs) and "smoke" not in args.out.name:
         parser.error("--symbols/--decisions/--envs are for smoke runs: use an --out named *smoke*")
