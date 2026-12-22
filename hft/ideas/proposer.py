@@ -1,0 +1,316 @@
+"""Ledger-driven proposer: choose the next untried idea variants to run.
+
+The idea ledger (`docs/research/idea-ledger.md`) records every idea ever tried. This
+module reads it back (`parse_ledger`) and proposes new `IdeaSpec`s that are not in it
+(`propose`). Only the parameter values listed in `hft.ideas.signals.SPACES`, the holds
+passed in, and the registered signal families are ever proposed, so the multiple-testing
+space stays the one fixed in docs/specs/2026-12-22-idea-loop-signals-preregistration.md.
+
+A batch of `count` specs is split in thirds:
+
+- neighbours: one parameter (or the hold) of one of the five best ledger rows by lower
+  confidence end (`ci_low_bp`) moved to an adjacent value of its candidate list;
+- regime composites: `regime` specs, an inner family with parameters from that family's
+  own space, gated by a `window` from the regime space;
+- uniform random untried specs over every family, parameter combination and hold.
+
+When `count` is not divisible by three the remainder goes to the random third. A third
+with too few untried candidates is topped up from the others. The search is deterministic
+for a given ledger, seed and `holds`, and it never returns a spec whose key (signal,
+parameters, hold, whatever the split or name) is already in the ledger or already in the
+batch. If fewer than `count` untried specs exist it returns all of them.
+
+Ledger `params` cells are `key=value` pairs joined by ", " (see `harness.params_cell`);
+values are coerced to int, float or str, and a nested dict (a regime row's `inner_params`)
+is written as compact JSON with sorted keys, which `parse_ledger` reads back into a dict.
+Sleeve rows (`signal = sleeve`) carry their own units in each cell, so they are parsed
+leniently: `params` is empty, and the numeric fields hold the first number of their cell
+(for the interval, its lower end), in the row's own units. They never seed neighbours.
+"""
+
+import copy
+import itertools
+import json
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from ..ml.rule_tests import SPLITS
+from .harness import LEDGER_COLUMNS, IdeaSpec, param_value
+from .signals import SPACES
+
+DEFAULT_HOLDS = (1, 5, 21)
+TOP_ROWS = 5  # how many best ledger rows seed the neighbour third
+SLEEVE = "sleeve"
+
+_CELL_SPLIT = re.compile(r"(?<!\\)\|")
+_DATE_ROW = re.compile(r"^\|\s*\d{4}-\d{2}-\d{2}\s*\|")
+_NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+_INT = re.compile(r"[+-]?\d+")
+
+
+@dataclass(frozen=True)
+class LedgerRow:
+    """One ledger table row. Statistics are in the row's own units for sleeve rows."""
+
+    date: str
+    idea: str
+    signal: str  # a registered family, or "sleeve"
+    params: dict
+    hold: int
+    split: str  # "development" unless the idea name says another split
+    n: int
+    net_bp: float
+    ci_low_bp: float
+    net_bp_3x: float
+    dsr: float
+    verdict: str
+
+
+def _normalise(value: object) -> object:
+    """JSON-able canonical form: dicts keep sorted keys, integral floats become ints."""
+    if isinstance(value, dict):
+        return {str(k): _normalise(v) for k, v in sorted(value.items())}
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value == int(value):
+        return int(value)
+    return value
+
+
+def _key(signal: str, params: dict, hold: int) -> str:
+    return json.dumps(
+        {"signal": signal, "params": _normalise(params), "hold": _normalise(hold)},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def spec_key(spec: IdeaSpec) -> str:
+    """Canonical identity of an idea: signal, parameters (sorted, nested dicts too) and hold.
+
+    Numbers are normalised so `1 == 1.0`. The name, split and symbols are not part of it.
+    """
+    return _key(spec.signal, spec.params, spec.hold)
+
+
+def _first_number(text: str) -> float:
+    match = _NUMBER.search(text)
+    return float(match.group()) if match else math.nan
+
+
+def _int_cell(text: str, default: int) -> int:
+    match = _INT.fullmatch(text.strip())
+    return int(match.group()) if match else default
+
+
+def _coerce(text: str) -> object:
+    """A parameter value from its cell text: int, float, JSON dict or the string itself."""
+    text = text.strip()
+    if text.startswith("{"):
+        return json.loads(text)
+    if _INT.fullmatch(text):
+        return int(text)
+    if _NUMBER.fullmatch(text):
+        return float(text)
+    return text
+
+
+def _split_top_level(text: str) -> list[str]:
+    """Split on ", " outside braces (a JSON dict value contains commas, never ", ")."""
+    parts: list[str] = []
+    depth, start = 0, 0
+    for i, ch in enumerate(text):
+        if ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        elif ch == "," and depth == 0 and text[i + 1 : i + 2] == " ":
+            parts.append(text[start:i])
+            start = i + 2
+    parts.append(text[start:])
+    return parts
+
+
+def _parse_params(cell: str) -> dict:
+    cell = cell.strip()
+    if cell in ("", "-"):
+        return {}
+    params: dict = {}
+    for part in _split_top_level(cell):
+        key, sep, value = part.partition("=")
+        if not sep:
+            raise ValueError(f"params cell part {part!r} is not key=value")
+        params[key.strip()] = _coerce(value)
+    return params
+
+
+def _split_of(idea: str) -> str:
+    """The split an idea ran on: the ledger records it only through the idea name."""
+    words = set(re.findall(r"[a-z]+", idea.lower()))
+    return next((name for name in SPLITS if name in words), "development")
+
+
+def _parse_row(line: str, number: int) -> LedgerRow:
+    cells = [c.strip().replace("\\|", "|") for c in _CELL_SPLIT.split(line.strip())[1:-1]]
+    if len(cells) != len(LEDGER_COLUMNS):
+        raise ValueError(
+            f"ledger line {number}: {len(cells)} cells, expected {len(LEDGER_COLUMNS)}"
+        )
+    date, idea, signal, params, hold, n, net, ci, _share, net3, _excess, _sharpe, dsr, verdict = (
+        cells
+    )
+    sleeve = signal == SLEEVE
+    # A sleeve interval cell reads "95%/day: a .. b bp"; the lower end is the first number
+    # after the colon. A rule row's reads "a to b".
+    ci_low = _first_number(ci.split(":", 1)[1] if sleeve and ":" in ci else ci)
+    return LedgerRow(
+        date=date,
+        idea=idea,
+        signal=signal,
+        params={} if sleeve else _parse_params(params),
+        hold=_int_cell(hold, 1),
+        split=_split_of(idea),
+        n=_int_cell(n, 0),
+        net_bp=_first_number(net),
+        ci_low_bp=ci_low,
+        net_bp_3x=_first_number(net3),
+        dsr=_first_number(dsr),
+        verdict=verdict,
+    )
+
+
+def parse_ledger(path: Path) -> list[LedgerRow]:
+    """Every data row of the idea ledger at `path`, in file order (empty if it is missing).
+
+    Raises `ValueError`, naming the line, for a dated row that does not have the ledger's
+    columns or whose `params` cell is not `key=value` pairs.
+    """
+    if not path.exists():
+        return []
+    rows = []
+    for number, line in enumerate(path.read_text().splitlines(), start=1):
+        if _DATE_ROW.match(line):
+            rows.append(_parse_row(line, number))
+    return rows
+
+
+def _spec_name(signal: str, params: dict, hold: int) -> str:
+    pairs = " ".join(f"{k}={param_value(v)}" for k, v in sorted(params.items()))
+    return f"{signal} {pairs} hold={hold}" if pairs else f"{signal} hold={hold}"
+
+
+def _family_params(signal: str) -> list[dict]:
+    """Every parameter dict of a non-regime family, from its candidate lists."""
+    space = SPACES[signal]
+    names = sorted(space)
+    return [dict(zip(names, values)) for values in itertools.product(*(space[n] for n in names))]
+
+
+def candidate_space(holds: tuple[int, ...] = DEFAULT_HOLDS) -> list[tuple[str, dict, int]]:
+    """Every `(signal, params, hold)` the loop may propose, in a fixed order.
+
+    A regime spec pairs each `inner` family of `SPACES["regime"]["inner"]` and each of its
+    own parameter dicts with each regime `window`.
+    """
+    out: list[tuple[str, dict, int]] = []
+    for signal in SPACES:
+        if signal == "regime":
+            continue
+        out += [(signal, p, h) for p in _family_params(signal) for h in holds]
+    regime = SPACES["regime"]
+    for inner in regime["inner"]:
+        for inner_params, window in itertools.product(_family_params(inner), regime["window"]):
+            params = {"inner": inner, "inner_params": inner_params, "window": window}
+            out += [("regime", params, h) for h in holds]
+    return out
+
+
+def _adjacent(value: object, options: list) -> list:
+    """The candidates next to `value` in the sorted `options` (the nearest on each side)."""
+    try:
+        ordered = sorted(options)
+        below = [o for o in ordered if o < value]  # type: ignore[operator]
+        above = [o for o in ordered if o > value]  # type: ignore[operator]
+    except TypeError:
+        return []
+    return ([below[-1]] if below else []) + ([above[0]] if above else [])
+
+
+def _row_neighbours(row: LedgerRow, holds: tuple[int, ...]) -> list[tuple[str, dict, int]]:
+    """Specs one step from `row`: one parameter or the hold moved to an adjacent value."""
+    out: list[tuple[str, dict, int]] = []
+    if row.signal == "regime":
+        inner = row.params.get("inner")
+        inner_params = row.params.get("inner_params")
+        if inner in SPACES and isinstance(inner_params, dict):
+            for name, options in SPACES[inner].items():
+                if name in inner_params:
+                    for value in _adjacent(inner_params[name], options):
+                        moved = {**row.params, "inner_params": {**inner_params, name: value}}
+                        out.append(("regime", moved, row.hold))
+        if "window" in row.params:
+            for value in _adjacent(row.params["window"], SPACES["regime"]["window"]):
+                out.append(("regime", {**row.params, "window": value}, row.hold))
+    elif row.signal in SPACES:
+        for name, options in SPACES[row.signal].items():
+            if name in row.params:
+                for value in _adjacent(row.params[name], options):
+                    out.append((row.signal, {**row.params, name: value}, row.hold))
+    out += [(row.signal, row.params, h) for h in _adjacent(row.hold, list(holds))]
+    return out
+
+
+def propose(
+    ledger: list[LedgerRow], *, count: int, seed: int, holds: tuple[int, ...] = DEFAULT_HOLDS
+) -> list[IdeaSpec]:
+    """Up to `count` untried development-split specs: thirds neighbours, composites, random.
+
+    See the module docstring for the rules. Deterministic for a given `ledger`, `seed`
+    and `holds`.
+    """
+    if count < 0:
+        raise ValueError("count must not be negative")
+    rng = np.random.default_rng(seed)
+    space = candidate_space(holds)
+    seen = {_key(r.signal, r.params, r.hold) for r in ledger}
+
+    rule_rows = [r for r in ledger if r.signal in SPACES and math.isfinite(r.ci_low_bp)]
+    top = sorted(rule_rows, key=lambda r: -r.ci_low_bp)[:TOP_ROWS]  # stable: file order ties
+    neighbours = [c for row in top for c in _row_neighbours(row, holds)]
+    composites = [c for c in space if c[0] == "regime"]
+    third = count // 3
+    pools = [neighbours, composites, space]
+    shuffled = [[c[i] for i in rng.permutation(len(c))] if c else [] for c in pools]
+    limits = [third, third, count - 2 * third]
+
+    chosen: list[tuple[str, dict, int]] = []
+
+    def take(pool: list[tuple[str, dict, int]], limit: int) -> None:
+        taken = 0
+        for cand in pool:
+            if taken >= limit or len(chosen) >= count:
+                return
+            key = _key(*cand)
+            if key not in seen:
+                seen.add(key)
+                chosen.append(cand)
+                taken += 1
+
+    for pool, limit in zip(shuffled, limits):
+        take(pool, limit)
+    for pool in (shuffled[2], shuffled[0], shuffled[1]):
+        take(pool, count - len(chosen))
+    return [
+        IdeaSpec(
+            name=_spec_name(*c),
+            signal=c[0],
+            params=copy.deepcopy(c[1]),
+            hold=c[2],
+            split="development",
+        )
+        for c in chosen
+    ]

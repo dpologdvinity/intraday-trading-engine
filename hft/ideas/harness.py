@@ -13,6 +13,7 @@ reported, not gated. Because many ideas are tried, the Sharpe ratio is deflated 
 number of trials.
 """
 
+import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -377,6 +378,22 @@ def _cell(text: object) -> str:
     return str(text).replace("|", "\\|").replace("\n", " ")
 
 
+def param_value(value: object) -> str:
+    """Text of one parameter value in the ledger's `params` cell.
+
+    A nested dict (a regime row's `inner_params`) is compact JSON with sorted keys, so the
+    cell round-trips through `hft.ideas.proposer.parse_ledger`; anything else is `str`.
+    """
+    if isinstance(value, dict):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return str(value)
+
+
+def params_cell(params: dict) -> str:
+    """The ledger's `params` cell: `key=value` pairs sorted by key and joined by ", ", or "-"."""
+    return ", ".join(f"{k}={param_value(v)}" for k, v in sorted(params.items())) or "-"
+
+
 def result_row(result: IdeaResult, date: str) -> str:
     """One markdown table row for a results ledger, columns as in `LEDGER_COLUMNS`.
 
@@ -386,7 +403,7 @@ def result_row(result: IdeaResult, date: str) -> str:
     "excess bp" is net minus the cost-free equal-weight benchmark over the same holds.
     """
     spec = result.spec
-    params = ", ".join(f"{k}={v}" for k, v in sorted(spec.params.items())) or "-"
+    params = params_cell(spec.params)
     cells = [
         date,
         spec.name,
