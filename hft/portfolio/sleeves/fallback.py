@@ -7,8 +7,9 @@ cash. It claims no edge (`expected_edge_bps = 0`) and so is exempt from the edge
 
 Trailing rows without any close are ignored: the live runner decides on a row that holds
 only today's open (`hft.portfolio.live_bars.with_today_open`), so the trend and the
-valid-close check use closes through yesterday. Backtest rows always carry closes, so
-this changes nothing there.
+valid-close check use closes through yesterday. In a backtest this changes nothing as
+long as no row has every close missing; the bars loaders build the calendar from the
+symbols' own sessions, so each row carries at least one close.
 """
 
 import numpy as np

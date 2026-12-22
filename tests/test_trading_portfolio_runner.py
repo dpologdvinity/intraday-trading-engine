@@ -108,8 +108,20 @@ def write_series(tmp_path, daily):
 PROBATION_SERIES = np.full(30, 0.001)  # positive but flat: probation, never DSR-funded
 
 
-def make(tmp_path, clock, exchange, *, shadow_only=False, bars=history, calls=None, prices=None):
-    """A broker and runner on the fake exchange; `calls` records refreshes and bar loads."""
+def make(
+    tmp_path,
+    clock,
+    exchange,
+    *,
+    shadow_only=False,
+    bars=history,
+    calls=None,
+    prices=None,
+    refresh_error=None,
+):
+    """A broker and runner on the fake exchange; `calls` records refreshes and bar loads.
+
+    With `refresh_error`, every daily refresh raises it (a failed morning download)."""
     path = tmp_path / "portfolio.toml"
     if not path.exists():
         path.write_text(CONFIG)
@@ -143,6 +155,8 @@ def make(tmp_path, clock, exchange, *, shadow_only=False, bars=history, calls=No
 
     def refresh(root, symbols, *, end):
         calls["refresh"].append((end, clock()))
+        if refresh_error is not None:
+            raise refresh_error
 
     def load(root, symbols, *, through):
         calls["bars"].append((through, clock()))
@@ -335,7 +349,9 @@ def test_restart_mid_session_does_not_resend_attempted_entries(tmp_path):
     assert saved == {"session": "2025-01-06", "keys": [["momentum", "AAPL", "entry"]]}
     broker, runner, _ = make(tmp_path, clock, exchange)
     assert ("momentum", "AAPL", "2025-01-06", "entry") in runner.attempted
-    run(broker, runner, DAY1.close_ns + 10 * MINUTE)
+    run(broker, runner, DAY2.open_ns + 40 * MINUTE)
+    # Not re-sent after the restart, nor on the next session: like the backtester, an
+    # unfilled buy is dropped (its weight stays in cash) until the next decision.
     assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy")]
     assert [o["status"] for o in exchange.orders.values()] == ["canceled"]
 
@@ -385,6 +401,34 @@ def test_a_sleeve_cut_to_weight_zero_sells_its_holdings_then_goes_shadow(tmp_pat
     assert Decimal(summary["momentum/AAPL"]["position"]) == 0
     shadow = [r for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "shadow"]
     assert [(r["session"], r["target_weight"]) for r in shadow] == [("2025-01-07", 0.5)]
+
+
+def test_exits_run_when_the_morning_refresh_fails(tmp_path):
+    """A failed download leaves no bars for the session; a defunded sleeve still sells."""
+    clock, exchange = _bought_on_day_one(tmp_path)
+    broker, runner, calls = make(tmp_path, clock, exchange, refresh_error=OSError("offline"))
+    runner.state["weights"]["momentum"] = 0.0
+    summary = run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    assert calls["refresh"] and calls["bars"] == []  # the refresh kept failing
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy"), ("AAPL", "sell")]
+    assert Decimal(summary["momentum/AAPL"]["position"]) == 0
+
+
+def test_a_buy_capped_by_the_books_cash_is_logged(tmp_path):
+    (tmp_path / "portfolio.toml").write_text(CONFIG.replace("top = 2", "top = 1"))
+    write_series(tmp_path, PROBATION_SERIES)
+    clock = Clock(PRE_OPEN)
+    exchange = Exchange(clock, quotes)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    # This week's allocation already gave momentum its whole fraction: AAPL's target is
+    # 1.0 x 0.4 x 1000 = $400, the book's entire cash, above what an entry may spend.
+    runner.state["weights"] = {"momentum": 0.4, "fallback": 0.6}
+    runner.state["allocation"] = {"session": "2025-01-06", "week": "2025-W02"}
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    order = next(iter(exchange.orders.values()))
+    assert Decimal(order["qty"]) * Decimal(order["limit_price"]) <= Decimal(400) * Decimal("0.995")
+    quality = [r["reason"] for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "quality"]
+    assert sum("capped by the book's cash" in r for r in quality) == 1
 
 
 def test_a_sleeve_run_needs_only_the_total_budget_in_free_cash(tmp_path):
@@ -457,6 +501,11 @@ class Watched(Exchange):
 
     def request(self, method, path, body=None):
         self.requests.append((method, path.split("?")[0]))
+        if path.startswith("/v2/calendar"):
+            return [
+                {"session_id": w.session_id, "open_ns": w.open_ns, "close_ns": w.close_ns}
+                for w in (DAY1, DAY2)
+            ]
         return super().request(method, path, body)
 
 
@@ -476,8 +525,6 @@ def test_shadow_only_flag_sends_nothing(tmp_path, monkeypatch):
 
     monkeypatch.setattr("hft.broker.AlpacaClient", lambda mode: exchange)
     monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
-    monkeypatch.setattr("hft.runtime.fetch_calendar", lambda client: [DAY1, DAY2])
-    monkeypatch.setattr("hft.calendar.calendar_from_records", lambda records: list(records))
     monkeypatch.setattr(command, "_run_until_signal", run_until)
     monkeypatch.setattr(command, "ROOT", tmp_path)
     monkeypatch.setattr(
@@ -517,7 +564,8 @@ def test_shadow_only_flag_sends_nothing(tmp_path, monkeypatch):
     runner = started["runner"]
     assert isinstance(runner.broker, ShadowBroker) and runner.shadow_only
     assert {method for method, _ in exchange.requests} <= {"GET"}
-    assert {path for _, path in exchange.requests} <= {"/v2/clock"}  # no positions, no cash
+    # The trading calendar is the only broker read: no positions, orders or cash.
+    assert {path for _, path in exchange.requests} == {"/v2/calendar"}
     assert exchange.posts == []
     shadow = [r for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "shadow"]
     assert [(r["session"], r["target_weight"]) for r in shadow] == [("2025-01-06", 0.5)]
