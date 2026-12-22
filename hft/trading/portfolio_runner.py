@@ -49,7 +49,7 @@ the next decision.
 Budgets: every `(sleeve, symbol)` book has its sleeve's whole capital as a soft cap
 (`portfolio_config.book_budgets`), and the account needs only `total_budget` in free cash.
 The operative limits are the account-wide `AccountGuard`, the broker's cash check on every
-buy and, from Task 4, the per-sleeve multi-day guard; the per-book gateway limits are not.
+buy and the per-sleeve multi-day guard; the per-book gateway limits are not.
 
 Shadow tracking: a sleeve at weight 0 (with `shadow_when_unfunded`) places no orders. Each
 session it journals `shadow` rows (`sleeve`, `symbol`, `target_weight`, `open`, `session`)
@@ -71,9 +71,21 @@ paper account's state lock is never taken, so it can run beside another bot on t
 account. It reads only the broker's trading calendar (and clock) and the latest quotes,
 and still writes journals, shadow rows and `allocator.jsonl`.
 
-The account-wide `AccountGuard` (daily loss and drawdown) is measured on
-`total_budget + profit` of all books, not on the books' idle cash. The multi-day drawdown
-limits in the config are parsed but not enforced here (Task 4). Paper only.
+The account-wide `AccountGuard` is measured on `total_budget + profit` of all books, not on
+the books' idle cash. Its 2% daily loss halt applies to the whole account. Its 5% peak
+drawdown latch is built for runs that flatten daily and is OFF here whenever every traded
+sleeve is multi-day (`MULTIDAY_KINDS`: momentum and fallback), because it would override
+the per-sleeve guards with a permanent halt; it would stay on if a traded intraday sleeve
+existed. Instead, each traded multi-day sleeve named in the config's `multiday_drawdown`
+gets a `MultiDayGuard` (`hft/trading/multiday_guard.py`, pre-registered in
+`docs/specs/2026-12-22-multiday-guard-preregistration.md`). At each session's mark the
+runner feeds it the sleeve's return index: the index is multiplied by `1 + (profit now -
+profit at the last mark) / capital at the last mark` (profit is the sum of the sleeve's
+books' marked equity minus initial cash, so weekly resizing never reads as a loss). A halt
+blocks only that sleeve's NEW ENTRIES (`_rebalance`); `_exits`, trims and every other
+sleeve are unaffected. Each guard and its index are saved in `extra["portfolio"]["multiday"]`
+with the mark, so a restart neither forgets a halt nor counts a session twice. A sleeve
+without an entry has no multi-day guard. Paper only.
 """
 
 import asyncio
@@ -107,6 +119,7 @@ from ..portfolio.sleeves.momentum import MomentumSleeve
 from ..state import AccountStateStore
 from .broker import BookKey, PortfolioBroker
 from .budget import AccountGuard
+from .multiday_guard import MULTIDAY_KINDS, MultiDayGuard
 from .overnight import (
     CASH_USE,
     DAY_LIMIT,
@@ -373,12 +386,28 @@ class PortfolioRunner(OvernightRunner):
             trials = ledger_trials(IDEA_LEDGER) + len(portfolio.sleeves) - 1
         self.trials = trials
         # Measured on the sized budget, not on the books' idle cash (module docstring).
-        self.guard = AccountGuard(portfolio.total_budget, config.daily_loss, config.max_drawdown)
+        # The peak-drawdown latch stays only for a traded sleeve that is not multi-day.
+        intraday = any(s.traded and s.kind not in MULTIDAY_KINDS for s in portfolio.sleeves)
+        self.guard = AccountGuard(
+            portfolio.total_budget,
+            config.daily_loss,
+            config.max_drawdown,
+            latch_drawdown=intraday,
+        )
         if "guard" in broker.extra:
             self.guard.restore(broker.extra["guard"])
         self.state = broker.extra.setdefault("portfolio", {})
-        for name in ("weights", "decisions", "shadow"):
+        for name in ("weights", "decisions", "shadow", "multiday"):
             self.state.setdefault(name, {})
+        # One rolling guard per traded multi-day sleeve with a configured limit.
+        self.multiday: dict[str, MultiDayGuard] = {}
+        for sleeve in portfolio.sleeves:
+            limit = portfolio.multiday_drawdown.get(sleeve.name)
+            if sleeve.traded and sleeve.kind in MULTIDAY_KINDS and limit is not None:
+                self.multiday[sleeve.name] = MultiDayGuard(limit)
+                saved = self.state["multiday"].get(sleeve.name)
+                if saved:
+                    self.multiday[sleeve.name].restore(saved["guard"])
         # (sleeve, symbol, session_id, step); run-level steps use (None, None, ...).
         self.attempted = set()
         saved = self.state.get("attempted")
@@ -840,6 +869,44 @@ class PortfolioRunner(OvernightRunner):
             return "weights sum above 1"
         return None
 
+    def _sleeve_profit(self, sleeve) -> Decimal:
+        """Marked equity minus initial cash over the sleeve's books (fees included)."""
+        profit = Decimal(0)
+        for key in self._sleeve_keys(sleeve):
+            account = self._book(key).account
+            equity = account.cash
+            if account.position > 0:
+                price = self.last_prices.get(key[1], (account.entry_price, 0))[0]
+                equity = account.mark(price)
+            profit += equity - account.initial_cash
+        return profit
+
+    def _observe_multiday(self, sleeve, session_id, now, rows) -> None:
+        """Advance the sleeve's return index and rolling guard once; queue a halt row.
+
+        The index changes by the profit since the last mark over the capital the sleeve had
+        then (no change while it had none), so a resized sleeve never looks like a loss.
+        """
+        guard = self.multiday.get(sleeve)
+        if guard is None or self.shadow_only:
+            return
+        saved = self.state["multiday"].get(sleeve)
+        index = Decimal(saved["index"]) if saved else Decimal(1)
+        profit = self._sleeve_profit(sleeve)
+        if saved and Decimal(saved["capital"]) > 0:
+            index *= 1 + (profit - Decimal(saved["profit"])) / Decimal(saved["capital"])
+        before = guard.halted
+        reason = guard.observe(session_id, index)
+        self.state["multiday"][sleeve] = {
+            "guard": guard.to_state(),
+            "index": str(index),
+            "profit": str(profit),
+            "capital": str(self._capital(sleeve)),
+        }
+        if reason and not before:
+            for key in self._sleeve_keys(sleeve):
+                rows.append((key, "halt", {"reason": reason}))
+
     def _mark(self, window, now):
         """Once per session: equity rows of trading sleeves and shadow rows of the others."""
         sid = window.session_id
@@ -847,6 +914,7 @@ class PortfolioRunner(OvernightRunner):
             return
         rows = []
         for name in self.traders:
+            self._observe_multiday(name, sid, now, rows)
             capital = self._capital(name)
             keys = self._sleeve_keys(name)
             if capital > 0 or self._holds(name):
@@ -1001,7 +1069,8 @@ class PortfolioRunner(OvernightRunner):
             return
         for name in self.traders:
             if not self._is_shadow(name) or self._holds(name):
-                self._rebalance(name, window, self.clock(), entries=guard_ok)
+                halted = name in self.multiday and self.multiday[name].halted is not None
+                self._rebalance(name, window, self.clock(), entries=guard_ok and not halted)
 
     # Paper evidence -------------------------------------------------------------
     def paper_daily(self, sleeve, *, before=None, shadow=False) -> np.ndarray:

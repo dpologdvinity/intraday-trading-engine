@@ -12,7 +12,7 @@
     [allocator]                    # any `AllocatorConfig` field
     probation = 0.05
 
-    [multiday_drawdown]            # rolling drawdown limit per sleeve (enforced in Task 4)
+    [multiday_drawdown]            # rolling drawdown limit per sleeve (enforced by the multi-day guard)
     momentum = 0.08
 
     [[sleeves]]
@@ -39,9 +39,9 @@ Semantics:
   `book_budgets`): the books of one sleeve share that capital, so their budgets overlap.
   The broker's start check needs only `total_budget` in free cash (the non-fallback
   fractions sum to at most 1 and the fallback gets only the remainder). In a portfolio run
-  the operative limits are the account-wide `AccountGuard` (daily loss and drawdown on
-  `total_budget` plus profit), the broker's own cash check on every buy and, from Task 4,
-  the per-sleeve multi-day drawdown guard. The per-book budget gateway limits (fractions
+  the operative limits are the account-wide `AccountGuard` (daily loss on `total_budget`
+  plus profit; its 5% drawdown latch is off while every traded sleeve is multi-day), the
+  broker's own cash check on every buy and the per-sleeve multi-day drawdown guard. The per-book budget gateway limits (fractions
   of a book's budget) are not operative.
 - The run identity hashes this file's bytes. Things it only points to are not part of
   the identity: the membership of `universe = "ml"` (`hft.ml.universe`) and the contents
@@ -53,7 +53,9 @@ Semantics:
 - `pbo` (optional, per sleeve) is the sleeve's estimated probability of backtest
   overfitting. Without it the deflated Sharpe cannot fund the sleeve.
 - `series` sleeves are validation series only: they have no live trader and no books.
-- `multiday_drawdown` is parsed and validated here; Task 4's guard enforces it.
+- `multiday_drawdown` is parsed and validated here; `hft/trading/multiday_guard.py` enforces
+  it (a rolling 60-session limit that blocks the sleeve's entries, never its exits). A
+  traded sleeve without an entry has no multi-day guard.
 """
 
 import math
