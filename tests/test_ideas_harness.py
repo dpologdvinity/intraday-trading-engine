@@ -347,6 +347,20 @@ def test_append_ledger_row_keeps_existing_text_and_adds_a_newline(tmp_path):
     assert path.read_text() == "# Ledger\n\n| first |\n| second |\n"
 
 
+def test_append_ledger_row_appends_in_place_without_rewriting(tmp_path, monkeypatch):
+    from hft.ideas.harness import append_ledger_row, ledger_header
+
+    path = tmp_path / "ledger.md"
+    path.write_text("# Ledger\n\n" + ledger_header() + "| first |\n")
+
+    def no_rewrite(self, *args, **kwargs):
+        raise AssertionError("an existing ledger must be appended to, not rewritten")
+
+    monkeypatch.setattr(Path, "write_text", no_rewrite)
+    append_ledger_row(path, "| second |")
+    assert path.read_text().endswith(ledger_header() + "| first |\n| second |\n")
+
+
 def _write_raw(root: Path, symbol: str, dates: np.ndarray, scale: float) -> None:
     """`1DayRaw/<symbol>`: the `_write_symbol` bars with every price times `scale`."""
     _write_symbol(root, symbol, dates)

@@ -363,14 +363,17 @@ def ledger_preamble() -> str:
 def append_ledger_row(path: Path, row: str) -> None:
     """Append one table row to the ledger at `path`, newline-terminated.
 
-    A missing or blank file starts with the sleeve-rows note (`ledger_preamble`) and the
-    table header (`ledger_header`); otherwise the
-    existing text is kept as is, with a newline added first when it lacks one.
+    A missing or blank file is written fresh: the sleeve-rows note (`ledger_preamble`), the
+    table header (`ledger_header`) and the row. A file with content is opened in append
+    mode and only the row is written (after a newline when the file does not end in one),
+    so the existing text is never rewritten and a crash cannot truncate it.
     """
     text = path.read_text() if path.exists() else ""
     if not text.strip():
-        text = ledger_preamble() + ledger_header()
-    path.write_text(text + ("" if text.endswith("\n") else "\n") + row + "\n")
+        path.write_text(ledger_preamble() + ledger_header() + row + "\n")
+        return
+    with path.open("a") as ledger:
+        ledger.write(("" if text.endswith("\n") else "\n") + row + "\n")
 
 
 def _cell(text: object) -> str:
