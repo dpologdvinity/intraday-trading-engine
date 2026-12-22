@@ -1,0 +1,142 @@
+"""Live daily bars: loader through yesterday, today's open row and the morning refresh."""
+
+import json
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from hft.ideas.signals import Bars
+from hft.ml.download import SCHEMA
+from hft.portfolio.live_bars import load_live_bars, refresh_daily, with_today_open
+from hft.portfolio.sleeve import SleeveView
+
+NS = 1_000_000_000
+
+
+def _ns(day: str) -> int:
+    """Midnight New York time is 05:00 UTC in January; the loader maps it back to `day`."""
+    return int(datetime.fromisoformat(f"{day}T05:00:00").replace(tzinfo=UTC).timestamp()) * NS
+
+
+def _write(root: Path, folder: str, symbol: str, rows: list[tuple[str, float]]) -> None:
+    """One `<YEAR>.parquet` per year in the layout `read_bars` expects (o=h=l=c=price)."""
+    by_year: dict[str, list[tuple[str, float]]] = {}
+    for day, price in rows:
+        by_year.setdefault(day[:4], []).append((day, price))
+    target = root / folder / symbol
+    target.mkdir(parents=True, exist_ok=True)
+    for year, items in by_year.items():
+        table = pa.table(
+            {
+                "t": [_ns(d) for d, _ in items],
+                **{k: [p for _, p in items] for k in "ohlc"},
+                "v": [1000.0] * len(items),
+                "vw": [p for _, p in items],
+                "n": [5] * len(items),
+            },
+            schema=SCHEMA,
+        )
+        pq.write_table(table, target / f"{year}.parquet")
+
+
+def test_load_live_bars_reads_through_date_and_fills_factors(tmp_path):
+    days = ["2024-01-02", "2024-01-03", "2024-01-04"]
+    _write(tmp_path, "1Day", "AAA", [(d, 50.0 + i) for i, d in enumerate(days)])
+    _write(tmp_path, "1Day", "BBB", [(d, 20.0) for d in days[1:]])  # listed a day later
+    _write(tmp_path, "1DayRaw", "AAA", [(d, 100.0 + 2 * i) for i, d in enumerate(days)])
+    bars = load_live_bars(tmp_path, ["AAA", "BBB"], through="2024-01-03")
+    assert list(bars.dates) == ["2024-01-02", "2024-01-03"]  # 2024-01-04 is after `through`
+    assert bars.symbols == ("AAA", "BBB")
+    assert bars.closes[:, 0].tolist() == [50.0, 51.0]
+    assert np.isnan(bars.closes[0, 1]) and bars.closes[1, 1] == 20.0
+    assert bars.factors is not None and bars.factors.shape == bars.closes.shape
+    assert bars.factors[:, 0].tolist() == [2.0, 102.0 / 51.0]  # raw close / adjusted close
+    assert np.isfinite(bars.factors).all()
+
+
+def test_load_live_bars_without_raw_has_no_factors_and_missing_root_raises(tmp_path):
+    _write(tmp_path, "1Day", "AAA", [("2024-01-02", 50.0)])
+    assert load_live_bars(tmp_path, ["AAA"], through="2024-01-02").factors is None
+    with pytest.raises(FileNotFoundError):
+        load_live_bars(tmp_path / "elsewhere", ["AAA"], through="2024-01-02")
+    with pytest.raises(FileNotFoundError):
+        load_live_bars(tmp_path, ["AAA"], through="2023-12-31")
+
+
+def test_load_live_bars_is_not_split_guarded_but_documented(tmp_path):
+    _write(tmp_path, "1Day", "AAA", [("2024-12-31", 50.0), ("2025-06-02", 55.0)])
+    bars = load_live_bars(tmp_path, ["AAA"], through="2025-06-02")
+    assert bars.dates[-1] == "2025-06-02" and bars.closes[-1, 0] == 55.0  # a reserved-era row
+    import hft.portfolio.live_bars as module
+
+    assert "LIVE-ONLY" in module.__doc__ and "load_bars" in module.__doc__
+    assert "NOT split-guarded" in load_live_bars.__doc__
+    assert "hft.ideas.harness.load_bars" in load_live_bars.__doc__
+
+
+def _bars(with_factors: bool = True) -> Bars:
+    c = np.array([[10.0, 20.0], [11.0, 21.0]])
+    return Bars(
+        np.array(["2024-01-02", "2024-01-03"]),
+        c - 0.5,
+        c + 1,
+        c - 1,
+        c,
+        np.full((2, 2), 100.0),
+        ("AAA", "BBB"),
+        np.array([[1.0, 2.0], [1.5, 2.5]]) if with_factors else None,
+    )
+
+
+def test_with_today_open_appends_causal_row():
+    bars = with_today_open(_bars(), {"AAA": 12.0, "ZZZ": 1.0}, "2024-01-04")
+    assert list(bars.dates) == ["2024-01-02", "2024-01-03", "2024-01-04"]
+    assert bars.opens[-1].tolist()[0] == 12.0 and np.isnan(bars.opens[-1, 1])  # BBB missing
+    for field in (bars.closes, bars.highs, bars.lows, bars.volumes):
+        assert np.isnan(field[-1]).all()
+        assert np.isfinite(field[:-1]).all()
+    assert bars.factors is not None and bars.factors[-1].tolist() == [1.5, 2.5]
+    view = SleeveView(bars, len(bars.dates) - 1)
+    assert view.opens[-1, 0] == 12.0 and np.isnan(view.closes[-1]).all()  # today's open only
+    assert view.closes[-2].tolist() == [11.0, 21.0]  # closes run through yesterday
+    with pytest.raises(ValueError):
+        with_today_open(_bars(), {}, "2024-01-03")
+    assert with_today_open(_bars(False), {"AAA": 1.0}, "2024-01-04").factors is None
+
+
+class _Client:
+    """Fake read-only client: two sessions per symbol, raw prices are 2x the adjusted ones."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def get(self, url: str, params: dict) -> dict:
+        symbol = url.split("/stocks/")[1].split("/")[0]
+        self.calls.append((symbol, params["timeframe"] + ":" + params["adjustment"]))
+        price = 100.0 * (2 if params["adjustment"] == "raw" else 1)
+        stamps = ["2024-01-03T05:00:00Z", "2024-01-04T05:00:00Z"]
+        bars = [
+            {"t": s, "o": price, "h": price, "l": price, "c": price, "v": 10, "vw": price, "n": 1}
+            for s in stamps
+            if params["start"] <= s <= params["end"]
+        ]
+        return {"bars": bars, "next_page_token": None}
+
+
+def test_refresh_daily_downloads_both_series_and_rewrites_manifest(tmp_path):
+    (tmp_path / "manifest.json").write_text("{}\n")
+    client = _Client()
+    refresh_daily(tmp_path, ["AAA"], end=date(2024, 1, 4), client=client, log=lambda *a: None)
+    for symbol in ("AAA", "SPY", "QQQ"):  # benchmarks are added when absent
+        for folder in ("1Day", "1DayRaw"):
+            assert (tmp_path / folder / symbol / "2024.parquet").exists(), (folder, symbol)
+    assert not (tmp_path / "1Min").exists()
+    assert {kind for _, kind in client.calls} == {"1Day:all", "1Day:raw"}
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert "1Day/AAA/2024.parquet" in manifest and "1DayRaw/SPY/2024.parquet" in manifest
+    bars = load_live_bars(tmp_path, ["AAA", "SPY"], through="2024-01-04")
+    assert bars.factors is not None and bars.factors[-1].tolist() == [2.0, 2.0]
