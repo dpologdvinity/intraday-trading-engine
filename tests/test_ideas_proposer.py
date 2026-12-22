@@ -13,6 +13,7 @@ from hft.ideas.proposer import (
     candidate_space,
     parse_ledger,
     propose,
+    seed_rows,
     spec_key,
 )
 from hft.ideas.signals import REGISTRY, SPACES
@@ -21,7 +22,14 @@ REAL_LEDGER = Path(__file__).resolve().parents[1] / "docs" / "research" / "idea-
 HOLDS = (1, 5, 21)
 
 
-def _row(signal: str, params: dict, hold: int = 1, ci_low: float = 1.0, split="development"):
+def _row(
+    signal: str,
+    params: dict,
+    hold: int = 1,
+    ci_low: float = 1.0,
+    split="development",
+    excess: float = math.nan,
+):
     return LedgerRow(
         date="2026-12-21",
         idea=f"{signal} {split}",
@@ -35,6 +43,7 @@ def _row(signal: str, params: dict, hold: int = 1, ci_low: float = 1.0, split="d
         net_bp_3x=1.0,
         dsr=0.1,
         verdict="fail",
+        excess_bp=excess,
     )
 
 
@@ -260,3 +269,32 @@ def test_propose_snaps_off_grid_values_to_adjacent_grid_values():
     # Moved off-grid parameter: top=7 moves to 5 or 10, never stays 7.
     moved = [s for s in propose([row], count=30, seed=2) if s.signal == "momentum"]
     assert moved and all(s.params["top"] != 7 for s in moved)
+
+
+def _mom(top: int, ci_low: float, excess: float) -> LedgerRow:
+    return _row("momentum", {"lookback": 126, "skip": 0, "top": top}, 21, ci_low, excess=excess)
+
+
+def test_seed_rows_prefer_positive_excess_over_a_higher_ci_low():
+    beta = _mom(5, ci_low=300.0, excess=-6.0)
+    positives = [_mom(10, 20.0, 5.0), _mom(20, 15.0, 4.0)]
+    seeds = seed_rows([beta, *positives])
+    assert seeds[:2] == positives  # ranked by ci_low among positive excess
+    assert seeds[2] == beta  # only filled in once the positive rows run out
+
+
+def test_beta_row_does_not_seed_neighbours_when_five_positive_rows_exist():
+    beta = _mom(5, 300.0, -6.0)
+    positives = [
+        _row("reversal", {"lookback": 10, "bottom": 5}, 5, 20.0 - i, excess=3.0) for i in range(5)
+    ]
+    assert seed_rows([beta, *positives]) == positives
+
+
+def test_seed_rows_fall_back_to_other_rows_when_few_have_positive_excess():
+    positive = _mom(10, 5.0, 2.0)
+    others = [_mom(5, 9.0, -1.0), _mom(20, 7.0, math.nan), _mom(10, -3.0, 0.0)]
+    seeds = seed_rows([*others, positive])
+    assert seeds == [positive, others[0], others[1], others[2]]
+    holdout = _row("momentum", {"lookback": 126, "skip": 0, "top": 5}, 21, 99.0, "holdout", 9.0)
+    assert holdout not in seed_rows([holdout, positive])

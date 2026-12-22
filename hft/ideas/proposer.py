@@ -8,13 +8,18 @@ space stays the one fixed in docs/specs/2026-12-22-idea-loop-signals-preregistra
 
 A batch of `count` specs is split in thirds:
 
-- neighbours: one parameter (or the hold) of one of the five best development-split
-  ledger rows by lower confidence end (`ci_low_bp`) moved to an adjacent value of its candidate list (an off-grid value is
+- neighbours: one parameter (or the hold) of one of the five seed rows (see below) moved to an adjacent value of its candidate list (an off-grid value is
   snapped to the nearest grid values on either side, and unmoved off-grid values to the
   nearest grid value);
 - regime composites: `regime` specs, an inner family with parameters from that family's
   own space, gated by a `window` from the regime space;
 - uniform random untried specs over every family, parameter combination and hold.
+
+The seed rows are the five best development-split rows by lower confidence end
+(`ci_low_bp`) among those with positive excess over equal-weight holding (`excess_bp > 0`);
+fewer than five such rows are topped up with the remaining development rows by `ci_low_bp`.
+Beta is available through the fallback sleeve, so exploration favours rows with positive
+excess over equal-weight holding.
 
 When `count` is not divisible by three the remainder goes to the random third. A third
 with too few untried candidates is topped up from the others. The search is deterministic
@@ -304,6 +309,26 @@ def _row_neighbours(row: LedgerRow, holds: tuple[int, ...]) -> list[tuple[str, d
     return [_snap(*c, holds) for c in out]
 
 
+def seed_rows(ledger: list[LedgerRow]) -> list[LedgerRow]:
+    """The (up to) `TOP_ROWS` ledger rows whose neighbours the proposer explores.
+
+    Development-split rule rows only. Rows with `excess_bp > 0` come first, ranked by
+    `ci_low_bp`; a shortfall is filled with the other rows by `ci_low_bp`. Ties keep file order.
+    """
+    rule_rows = [
+        r
+        for r in ledger
+        if r.signal in SPACES
+        and r.signal not in NOT_PROPOSED
+        and r.split == "development"
+        and math.isfinite(r.ci_low_bp)
+    ]
+    by_ci = sorted(rule_rows, key=lambda r: -r.ci_low_bp)  # stable: file order ties
+    positive = [r for r in by_ci if r.excess_bp > 0]  # NaN excess is not positive
+    rest = [r for r in by_ci if not r.excess_bp > 0]
+    return (positive + rest)[:TOP_ROWS]
+
+
 def propose(
     ledger: list[LedgerRow], *, count: int, seed: int, holds: tuple[int, ...] = DEFAULT_HOLDS
 ) -> list[IdeaSpec]:
@@ -320,15 +345,7 @@ def propose(
     space = candidate_space(holds)
     seen = {_key(r.signal, r.params, r.hold) for r in ledger}
 
-    rule_rows = [
-        r
-        for r in ledger
-        if r.signal in SPACES
-        and r.signal not in NOT_PROPOSED
-        and r.split == "development"
-        and math.isfinite(r.ci_low_bp)
-    ]
-    top = sorted(rule_rows, key=lambda r: -r.ci_low_bp)[:TOP_ROWS]  # stable: file order ties
+    top = seed_rows(ledger)
     neighbours = [c for row in top for c in _row_neighbours(row, holds)]
     composites = [c for c in space if c[0] == "regime"]
     third = count // 3
