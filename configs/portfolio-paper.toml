@@ -9,7 +9,7 @@
 
 total_budget = 5000                 # dollars the portfolio sizes against
 k = 2.0                             # edge gate: claimed edge >= k x round-trip cost
-universe = "ml"                     # the ML universe (hft.ml.universe), 68 symbols
+universe = "ml"                     # 68 symbols (the 69-symbol universe minus trade-only SPCX)
 refresh_time = "08:55"              # New York time of the daily bar refresh
 trade_window = ["09:31", "10:30"]   # rebalance orders only inside this window
 allocate_weekday = 0                # weekly allocator step on Monday (or the first

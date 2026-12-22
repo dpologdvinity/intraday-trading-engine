@@ -262,9 +262,9 @@ allocated goes to the fallback basket. A nested walk-forward backtester
 replays the sleeves and the allocator on daily bars with the idea harness's cost model.
 The development dry run (2016-2022 bars, criteria over 2021-2022) fails: +1.3% total at
 1x costs against +12.8% for holding, 10 of 24 months positive, 2022 at -21.7%
-([results](docs/portfolio-backtest-results.md)). The holdout run is deferred. A live paper runner for the same sleeves exists
-(`hft/trading/portfolio_runner.py`); no sleeve is funded yet, so it starts fallback-heavy and
-begins with a shadow-only session.
+([results](docs/portfolio-backtest-results.md)). The holdout run is deferred. A live paper
+runner for the same sleeves exists (`hft/trading/portfolio_runner.py`); no sleeve is funded
+yet, so it starts fallback-heavy and begins with a shadow-only session.
 
 ```bash
 .venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development --out docs/portfolio-backtest-results.md
