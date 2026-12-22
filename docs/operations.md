@@ -257,6 +257,14 @@ state to a private backup repository (`HFT_RECORDS`, default
 30 16 * * 1-5 cd ~/git/hft && scripts/record_paper_day.sh news-picks >> tmp/record.log 2>&1
 ```
 
+For a portfolio run (`--strategy portfolio:<config>`) the same script works with
+`portfolio` as the name (`docs/portfolio-forward.md`). Its record adds a per-sleeve table
+with percent on each sleeve's own allocator capital, the weekly allocator weights read
+from `logs/trade/<name>/allocator.jsonl`, and net percent per month. The dashboard's paper
+trading panel shows a Sleeves table (weight, capital, profit on capital, positions) and
+the latest allocation reasons; a value that is not yet known shows as unavailable.
+![Sleeves table in the paper trading panel on synthetic demo data](img/portfolio-sleeves.png)
+
 The record lists market days on which the run wrote no journal row as "bot not
 running". The `Paper bot watch` workflow (`.github/workflows/paper-watch.yml`) checks
 at 19:30 ET on market days that today's row exists and is healthy, and fails (GitHub

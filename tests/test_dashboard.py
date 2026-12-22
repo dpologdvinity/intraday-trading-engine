@@ -279,3 +279,118 @@ def test_trading_endpoint_reports_runs_read_only(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def _portfolio_demo(root, *, allocation=True, marked=True, weights=None):
+    """A saved portfolio run: two traded sleeves, one series sleeve without books."""
+    from hft.logs import EventLog
+
+    state_dir = root / ".state" / "trade" / "demo"
+    log_dir = root / "logs" / "trade" / "demo"
+    state_dir.mkdir(parents=True)
+
+    def book(position, cash, initial):
+        return {
+            "account": {"position": position, "cash": cash, "initial_cash": initial},
+            "risk": {"halted": None},
+            "pending": None,
+        }
+
+    books = {
+        "fallback/KO": book("0", "3020", "3000"),
+        "fallback/BAC": book("0", "3000", "3000"),
+        "momentum/KO": book("5", "1900", "2000"),
+        "momentum/BAC": book("0", "2000", "2000"),
+    }
+    if weights is None:
+        weights = {"fallback": 0.6, "momentum": 0.4, "oos": 0.0}
+    extra = {"portfolio": {"weights": weights}}
+    (state_dir / "x.json").write_text(json.dumps({"state": {"books": books, "extra": extra}}))
+    if marked:
+        for sleeve, symbol, equity, capital in [
+            ("fallback", "KO", "3020", "3000"),
+            ("momentum", "KO", "2010", "2000"),
+        ]:
+            log = EventLog(log_dir / sleeve / f"{symbol}-1.jsonl", clock=lambda: 1)
+            log.write("start", event_ns=1, sleeve=sleeve)
+            log.write(
+                "equity",
+                event_ns=2,
+                symbol=symbol,
+                equity=equity,
+                cash="0",
+                position="0",
+                session="2025-10-13",
+                sleeve_capital=capital,
+            )
+            log.close()
+    if allocation:
+        row = {
+            "session": "2025-10-13",
+            "weights": {"momentum": 0.4},
+            "fallback": 0.6,
+            "reasons": {"momentum": "kelly weight 0.4"},
+            "evidence": {},
+        }
+        (log_dir / "allocator.jsonl").write_text(json.dumps(row) + "\n")
+
+
+def test_trading_reports_sleeves_with_percent_on_sleeve_capital(tmp_path):
+    _portfolio_demo(tmp_path)
+    (run,) = Dashboard(tmp_path).trading()["runs"]
+    assert run["sleeves"] == [
+        {
+            "name": "fallback",
+            "weight": 0.6,
+            "budget": "3000.00",
+            "equity_pct": 0.67,
+            "positions": 0,
+        },
+        {"name": "momentum", "weight": 0.4, "budget": "2000.00", "equity_pct": 0.5, "positions": 1},
+        {"name": "oos", "weight": 0.0, "budget": None, "equity_pct": None, "positions": 0},
+    ]
+    assert run["allocator"] == {
+        "last_session": "2025-10-13",
+        "reasons": {"momentum": "kelly weight 0.4"},
+    }
+    assert {s["sleeve"] for s in run["stocks"]} == {"fallback", "momentum"}
+    json.dumps(run, allow_nan=False)
+
+
+def test_trading_sleeve_percent_is_unknown_before_a_mark_not_zero(tmp_path):
+    _portfolio_demo(tmp_path, allocation=False, marked=False)
+    (run,) = Dashboard(tmp_path).trading()["runs"]
+    assert run["allocator"] is None
+    by_name = {s["name"]: s for s in run["sleeves"]}
+    # No session mark yet: capital is unknown, and so is the percent, even for a flat book.
+    assert by_name["fallback"]["budget"] is None and by_name["fallback"]["equity_pct"] is None
+    assert by_name["momentum"]["equity_pct"] is None and by_name["momentum"]["positions"] == 1
+
+
+def test_trading_sleeves_without_saved_weights_still_list_the_books(tmp_path):
+    _portfolio_demo(tmp_path, allocation=False, marked=False, weights={})
+    (run,) = Dashboard(tmp_path).trading()["runs"]
+    assert [(s["name"], s["weight"]) for s in run["sleeves"]] == [
+        ("fallback", None),
+        ("momentum", None),
+    ]
+
+
+def test_trading_legacy_run_has_no_sleeves_and_no_allocator(tmp_path):
+    state_dir = tmp_path / ".state" / "trade" / "old"
+    state_dir.mkdir(parents=True)
+    book = {
+        "account": {"position": "0", "cash": "200", "initial_cash": "200"},
+        "risk": {"halted": None},
+        "pending": None,
+    }
+    (state_dir / "x.json").write_text(json.dumps({"state": {"books": {"NVDA": book}}}))
+    (run,) = Dashboard(tmp_path).trading()["runs"]
+    assert run["sleeves"] == [] and run["allocator"] is None
+
+
+def test_trading_ignores_a_torn_allocator_log(tmp_path):
+    _portfolio_demo(tmp_path, allocation=False)
+    (tmp_path / "logs" / "trade" / "demo" / "allocator.jsonl").write_text('{"session": "2025-1')
+    (run,) = Dashboard(tmp_path).trading()["runs"]
+    assert run["allocator"] is None
