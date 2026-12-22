@@ -143,3 +143,39 @@ date 2026-12-21: tell them apart by position, not by date.
 | 2026-12-22 | regime inner=momentum inner_params={"lookback":126,"skip":0,"top":20} window=100 hold=5 | regime | inner=momentum, inner_params={"lookback":126,"skip":0,"top":20}, window=100 | 5 | 25220 | +49.4 | +15.1 to +82.9 | 0.62 | +36.6 | +8.5 | 1.28 | 0.52 (232 trials) | pass |
 | 2026-12-22 | regime inner=low_vol inner_params={"bottom":5,"window":60} window=200 hold=21 | regime | inner=low_vol, inner_params={"bottom":5,"window":60}, window=200 | 21 | 6235 | +96.0 | -22.2 to +180.4 | 0.71 | +85.5 | -69.4 | 0.86 | 0.19 (233 trials) | fail |
 | 2026-12-22 | regime inner=low_vol inner_params={"bottom":5,"window":20} window=200 hold=5 | regime | inner=low_vol, inner_params={"bottom":5,"window":20}, window=200 | 5 | 6235 | +20.3 | -3.5 to +40.0 | 0.62 | +9.8 | -16.9 | 0.84 | 0.17 (234 trials) | fail |
+| 2026-12-21 | reversal bottom=5 lookback=5 hold=21 | reversal | bottom=5, lookback=5 | 21 | 8675 | +215.9 | +64.0 to +373.6 | 0.63 | +202.4 | +41.6 | 0.88 | 0.30 (235 trials) | pass |
+| 2026-12-21 | low_vol bottom=5 window=60 hold=1 | low_vol | bottom=5, window=60 | 1 | 8500 | -0.8 | -6.2 to +4.2 | 0.52 | -11.3 | -8.6 | -0.15 | 0.00 (236 trials) | fail |
+| 2026-12-21 | low_vol bottom=10 window=60 hold=5 | low_vol | bottom=10, window=60 | 5 | 16960 | +19.5 | -3.2 to +40.6 | 0.59 | +9.2 | -18.8 | 0.72 | 0.17 (237 trials) | fail |
+| 2026-12-21 | low_vol bottom=10 window=20 hold=21 | low_vol | bottom=10, window=20 | 21 | 17200 | +117.8 | +23.5 to +197.4 | 0.69 | +107.4 | -57.0 | 1.02 | 0.44 (238 trials) | pass |
+| 2026-12-21 | low_vol bottom=10 window=20 hold=5 | low_vol | bottom=10, window=20 | 5 | 17360 | +25.9 | +4.8 to +47.1 | 0.62 | +15.5 | -14.9 | 0.96 | 0.38 (239 trials) | pass |
+| 2026-12-21 | reversal bottom=5 lookback=5 hold=5 | reversal | bottom=5, lookback=5 | 5 | 8755 | +52.7 | +5.7 to +104.6 | 0.58 | +39.1 | +13.0 | 0.80 | 0.23 (240 trials) | pass |
+| 2026-12-21 | low_vol bottom=5 window=60 hold=21 | low_vol | bottom=5, window=60 | 21 | 8400 | +89.3 | -6.6 to +170.5 | 0.66 | +78.8 | -76.1 | 0.77 | 0.20 (241 trials) | fail |
+| 2026-12-21 | low_vol bottom=5 window=20 hold=1 | low_vol | bottom=5, window=20 | 1 | 8700 | -0.0 | -5.2 to +5.0 | 0.53 | -10.5 | -8.2 | -0.01 | 0.00 (242 trials) | fail |
+| 2026-12-21 | turn_of_month days_after=2 days_before=2 hold=1 | turn_of_month | days_after=2, days_before=2 | 1 | 21215 | +2.6 | -13.1 to +18.5 | 0.53 | -9.6 | -6.1 | 0.32 | 0.01 (243 trials) | fail |
+| 2026-12-21 | dual_momentum lookback=252 skip=21 top=5 hold=5 | dual_momentum | lookback=252, skip=21, top=5 | 5 | 7415 | +55.7 | +2.4 to +107.1 | 0.58 | +42.8 | +21.0 | 0.85 | 0.22 (244 trials) | pass |
+| 2026-12-21 | low_vol bottom=5 window=60 hold=5 | low_vol | bottom=5, window=60 | 5 | 8480 | +17.1 | -5.0 to +37.9 | 0.58 | +6.6 | -21.3 | 0.63 | 0.12 (245 trials) | fail |
+| 2026-12-21 | low_vol bottom=10 window=60 hold=21 | low_vol | bottom=10, window=60 | 21 | 16800 | +102.1 | +5.7 to +186.8 | 0.67 | +91.8 | -63.3 | 0.87 | 0.28 (246 trials) | pass |
+| 2026-12-21 | dual_momentum lookback=252 skip=21 top=5 hold=1 | dual_momentum | lookback=252, skip=21, top=5 | 1 | 7435 | +6.7 | -6.8 to +20.3 | 0.53 | -6.2 | -0.4 | 0.47 | 0.05 (247 trials) | fail |
+| 2026-12-21 | reversal bottom=5 lookback=5 hold=1 | reversal | bottom=5, lookback=5 | 1 | 8775 | +6.3 | -6.3 to +19.1 | 0.52 | -7.3 | -1.6 | 0.46 | 0.05 (248 trials) | fail |
+| 2026-12-21 | reversal bottom=10 lookback=21 hold=1 | reversal | bottom=10, lookback=21 | 1 | 17390 | +1.3 | -9.2 to +12.1 | 0.52 | -11.9 | -6.9 | 0.11 | 0.01 (249 trials) | fail |
+| 2026-12-21 | dual_momentum lookback=252 skip=21 top=5 hold=21 | dual_momentum | lookback=252, skip=21, top=5 | 21 | 7335 | +235.4 | +38.9 to +449.5 | 0.62 | +222.5 | +86.9 | 0.91 | 0.26 (250 trials) | pass |
+| 2026-12-21 | dual_momentum lookback=126 skip=21 top=5 hold=5 | dual_momentum | lookback=126, skip=21, top=5 | 5 | 8044 | +72.8 | +21.7 to +123.5 | 0.57 | +59.8 | +36.0 | 1.14 | 0.51 (251 trials) | pass |
+| 2026-12-21 | turn_of_month days_after=1 days_before=2 hold=21 | turn_of_month | days_after=1, days_before=2 | 21 | 15846 | +168.7 | +53.3 to +282.6 | 0.74 | +156.5 | -6.1 | 1.07 | 0.04 (252 trials) | pass |
+| 2026-12-21 | turn_of_month days_after=1 days_before=1 hold=1 | turn_of_month | days_after=1, days_before=1 | 1 | 10608 | +5.9 | -21.5 to +33.0 | 0.53 | -6.3 | -6.1 | 0.71 | 0.01 (253 trials) | fail |
+| 2026-12-21 | reversal bottom=10 lookback=10 hold=21 | reversal | bottom=10, lookback=10 | 21 | 17300 | +212.7 | +60.9 to +355.8 | 0.65 | +199.6 | +37.0 | 1.00 | 0.41 (254 trials) | pass |
+| 2026-12-21 | breakout window=126 hold=21 | breakout | window=126 | 21 | 10089 | +127.0 | +6.1 to +238.0 | 0.66 | +115.2 | +0.5 | 0.74 | 0.12 (255 trials) | pass |
+| 2026-12-21 | reversal bottom=10 lookback=5 hold=5 | reversal | bottom=10, lookback=5 | 5 | 17510 | +45.8 | +3.8 to +90.1 | 0.59 | +32.7 | +6.0 | 0.82 | 0.25 (256 trials) | pass |
+| 2026-12-21 | dual_momentum lookback=126 skip=21 top=10 hold=21 | dual_momentum | lookback=126, skip=21, top=10 | 21 | 15838 | +249.4 | +99.8 to +407.7 | 0.65 | +236.6 | +90.1 | 1.25 | 0.61 (257 trials) | pass |
+| 2026-12-21 | turn_of_month days_after=1 days_before=2 hold=1 | turn_of_month | days_after=1, days_before=2 | 1 | 15911 | +2.4 | -16.8 to +22.2 | 0.51 | -9.8 | -6.1 | 0.31 | 0.01 (258 trials) | fail |
+| 2026-12-21 | turn_of_month days_after=2 days_before=1 hold=21 | turn_of_month | days_after=2, days_before=1 | 21 | 15782 | +173.1 | +53.6 to +287.5 | 0.73 | +161.0 | -6.1 | 1.08 | 0.04 (259 trials) | pass |
+| 2026-12-21 | reversal bottom=10 lookback=21 hold=5 | reversal | bottom=10, lookback=21 | 5 | 17350 | +36.3 | -7.1 to +78.8 | 0.57 | +23.1 | -4.7 | 0.64 | 0.12 (260 trials) | fail |
+| 2026-12-21 | breakout window=126 hold=5 | breakout | window=126 | 5 | 10141 | +28.5 | -3.2 to +58.9 | 0.59 | +16.7 | -2.6 | 0.70 | 0.11 (261 trials) | fail |
+| 2026-12-21 | reversal bottom=10 lookback=5 hold=1 | reversal | bottom=10, lookback=5 | 1 | 17550 | +5.3 | -5.4 to +15.9 | 0.53 | -7.8 | -2.6 | 0.45 | 0.05 (262 trials) | fail |
+| 2026-12-21 | low_vol bottom=5 window=20 hold=21 | low_vol | bottom=5, window=20 | 21 | 8600 | +104.0 | +15.6 to +179.5 | 0.68 | +93.5 | -70.8 | 0.94 | 0.35 (263 trials) | pass |
+| 2026-12-21 | breakout window=126 hold=1 | breakout | window=126 | 1 | 10144 | -0.8 | -10.4 to +9.2 | 0.55 | -12.5 | -7.7 | -0.08 | 0.00 (264 trials) | fail |
+| 2026-12-21 | reversal bottom=5 lookback=21 hold=1 | reversal | bottom=5, lookback=21 | 1 | 8695 | +0.9 | -11.7 to +13.3 | 0.52 | -12.8 | -7.3 | 0.06 | 0.00 (265 trials) | fail |
+| 2026-12-21 | low_vol bottom=5 window=20 hold=5 | low_vol | bottom=5, window=20 | 5 | 8680 | +22.0 | +1.6 to +42.2 | 0.60 | +11.5 | -18.8 | 0.84 | 0.25 (266 trials) | pass |
+| 2026-12-21 | low_vol bottom=10 window=60 hold=1 | low_vol | bottom=10, window=60 | 1 | 17000 | +0.0 | -5.3 to +5.1 | 0.52 | -10.3 | -7.7 | 0.00 | 0.00 (267 trials) | fail |
+| 2026-12-21 | dual_momentum lookback=126 skip=21 top=5 hold=1 | dual_momentum | lookback=126, skip=21, top=5 | 1 | 8064 | +10.1 | -2.5 to +22.8 | 0.53 | -2.9 | +2.6 | 0.75 | 0.17 (268 trials) | fail |
+| 2026-12-21 | turn_of_month days_after=2 days_before=2 hold=5 | turn_of_month | days_after=2, days_before=2 | 5 | 21215 | +63.2 | +10.3 to +124.6 | 0.63 | +51.0 | -6.1 | 1.55 | 0.14 (269 trials) | pass |
+| 2026-12-21 | breakout window=252 hold=21 | breakout | window=252 | 21 | 8012 | +121.7 | -9.9 to +233.4 | 0.66 | +110.2 | +7.1 | 0.70 | 0.09 (270 trials) | fail |
