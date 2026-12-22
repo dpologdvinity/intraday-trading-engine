@@ -131,9 +131,11 @@ one is the bounded reinforcement-learning re-run under traded-price costs
 scripts/collect_kaggle.sh --trials 238 --expected 4 kaitlynbassford/hft-rl-rawfloor
 ```
 
-The script downloads the kernel output into `artifacts/rl-search-rawfloor/`, runs the
-summary and tees its output to `summary.json` there, and refuses to overwrite an existing
-summary without `--force`. A failed summary leaves no `summary.json` behind. The
+The script downloads the kernel output into `artifacts/rl-search-rawfloor/` and runs
+`python -m hft.ml.rl_train --summarize`, which writes `summary.json` there itself. The
+script also tees the printed summary to the same file, a belt-and-braces copy of the same
+bytes. It refuses to overwrite an existing summary without `--force`, and a failed summary
+leaves no `summary.json` behind. The
 `--trials` and `--expected` values are the ones the pre-registration fixes. Record the
 verdict in `docs/ml-daytrader-results.md` and `docs/project-history.md`.
 
