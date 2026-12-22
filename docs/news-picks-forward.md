@@ -100,6 +100,7 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-21 | CAT, CMI, NFLX | CAT | 577.00 | 579.63 | +4.50 | +46 |
 | 2026-12-21 | CAT, CMI, NFLX | CMI | 436.79 | 439.85 | +6.92 | +70 |
 | 2026-12-21 | CAT, CMI, NFLX | NFLX | 61.47 | 63.09 | +1.62 | +264 |
+| 2026-12-22 | none | - | | | | |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
