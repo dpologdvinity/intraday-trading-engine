@@ -4,6 +4,11 @@ At each month's first row, if the equal-weight index of the universe closes abov
 `trend_window`-row simple moving average, hold the `names` lowest-half-spread symbols that
 have a valid close, equal weight. Otherwise return `[]`, which the backtester treats as
 cash. It claims no edge (`expected_edge_bps = 0`) and so is exempt from the edge gate.
+
+Trailing rows without any close are ignored: the live runner decides on a row that holds
+only today's open (`hft.portfolio.live_bars.with_today_open`), so the trend and the
+valid-close check use closes through yesterday. Backtest rows always carry closes, so
+this changes nothing there.
 """
 
 import numpy as np
@@ -53,6 +58,10 @@ class FallbackSleeve:
         if not view.is_month_start:
             return []
         closes = view.closes
+        known = np.flatnonzero(np.isfinite(closes).any(axis=1))
+        if not len(known):
+            return []
+        closes = closes[: known[-1] + 1]  # drop a live row that has only today's open
         if not self._trend_up(closes):
             return []
         last = closes[-1]

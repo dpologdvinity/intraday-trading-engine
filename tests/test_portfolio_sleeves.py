@@ -175,6 +175,22 @@ def test_fallback_skips_nan_symbols():
     assert [t.symbol for t in targets] == ["S3", "S2", "S5"]
 
 
+def test_fallback_decides_on_a_live_row_that_has_only_todays_open():
+    """Live use appends today's row with opens only (`with_today_open`): the trend and the
+    valid-close check then use closes through yesterday, not the empty row."""
+    from hft.portfolio.live_bars import with_today_open
+
+    bars = _fallback_bars(260, up=True)
+    row = max(_first_rows_of_month(bars.dates))
+    spreads = {"S0": 5.0, "S1": 1.0, "S2": 3.0, "S3": 2.0, "S4": 9.0, "S5": 4.0}
+    sleeve = FallbackSleeve(names=3, trend_window=50, half_spreads=spreads)
+    history = Bars(*(a[:row] if isinstance(a, np.ndarray) else a for a in bars))
+    opens = dict(zip(bars.symbols, bars.opens[row], strict=True))
+    live = with_today_open(history, opens, str(bars.dates[row]))
+    targets = sleeve.targets(SleeveView(live, len(live.dates) - 1))
+    assert [t.symbol for t in targets] == ["S1", "S3", "S2"]
+
+
 class _Claim:
     """Test sleeve: S0 at full weight with a fixed claimed edge, after every close."""
 
