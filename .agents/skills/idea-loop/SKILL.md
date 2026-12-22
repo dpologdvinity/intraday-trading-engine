@@ -35,9 +35,15 @@ to read a report is in [docs/research/loop-playbook.md](../../../docs/research/l
 ## Steps
 
 1. Read the latest report in `docs/research/loop-reports/`: the caps and stop reason, the trial
-   counts, the two top-5 tables, the beta-only flags and "Suggested next families".
-2. Pick one family from "Suggested next families" or from the stubs in `docs/research/*.md`
-   (for example the deferred `earnings_drift`). One family per session.
+   counts, the holding reference, the two top-5 tables, the beta-only flags and "Least-tried
+   families".
+2. Choose one of two paths. One path per session.
+   - **Least-tried existing families.** If a family in "Least-tried families" is already in
+     `SPACES`, its space is already pre-registered: skip to step 5 and run the loop with
+     `--families <name> [<name> ...]` for those families.
+   - **New families.** For a family that is not implemented yet (for example the deferred
+     `earnings_drift`, or a stub in `docs/research/*.md`), do steps 3 and 4 first, then
+     step 5.
 3. Write its pre-registration section in `docs/specs/` and commit it alone
    (`docs(specs): ...`).
 4. Implement the family in `hft/ideas/signals.py`: the signal function, its `REGISTRY`,
@@ -46,8 +52,9 @@ to read a report is in [docs/research/loop-playbook.md](../../../docs/research/l
    `.venv/bin/python -m pytest -q tests/test_ideas_signals.py tests/test_ideas_proposer.py`
    plus `ruff check` and `ruff format --check` on the touched files.
 5. Run the loop once with the default caps, pinned to the research cores:
-   `taskset -c 0-3,6-9 .venv/bin/python scripts/idea_loop.py --root data/ml --seed <n>`.
-   Never use cores 4-5 (paper bots). Do not rerun it in the same session.
+   `taskset -c 0-3,6-9 .venv/bin/python scripts/idea_loop.py --root data/ml --seed <n>`,
+   adding `--families <name> ...` to restrict it. Never use cores 4-5 (paper bots). Do not
+   rerun it in the same session.
 6. Commit the ledger rows and the report, then append a dated entry (idea, method, result,
    decision) to `docs/project-history.md`.
 

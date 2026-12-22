@@ -270,6 +270,13 @@ is unspent. Passes are development-sample research results. The 36 loop rows and
 carry the UTC date 2026-12-22 for a run made on the evening of 2026-12-21 New York time;
 the ledger is append-only, so they stay. `earnings_drift` is deferred (the signal interface
 has no filing dates). Results in [docs/idea-loop-results.md](idea-loop-results.md).
+**Limitation.** The universe is today's 68 names, so results on it are likely inflated by
+survivorship. **Review fixes.** Plain holding (`always`) with a 21-session hold passes the
+same absolute rule (+165.0 bp per trade, lower end +44.0 bp, DSR 0.44 at 234 trials), so
+reports now carry a holding reference that is not a trial. The search policy changed after
+this cycle (c6e4333, e6024e7): seeds and the first report table rank by Sharpe ratio among
+positive-excess rows, the random third draws a family first, and `--families` restricts a
+run. The first cycle's rows came from the earlier policy.
 **Next.** Pre-register and add one new family per session; stop after two cycles with no
 pass that has positive excess.
 

@@ -4,7 +4,9 @@ The first run of the [idea loop](research/loop-playbook.md) on the development y
 ideas ran and 19 passed the absolute rule, 2 of those only as market beta. Nothing meets the
 funding bar: the best deflated Sharpe ratio (DSR) is 0.67, against the 0.9 the allocator
 needs.** The passes are on the 2016-2022 development sample. They are research results, not
-funding, and no holdout or test year was read.
+funding, and no holdout or test year was read. Buying every name at every open with a
+21-session hold passes the same absolute rule (+165.0 bp per trade, lower end +44.0 bp, DSR
+0.44), so a pass alone says little; see the holding reference below.
 
 The full report is [loop-reports/2026-12-22-seed1.md](research/loop-reports/2026-12-22-seed1.md),
 and every row is in the [idea ledger](research/idea-ledger.md).
@@ -42,13 +44,34 @@ none of 8 with a 1-session hold. Short holds did not clear costs. The two beta-o
 regime-wrapped low_vol idea (-20.5 bp excess) and turn_of_month (-6.1 bp excess), whose
 net means are +19.7 and +176.2 bp per trade but trail equal-weight holding.
 
+## Holding reference (not a trial)
+
+The `always` signal buys every name at every open. It ran once per hold on the same
+development bars, costs and trial count (234 trials) as the loop's last idea. It is a
+yardstick: it is not a ledger row and does not count as a trial. Loop reports now carry
+this table for the holds each session used.
+
+| hold (sessions) | net bp/trade | 98.75% CI bp | 3x net bp | Sharpe | DSR |
+| --- | --- | --- | --- | --- | --- |
+| 1 | +1.5 | -5.9 to +8.8 | -10.7 | 0.18 | 0.01 |
+| 5 | +32.0 | +2.3 to +62.9 | +19.8 | 0.81 | 0.25 |
+| 21 | +165.0 | +44.0 to +286.9 | +152.8 | 1.02 | 0.44 |
+
+At holds 5 and 21 plain holding passes the absolute rule. Its excess over the cost-free
+equal-weight benchmark is -6.1 bp at every hold, which is the cost of trading. A loop row
+beats holding only through its excess, not through its pass. DSR here is computed on
+absolute development returns and is not comparable to the allocator's out-of-sample
+deflated Sharpe gate (0.9).
+
 ## Best rows
 
 Net bp/trade is the mean return per entered name over the hold. For a 21-session hold it is
 a 21-session return, not a daily one. Excess is net minus the cost-free equal-weight
 benchmark over the same entries.
 
-Ledger top 5 by lower confidence end (development):
+Ledger top 5 by lower confidence end (development), as the first report ranked them.
+Later reports rank this table by annualised Sharpe ratio, positive excess first, because
+bp per trade grows with the hold:
 
 | idea | signal | params | hold (sessions) | n | net bp/trade | CI low bp | 3x net bp | DSR | verdict |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -81,9 +104,26 @@ bar, so it is not funded and not frozen.
 - Of 11 regime-wrapped reversal and low_vol ideas, one reversal idea passed with positive
   excess (+37.1 bp, hold 21) and one low_vol idea passed as beta only; the rest failed.
 - Plain breakout, low_vol and reversal ideas did not run in this session. The proposer
-  draws a third of each cycle's specs as neighbours of the best ledger rows, which were
-  momentum rows, a third as regime wrappers and a third at random, so the 36 specs
-  covered only part of the space.
+  then drew a third of each cycle's specs as neighbours of the best ledger rows, which were
+  momentum rows, a third as regime wrappers and a third uniformly over all specs. 192 of
+  the 288 specs are regime wrappers, so the random third was mostly regime too, and the
+  36 specs covered only part of the space.
+
+## Least-tried families
+
+Ledger rows per proposable family after the first cycle: breakout 0, low_vol 0, reversal
+0, dual_momentum 1, turn_of_month 1, momentum 11, regime 25. The next sessions start with
+the families at the top of this list (`scripts/idea_loop.py --families breakout low_vol
+reversal`).
+
+## Search policy change
+
+The search policy changed after the first cycle. Commit c6e4333 made neighbour seeds favour
+rows with positive excess over equal-weight holding. Commit e6024e7 ranks seeds and the
+reports' first top-5 table by Sharpe ratio instead of lower interval end, draws the random
+third family first and then a spec within the family, and adds `--families`. The first
+cycle's 36 rows were produced under the earlier policy: seeds ranked by lower interval end
+and a random third uniform over all specs.
 
 ## Limitations
 
@@ -102,3 +142,5 @@ bar, so it is not funded and not frozen.
   only bars, with no filing dates.
 - **Sample.** One run, one seed, development years only. No holdout was read, and the
   deflated Sharpe counts trials but not the near-duplicate structure.
+- **Survivorship.** The universe is today's 68 names, so results on it are likely inflated
+  by survivorship: names that fell out of the market before today are missing.

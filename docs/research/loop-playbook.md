@@ -16,18 +16,22 @@ taskset -c 0-3,6-9 .venv/bin/python scripts/idea_loop.py --root data/ml --cycles
    `--proposals-per-cycle` specs that no ledger row has tried. Specs come only from the
    parameter spaces `SPACES` in `hft/ideas/signals.py`, which are pre-registered in
    [the signal families pre-registration](../specs/2026-12-22-idea-loop-signals-preregistration.md).
-   About a third of each cycle are neighbours of the best development rows in the ledger
-   (favouring positive excess over equal-weight holding), a third are regime wrappers and a
-   third are drawn at random from the whole space; `--seed` makes the draw reproducible. The holding
-   reference `always` is never proposed.
+   About a third of each cycle are neighbours of the five best development rows in the
+   ledger (rows with positive excess over equal-weight holding first, each group ranked by
+   annualised Sharpe ratio), a third are regime wrappers and a third are random. A random
+   draw picks a family uniformly, then an untried spec within it, so the 192 regime
+   wrappers among the 288 specs do not crowd out the plain families. `--families NAME ...`
+   restricts all three thirds to the named families. `--seed` makes the draw reproducible.
+   The holding reference `always` is never proposed.
 2. **Run.** Each spec runs through the idea harness on the development split (2016-2022)
    with the shared cost model: each name's half-spread, a half-cent floor and 1 bp slippage
    per side, all priced on the traded (unadjusted) price. Bars load once per run.
 3. **Append.** Each result is appended to [idea-ledger.md](idea-ledger.md) as soon as it
    finishes, so a crash loses at most the idea in progress. Rows are never edited.
 4. **Report.** The loop writes `docs/research/loop-reports/<date>-seed<seed>.md` (a numeric
-   suffix if the file exists). Dates are New York dates. `--dry-run` prints the report and
-   writes no ledger row and no file.
+   suffix if the file exists). Dates are New York dates. If the run stops on an exception,
+   a partial report is still written and the rows appended before it stay. `--dry-run`
+   prints the report and writes no ledger row and no file.
 
 ## Caps and what stops a run
 
@@ -54,15 +58,26 @@ session. Only the development split is read; the holdout and test years are refu
 - **Trial counts and deflated Sharpe.** The deflated Sharpe ratio (DSR) of each row counts
   the 124 earlier variants plus every ledger row so far plus the row itself, so it falls as
   the ledger grows. The report states the range used. Rows of one report share most of that
-  count.
+  count. Ledger DSRs are run-time values at different trial counts, so DSRs of rows from
+  different runs are not directly comparable.
 - **Near-duplicates.** Regime-wrapped variants that share an inner signal often share
   entries and statistics (two rows of the first run share a net mean of +251.0 bp and a lower end of +84.3 bp). They are fewer
   independent trials than their count, which inflates the apparent number of passes.
 - **Units.** Net bp/trade is the mean return per entered name over the hold, in basis
   points. For a 21-session hold it is a 21-session return, not a daily one.
-- **Two top-5 tables.** One ranks the ledger by lower confidence end, the other ranks this
-  session's rows by excess over equal weight. Compare them: a high lower end with low excess
-  is mostly beta.
+- **Holding reference.** The report runs `always` (buy every name at every open) at each
+  hold the session used, on the same bars, costs and trial count. It is not a ledger row
+  and not a trial. Plain holding with a 21-session hold passes the absolute rule, so a pass
+  at that hold means little on its own. The reference's DSR is computed on absolute
+  development returns and is not comparable to the allocator's out-of-sample gate (0.9).
+- **Two top-5 tables.** One ranks the ledger's development rows by annualised Sharpe
+  ratio, positive excess first, and still shows the lower confidence end. The other ranks
+  them by excess over equal weight. Compare them: a high lower end with low excess is
+  mostly beta. Bp per trade grows with the hold, so the lower end alone favours 21-session
+  holds.
+- **Positive excess is a point estimate.** Reading "probation" as "a pass with positive
+  excess" has no interval on the excess: the excess is a mean with no confidence bound, so a
+  small positive excess can be noise.
 
 ## Funding is not passing
 
@@ -116,8 +131,9 @@ one is the bounded reinforcement-learning re-run under traded-price costs
 scripts/collect_kaggle.sh --trials 238 --expected 4 kaitlynbassford/hft-rl-rawfloor
 ```
 
-The script downloads the kernel output into `artifacts/rl-search-rawfloor/`, writes
-`summary.json` there, and refuses to overwrite an existing summary without `--force`. The
+The script downloads the kernel output into `artifacts/rl-search-rawfloor/`, runs the
+summary and tees its output to `summary.json` there, and refuses to overwrite an existing
+summary without `--force`. A failed summary leaves no `summary.json` behind. The
 `--trials` and `--expected` values are the ones the pre-registration fixes. Record the
 verdict in `docs/ml-daytrader-results.md` and `docs/project-history.md`.
 
