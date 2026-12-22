@@ -170,7 +170,8 @@ def test_propose_mix_has_neighbours_composites_and_random():
     composites = [s for s in specs if s.signal == "regime"]
     assert len(neighbours) >= 10 and len(composites) >= 10
     assert len(specs) == 30
-    assert len(specs) - len(neighbours) - len(composites) >= 0  # the rest is random
+    others = [s for s in specs if s not in neighbours and s not in composites]
+    assert others, "the random third should add specs beyond neighbours and composites"
     # Composites gate an inner family with a window from the regime space.
     for s in composites:
         assert s.params["window"] in SPACES["regime"]["window"]
@@ -222,3 +223,40 @@ def test_propose_fills_from_other_buckets_and_stops_when_space_is_exhausted():
     left = ledger[2:]
     specs = propose(left, count=5, seed=1)
     assert {spec_key(s) for s in specs} == _keys(ledger[:2])
+
+
+def test_propose_holdout_rows_never_seed_neighbours():
+    holdout = _row("breakout", {"window": 126}, 5, ci_low=500.0, split="holdout")
+    dev = TOP_ROWS[:5]  # none of them is a breakout row with hold 5
+    ledger = [holdout, *[r for r in dev if r.signal != "breakout"]]
+    assert not any(r.signal == "breakout" for r in ledger[1:])
+    for seed in range(60):
+        # A batch of 3 has one neighbour slot and it is drawn first, from the seeds' moves.
+        first = propose(ledger, count=3, seed=seed)[0]
+        assert first.signal != "breakout"
+        assert any(_differs_by_one(first, r) for r in ledger[1:])
+    # The holdout row is still never proposed again, whatever the split.
+    assert spec_key(_spec("breakout", {"window": 126}, 5)) not in {
+        spec_key(s) for s in propose(ledger, count=250, seed=1)
+    }
+
+
+def test_propose_never_proposes_the_holding_reference():
+    specs = propose([], count=300, seed=4)
+    assert specs and all(s.signal != "always" for s in specs)
+    assert all(sig != "always" for sig, _, _ in candidate_space(HOLDS))
+    # Even a ledger row for it seeds nothing.
+    always = _row("always", {}, 1, ci_low=99.0)
+    assert all(s.signal != "always" for s in propose([always], count=30, seed=1))
+
+
+def test_propose_snaps_off_grid_values_to_adjacent_grid_values():
+    row = _row("momentum", {"lookback": 126, "skip": 0, "top": 7}, hold=5)
+    specs = propose([row], count=3, seed=1)
+    for s in specs:
+        if s.signal == "momentum":
+            assert s.params["top"] in SPACES["momentum"]["top"]
+            assert s.params["lookback"] in SPACES["momentum"]["lookback"]
+    # Moved off-grid parameter: top=7 moves to 5 or 10, never stays 7.
+    moved = [s for s in propose([row], count=30, seed=2) if s.signal == "momentum"]
+    assert moved and all(s.params["top"] != 7 for s in moved)

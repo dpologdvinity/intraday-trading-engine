@@ -8,8 +8,10 @@ space stays the one fixed in docs/specs/2026-12-22-idea-loop-signals-preregistra
 
 A batch of `count` specs is split in thirds:
 
-- neighbours: one parameter (or the hold) of one of the five best ledger rows by lower
-  confidence end (`ci_low_bp`) moved to an adjacent value of its candidate list;
+- neighbours: one parameter (or the hold) of one of the five best development-split
+  ledger rows by lower confidence end (`ci_low_bp`) moved to an adjacent value of its candidate list (an off-grid value is
+  snapped to the nearest grid values on either side, and unmoved off-grid values to the
+  nearest grid value);
 - regime composites: `regime` specs, an inner family with parameters from that family's
   own space, gated by a `window` from the regime space;
 - uniform random untried specs over every family, parameter combination and hold.
@@ -44,6 +46,9 @@ from .signals import SPACES
 
 DEFAULT_HOLDS = (1, 5, 21)
 TOP_ROWS = 5  # how many best ledger rows seed the neighbour third
+# Families that are references, not ideas: the harness still runs them (buy-and-hold is the
+# yardstick), but the proposer never spends a trial on them.
+NOT_PROPOSED = ("always",)
 SLEEVE = "sleeve"
 
 _CELL_SPLIT = re.compile(r"(?<!\\)\|")
@@ -213,12 +218,14 @@ def _family_params(signal: str) -> list[dict]:
 def candidate_space(holds: tuple[int, ...] = DEFAULT_HOLDS) -> list[tuple[str, dict, int]]:
     """Every `(signal, params, hold)` the loop may propose, in a fixed order.
 
+    The holding reference (`NOT_PROPOSED`) is left out.
+
     A regime spec pairs each `inner` family of `SPACES["regime"]["inner"]` and each of its
     own parameter dicts with each regime `window`.
     """
     out: list[tuple[str, dict, int]] = []
     for signal in SPACES:
-        if signal == "regime":
+        if signal == "regime" or signal in NOT_PROPOSED:
             continue
         out += [(signal, p, h) for p in _family_params(signal) for h in holds]
     regime = SPACES["regime"]
@@ -230,7 +237,12 @@ def candidate_space(holds: tuple[int, ...] = DEFAULT_HOLDS) -> list[tuple[str, d
 
 
 def _adjacent(value: object, options: list) -> list:
-    """The candidates next to `value` in the sorted `options` (the nearest on each side)."""
+    """The candidates next to `value` in the sorted `options` (the nearest on each side).
+
+    A value off the grid (a ledger row from before the space was fixed) is snapped this
+    way: its neighbours are the nearest grid values below and above it, never the value
+    itself, so a proposed value is always one of `options`.
+    """
     try:
         ordered = sorted(options)
         below = [o for o in ordered if o < value]  # type: ignore[operator]
@@ -238,6 +250,30 @@ def _adjacent(value: object, options: list) -> list:
     except TypeError:
         return []
     return ([below[-1]] if below else []) + ([above[0]] if above else [])
+
+
+def _nearest(value: object, options: list) -> object:
+    """The grid value nearest `value` (the lower one on a tie); `value` if not a number."""
+    if isinstance(value, bool) or not isinstance(value, int | float) or value in options:
+        return value
+    try:
+        return min(sorted(options), key=lambda o: abs(o - value))
+    except TypeError:
+        return value
+
+
+def _snap(signal: str, params: dict, hold: int, holds: tuple[int, ...]):
+    """`params` and `hold` with every off-grid number moved to its nearest grid value."""
+    space = SPACES.get(signal, {})
+    out = {k: _nearest(v, space[k]) if k in space else v for k, v in params.items()}
+    inner = params.get("inner")
+    if signal == "regime" and isinstance(params.get("inner_params"), dict) and inner in SPACES:
+        inner_space = SPACES[inner]
+        out["inner_params"] = {
+            k: _nearest(v, inner_space[k]) if k in inner_space else v
+            for k, v in params["inner_params"].items()
+        }
+    return signal, out, _nearest(hold, list(holds))
 
 
 def _row_neighbours(row: LedgerRow, holds: tuple[int, ...]) -> list[tuple[str, dict, int]]:
@@ -261,7 +297,9 @@ def _row_neighbours(row: LedgerRow, holds: tuple[int, ...]) -> list[tuple[str, d
                 for value in _adjacent(row.params[name], options):
                     out.append((row.signal, {**row.params, name: value}, row.hold))
     out += [(row.signal, row.params, h) for h in _adjacent(row.hold, list(holds))]
-    return out
+    # The parameters a neighbour leaves unmoved snap to the grid too, so every proposal is
+    # a spec of the pre-registered space even when the seed row is off-grid.
+    return [_snap(*c, holds) for c in out]
 
 
 def propose(
@@ -269,7 +307,9 @@ def propose(
 ) -> list[IdeaSpec]:
     """Up to `count` untried development-split specs: thirds neighbours, composites, random.
 
-    See the module docstring for the rules. Deterministic for a given `ledger`, `seed`
+    Only development-split ledger rows seed neighbours, so holdout results never steer
+    development candidates; the duplicate check covers rows of every split. See the
+    module docstring for the rules. Deterministic for a given `ledger`, `seed`
     and `holds`.
     """
     if count < 0:
@@ -278,7 +318,14 @@ def propose(
     space = candidate_space(holds)
     seen = {_key(r.signal, r.params, r.hold) for r in ledger}
 
-    rule_rows = [r for r in ledger if r.signal in SPACES and math.isfinite(r.ci_low_bp)]
+    rule_rows = [
+        r
+        for r in ledger
+        if r.signal in SPACES
+        and r.signal not in NOT_PROPOSED
+        and r.split == "development"
+        and math.isfinite(r.ci_low_bp)
+    ]
     top = sorted(rule_rows, key=lambda r: -r.ci_low_bp)[:TOP_ROWS]  # stable: file order ties
     neighbours = [c for row in top for c in _row_neighbours(row, holds)]
     composites = [c for c in space if c[0] == "regime"]
