@@ -5,8 +5,9 @@ the shared cost model, prints the verdict, and with `--record` appends one row t
 `docs/research/idea-ledger.md`. The deflated Sharpe ratio uses the number of trials so
 far: the 124 variants already tried in docs/ml-daytrader-results.md plus every ledger
 row, plus this attempt. Development years are the default; `--split holdout` is for an
-idea that already passed development and spends the holdout for it. The test years are
-reserved and refused.
+idea that already passed development and spends the holdout for it; its ledger idea name
+ends in ` [holdout]` (also with `--name`), the marker `parse_ledger` reads the split from.
+The test years are reserved and refused.
 
     .venv/bin/python scripts/try_idea.py --signal momentum --param lookback=252 \\
         --param skip=21 --param top=10 --hold 21 --record
@@ -107,8 +108,13 @@ def main(argv: list[str] | None = None) -> int:
         )
     trials = ledger_trials(args.ledger) + 1
     symbols = universe_symbols()
+    name = args.name or f"{args.signal} {args.split}"
+    if args.split != "development":
+        # The ledger has no split column: the bracket marker is how `parse_ledger` (and
+        # so the proposer and the reports) tells this row from a development one.
+        name += f" [{args.split}]"
     spec = IdeaSpec(
-        name=args.name or f"{args.signal} {args.split}",
+        name=name,
         signal=args.signal,
         params=params,
         hold=args.hold,

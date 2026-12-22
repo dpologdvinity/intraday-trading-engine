@@ -203,3 +203,19 @@ def test_record_writes_header_into_empty_ledger(tmp_path, monkeypatch):
     start = lines.index(LEDGER_HEADER.splitlines()[0])  # after the sleeve-rows note
     assert lines[start + 1].startswith("| --- |")
     assert module.ledger_trials(ledger) == 125
+
+
+def test_holdout_rows_carry_a_split_marker_in_the_idea_name(tmp_path, monkeypatch):
+    from hft.ideas.proposer import parse_ledger
+
+    module = _module()
+    _patch_data(module, monkeypatch, _synthetic_bars(start="2023-01-02"))
+    ledger = _ledger(tmp_path, 0)
+    base = ["--signal", "always", "--hold", "5", "--ledger", str(ledger), "--record"]
+    assert module.main(base + ["--split", "holdout", "--name", "my idea"]) == 0
+    assert module.main(base + ["--split", "holdout"]) == 0
+    _patch_data(module, monkeypatch, _synthetic_bars())
+    assert module.main(base + ["--name", "dev idea"]) == 0
+    rows = parse_ledger(ledger)
+    assert [r.idea for r in rows] == ["my idea [holdout]", "always holdout [holdout]", "dev idea"]
+    assert [r.split for r in rows] == ["holdout", "holdout", "development"]
