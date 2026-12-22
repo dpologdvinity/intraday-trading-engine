@@ -3,34 +3,36 @@
 Every sleeve is placed in exactly one tier from its out-of-sample evidence (daily
 returns as fractions, 0.001 = 10 bp). Tiers are evaluated in this order:
 
-* ``defunded``: a paper record of at least ``defund_window`` sessions whose last
+* ``defunded``: a paper (or tracked) record of at least ``defund_window`` sessions whose last
   ``defund_window`` mean is negative and whose block-bootstrap interval reaches below
   zero. Weight 0.
 * ``funded``: the validation series is at least ``MIN_DSR_DAYS`` long, its deflated
-  Sharpe ratio is at least ``dsr_min`` and the probability of backtest overfitting (if
-  known) is below ``pbo_max``; or the paper record has at least ``paper_sessions_min``
+  Sharpe ratio is at least ``dsr_min`` and its probability of backtest overfitting is
+  known and below ``pbo_max``; or the paper record has at least ``paper_sessions_min``
   sessions with a positive sum. Weight is a fractional Kelly weight clipped to
   ``[0, cap]``.
 * ``probation``: validation mean is positive but the evidence above is missing. Weight
   ``probation``.
 * ``unfunded``: everything else. Weight 0.
 
+The defund check reads ``tracked_daily`` when it is given: the sleeve's record over
+paper sessions and shadow sessions (sessions at weight 0, evaluated on paper prices
+without capital). Shadow sessions decide only whether a sleeve is defunded or has
+recovered; they never fund it, because the paper route of the funded tier reads
+``paper_daily`` alone.
+
 Whatever is not allocated goes to the fallback sleeve. Nothing here reads prices; it
 only sees return series, so it cannot touch reserved final-test data.
 
-Known limitations (no logic change yet; plan 3 addresses them):
+Known limitations (no logic change yet):
 
 * A "funded" sleeve can get weight 0: its Kelly weight is 0 when the pooled
   validation-plus-paper mean is not positive, while every probation sleeve still gets
   ``probation`` (5%). Funded is a tier, not a promise of capital.
-* A missing PBO (``pbo is None``) counts as passing the PBO test. Plan 3 must require a
-  PBO estimate before a sleeve gets paper funding.
-* The defund rule reduces in practice to "the last ``defund_window`` (40) paper
-  sessions have a negative mean": when the sample mean is negative, the bootstrap
-  interval's lower end is below zero too. A sleeve at weight 0 builds no paper record,
-  so a defunded sleeve can never recover. Plan 3 adds shadow tracking (evaluating
-  defunded and unfunded sleeves on paper prices without capital) before paper evidence
-  is wired into the allocator.
+* The defund rule reduces in practice to "the last ``defund_window`` (40) sessions have a
+  negative mean": when the sample mean is negative, the bootstrap interval's lower end is
+  below zero too. Without ``tracked_daily`` a sleeve at weight 0 builds no record and so
+  can never recover; the portfolio paper runner passes its shadow record for that reason.
 """
 
 from __future__ import annotations
@@ -85,19 +87,26 @@ class SleeveEvidence:
     """Out-of-sample evidence for one sleeve (daily returns as fractions).
 
     ``paper_daily`` may be empty. ``pbo`` is the probability of backtest overfitting, or
-    ``None`` when it has not been estimated.
+    ``None`` when it has not been estimated (then the deflated Sharpe cannot fund the
+    sleeve). ``tracked_daily`` is the record over paper and shadow sessions in session
+    order, used only by the defund (and recovery) check; ``None`` means the paper record.
     """
 
     validation_daily: np.ndarray
     paper_daily: np.ndarray
     trials: int
     pbo: float | None = None
+    tracked_daily: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self, "validation_daily", _finite_array("validation_daily", self.validation_daily)
         )
         object.__setattr__(self, "paper_daily", _finite_array("paper_daily", self.paper_daily))
+        if self.tracked_daily is not None:
+            object.__setattr__(
+                self, "tracked_daily", _finite_array("tracked_daily", self.tracked_daily)
+            )
 
 
 @dataclass(frozen=True)
@@ -137,11 +146,12 @@ def _kelly_weight(evidence: SleeveEvidence, config: AllocatorConfig) -> float:
 
 
 def _is_defunded(evidence: SleeveEvidence, config: AllocatorConfig, seed: int) -> bool:
-    """Recent paper record is negative on average and not clearly positive on any resample."""
-    paper = evidence.paper_daily
-    if len(paper) < config.defund_window:
+    """Recent record (paper plus shadow sessions when tracked) is negative on average and
+    not clearly positive on any resample."""
+    record = evidence.paper_daily if evidence.tracked_daily is None else evidence.tracked_daily
+    if len(record) < config.defund_window:
         return False
-    recent = paper[-config.defund_window :]
+    recent = record[-config.defund_window :]
     if float(recent.mean()) >= 0.0:
         return False
     low, _high = block_interval(recent, np.random.default_rng(seed), block=DEFUND_BLOCK)
@@ -163,8 +173,13 @@ def _passes_dsr(evidence: SleeveEvidence, config: AllocatorConfig) -> bool:
 
 
 def _is_funded(evidence: SleeveEvidence, config: AllocatorConfig) -> bool:
-    """Funded by validation (DSR and PBO) or by a long enough positive paper record."""
-    if _passes_dsr(evidence, config) and (evidence.pbo is None or evidence.pbo < config.pbo_max):
+    """Funded by validation (DSR and a known PBO) or by a long enough positive paper record.
+
+    A missing PBO (``None``) fails the validation route: overfitting that was never
+    measured is not evidence against it.
+    """
+    pbo_ok = evidence.pbo is not None and evidence.pbo < config.pbo_max
+    if pbo_ok and _passes_dsr(evidence, config):
         return True
     paper = evidence.paper_daily
     return len(paper) >= config.paper_sessions_min and float(paper.sum()) > 0.0
