@@ -250,3 +250,53 @@ PDBC 62% apart and 25 of 65 symbols over 0.5%, most of them dividend payers. The
 pipelines now take the cost factor against the minute series itself and warn per symbol
 on a mismatch.
 
+## 2026-12-21: idea loop, first cycle (plan 4)
+
+**Idea.** Let a budgeted loop try untried daily-bar specs from pre-registered parameter
+spaces, so the search is wider than hand-picked ideas and every attempt still counts in the
+deflated Sharpe ratio. **Method.** Five new signal families (dual_momentum, breakout,
+low_vol, turn_of_month, regime) with declared spaces
+([pre-registration](specs/2026-12-22-idea-loop-signals-preregistration.md)), a ledger-driven
+proposer and `scripts/idea_loop.py`: 3 cycles, 12 proposals per cycle, 1200 s, seed 1, on
+cores 0-3 and 6-9, development years 2016-2022 only. The agent steps are in the
+`idea-loop` skill and the run rules in the [playbook](research/loop-playbook.md).
+**Result.** 36 ideas ran and 19 passed the absolute rule, 2 of them only as market beta
+(excess over equal-weight holding of 0 bp or less). The best row, momentum with lookback
+126, skip 21, top 5 and a 21-session hold, earned +326.6 bp per trade (lower interval end
++135.9 bp, +313.5 bp at 3x costs, +167.2 bp excess) with a deflated Sharpe of 0.67 at about
+214 trials. The top rows are near-duplicates (regime-wrapped variants sharing an inner
+signal). **Decision.** Nothing meets the 0.9 funding bar and nothing is frozen; the holdout
+is unspent. Passes are development-sample research results. The 36 loop rows and the report
+carry the UTC date 2026-12-22 for a run made on the evening of 2026-12-21 New York time;
+the ledger is append-only, so they stay. `earnings_drift` is deferred (the signal interface
+has no filing dates). Results in [docs/idea-loop-results.md](idea-loop-results.md).
+**Limitation.** The universe is today's 68 names, so results on it are likely inflated by
+survivorship. **Review fixes.** Plain holding (`always`) with a 21-session hold passes the
+same absolute rule (+165.0 bp per trade, lower end +44.0 bp, DSR 0.44 at 234 trials), so
+reports now carry a holding reference that is not a trial. The search policy changed after
+this cycle (c6e4333, e6024e7): seeds and the first report table rank by Sharpe ratio among
+positive-excess rows, the random third draws a family first, and `--families` restricts a
+run. The first cycle's rows came from the earlier policy.
+**Next.** Pre-register and add one new family per session; stop after two cycles with no
+pass that has positive excess.
+
+## 2026-12-21: refreshed Kaggle package and bounded RL re-run under traded-price costs (plan 4)
+
+**Idea.** The RL search of 2026-11-12 priced the half-cent tick floor on adjusted prices.
+Re-train the best configurations with the floor at the traded price and see whether the
+verdict changes. **Method.** Pre-registered first
+([spec](specs/2026-12-22-rl-rerun-preregistration.md), commit 59cbf99): four
+configurations (`B-conv-rich-dsr`, `B-conv-rich-log`, `B-gru-rich-dsr`, `A-conv-rich-dsr`),
+3 seeds, unchanged pass rule, 238 trials, 9-hour cap. 2023 to 2024 is the already-spent RL
+holdout, so this is a re-observation and not fresh evidence. The data package was rebuilt
+from the complete `data/ml` (1.7 GB, fingerprint c16d22548496, with `1DayRaw` and the
+re-downloaded `1Min`) and uploaded as new versions of the two private Kaggle datasets
+(data version 4, code version 5). Packaging now leaves `.env`, `.state/`, `logs/` and
+`tmp/` out of the data zip and its manifest. Kernel `kaitlynbassford/hft-rl-rawfloor` was
+pushed on a T4 GPU at 2026-12-21 20:05 ET and was running 4 minutes later. **Result.**
+Pending. The original per-configuration times predict about 6.7 hours, so collect after
+about 03:00 ET on 2026-12-22 with `scripts/collect_kaggle.sh --trials 238 --expected 4
+kaitlynbassford/hft-rl-rawfloor`. Issue #28 check: with `1Min` re-downloaded, the median
+gap between minute and daily closes over 2016 to 2022 is at most 0.042% for every symbol
+(PDBC 0.037%, COST 0.007%, PFE 0%), far below the 0.5% tolerance. **Decision.** Wait for
+the kernel; any verdict is a cost-handling result, not grounds to spend the test years.

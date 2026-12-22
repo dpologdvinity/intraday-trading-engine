@@ -60,3 +60,50 @@ def test_daily_random_baseline_floor_uses_session_factor(monkeypatch):
     np.testing.assert_allclose(out["trades"], trip, rtol=1e-4)  # the env's own floor
     random = out["baselines"]["random_matched"]
     assert random.sum() == pytest.approx(len(out["trades"]) * trip, rel=1e-6)
+
+
+def _write_config(out, config_id, daily, sharpe, deflated):
+    """A minimal finished configuration directory, as `run_config` leaves it."""
+    import json
+
+    target = out / config_id
+    target.mkdir(parents=True)
+    side = {
+        "strategy": {"total": 0.5, "sharpe": sharpe},
+        "holding": {"total": 0.4},
+        "beats_holding": True,
+        "deflated_sharpe": deflated,
+        "trades": 10,
+        "per_trade": 0.01,
+    }
+    result = {
+        "validation": side,
+        "validation_3x": {"strategy": {"total": 0.4}},
+        "baselines": {"buy_open_sell_close": 0.1},
+    }
+    (target / "result.json").write_text(json.dumps(result))
+    np.save(target / "validation-daily.npy", daily)
+
+
+def test_summary_redeflates_the_sharpe_and_scopes_the_pass_to_the_expected_configs(
+    tmp_path, monkeypatch
+):
+    from hft.ml import rl_train
+    from hft.ml.evaluate import deflated_sharpe
+
+    monkeypatch.setattr(rl_train, "NEWS_VARIANT", tmp_path / "missing.json")
+    rng = np.random.default_rng(1)
+    for name, sharpe in (("B-conv-rich-dsr", 2.5), ("B-conv-rich-log", 1.0)):
+        _write_config(tmp_path, name, rng.normal(0.002, 0.005, 480), sharpe, 0.99)
+    default = rl_train.summarize(tmp_path)
+    assert default["passes"] is False  # sixteen configurations are the default expectation
+    assert default["trials"] is None
+    scoped = rl_train.summarize(tmp_path, trials=238, expected=2)
+    assert scoped["trials"] == 238 and scoped["expected"] == 2
+    again = deflated_sharpe(2.5, 238, 480)
+    assert scoped["deflated_sharpe"] == pytest.approx(again)
+    assert scoped["deflated_sharpe_as_run"] == 0.99
+    assert scoped["checks"]["deflated_sharpe_at_least_0.95"] == (again >= 0.95)
+    assert scoped["passes"] == (all(scoped["checks"].values()))
+    with pytest.raises(ValueError, match="expected"):
+        rl_train.summarize(tmp_path, expected=0)

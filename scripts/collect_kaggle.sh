@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Collect a finished Kaggle RL kernel into artifacts/ and summarise it.
+#
+#   scripts/collect_kaggle.sh [--force] [--dry-run] [--trials N] [--expected N] \
+#       <kernel-slug> [dest-dir]
+#
+# Downloads the kernel output (`kaggle kernels output`), unpacks the results zip it holds
+# (`rl-rawfloor-results.zip`, whose single top-level directory holds one folder per
+# configuration) into <dest-dir> (default artifacts/rl-search-rawfloor), then runs
+#   python -m hft.ml.rl_train --out <dest-dir> --summarize [--trials N] [--expected N]
+# and tees the printed summary to <dest-dir>/summary.json (rl_train also writes that file
+# itself; the tee keeps the guard live whatever PYTHON runs). If the summary step fails, an
+# empty summary.json is removed so it cannot block a retry. Refuses when
+# <dest-dir>/summary.json already exists unless --force is given. --dry-run prints the
+# commands without running them. KAGGLE and PYTHON override the executables.
+#
+# For the bounded RL re-run (docs/specs/2026-12-22-rl-rerun-preregistration.md):
+#   scripts/collect_kaggle.sh --trials 238 --expected 4 kaitlynbassford/hft-rl-rawfloor
+set -euo pipefail
+
+force=0
+dry=0
+trials=""
+expected=""
+positional=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) force=1 ;;
+    --dry-run) dry=1 ;;
+    --trials) trials="${2:?--trials needs a number}"; shift ;;
+    --expected) expected="${2:?--expected needs a number}"; shift ;;
+    -h | --help) sed -n '2,18p' "$0"; exit 0 ;;
+    -*) echo "unknown option: $1" >&2; exit 2 ;;
+    *) positional+=("$1") ;;
+  esac
+  shift
+done
+if [ "${#positional[@]}" -lt 1 ] || [ "${#positional[@]}" -gt 2 ]; then
+  echo "usage: $0 [--force] [--dry-run] [--trials N] [--expected N] <kernel-slug> [dest-dir]" >&2
+  exit 2
+fi
+kernel="${positional[0]}"
+dest="${positional[1]:-artifacts/rl-search-rawfloor}"
+
+cd "$(dirname "$0")/.."
+kaggle="${KAGGLE:-kaggle}"
+python="${PYTHON:-.venv/bin/python}"
+summarize=("$python" -m hft.ml.rl_train --out "$dest" --summarize)
+[ -n "$trials" ] && summarize+=(--trials "$trials")
+[ -n "$expected" ] && summarize+=(--expected "$expected")
+
+if [ -e "$dest/summary.json" ] && [ "$force" -eq 0 ]; then
+  echo "refusing: $dest/summary.json exists (use --force to overwrite)" >&2
+  exit 1
+fi
+
+if [ "$dry" -eq 1 ]; then
+  echo "mkdir -p $dest"
+  echo "$kaggle kernels output $kernel -p <tmpdir>"
+  echo "unzip -q <tmpdir>/*.zip -d <tmpdir>/unpacked"
+  echo "cp -R <tmpdir>/unpacked/<top-level-dir>/. $dest/"
+  echo "${summarize[*]} | tee \"$dest/summary.json\""
+  exit 0
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+"$kaggle" kernels output "$kernel" -p "$work/output" > /dev/null
+zips=("$work"/output/*.zip)
+if [ ! -e "${zips[0]}" ]; then
+  echo "no results zip in the kernel output (did the kernel finish?)" >&2
+  exit 1
+fi
+mkdir -p "$work/unpacked" "$dest"
+unzip -q "${zips[0]}" -d "$work/unpacked"
+top=("$work"/unpacked/*/)
+if [ "${#top[@]}" -ne 1 ]; then
+  echo "expected one top-level directory in ${zips[0]##*/}" >&2
+  exit 1
+fi
+cp -R "${top[0]}." "$dest/"
+[ -e "$dest/not-run.json" ] && echo "not run (time cap): $(cat "$dest/not-run.json")"
+if ! "${summarize[@]}" | tee "$dest/summary.json"; then
+  [ -s "$dest/summary.json" ] || rm -f "$dest/summary.json"
+  echo "summary failed; nothing kept in $dest/summary.json" >&2
+  exit 1
+fi

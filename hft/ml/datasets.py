@@ -74,11 +74,23 @@ def load_dataset(path) -> DailyFrame:
     )
 
 
+PRIVATE_DIRS = frozenset({".state", "logs", "tmp"})  # run state and scratch: never data
+
+
+def is_private(relative) -> bool:
+    """True for a path under a private directory or a dotfile such as `.env`."""
+    return any(part in PRIVATE_DIRS or part.startswith(".") for part in Path(relative).parts)
+
+
 def data_manifest(root) -> dict:
     """SHA-256 of every bar file and the calendar under a download root."""
     root = Path(root)
     files = sorted([*root.rglob("*.parquet"), root / "calendar.json"])
-    return {str(f.relative_to(root)): _sha256(f) for f in files if f.exists()}
+    return {
+        str(f.relative_to(root)): _sha256(f)
+        for f in files
+        if f.exists() and not is_private(f.relative_to(root))
+    }
 
 
 def write_data_manifest(root) -> dict:

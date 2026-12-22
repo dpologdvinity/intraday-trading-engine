@@ -229,6 +229,23 @@ so the deflated Sharpe ratio counts every attempt. The test years are refused.
 .venv/bin/python scripts/try_idea.py --signal momentum --param lookback=252 --param skip=21 --param top=10 --hold 21 --record
 ```
 
+**Idea loop.** `scripts/idea_loop.py` proposes untried daily-bar specs from
+pre-registered parameter spaces (momentum, reversal, dual momentum, breakout, low
+volatility, turn of month and a trend-filter wrapper), runs them on the development years
+under the idea harness's costs, appends every result to the ledger and writes a report. The
+first run tried 36 ideas and 19 passed the absolute rule, 2 only as market beta; the best
+earned +326.6 bp per trade with a deflated Sharpe of 0.67 at about 214 trials, below the
+0.9 funding bar, and the top rows are near-duplicates ([results](docs/idea-loop-results.md)).
+Plain holding with a 21-session hold also passes the absolute rule, so reports carry a
+holding reference. The universe is today's 68 names, so results on it are likely inflated
+by survivorship. A pass is a research result, not funding. See the [playbook](docs/research/loop-playbook.md),
+which also covers the GPU hand-off: `scripts/collect_kaggle.sh` collects the output of the
+bounded Kaggle reinforcement-learning re-run under traded-price costs.
+
+```bash
+taskset -c 0-3,6-9 .venv/bin/python scripts/idea_loop.py --root data/ml --cycles 3 --proposals-per-cycle 12 --budget-seconds 1200 --seed 1
+```
+
 **Portfolio core.** `hft/portfolio/` blends scheduled daily-horizon sleeves (a momentum
 sleeve and a trend-filtered, lowest-spread fallback basket) with an evidence-based
 allocator: a sleeve with a positive validation mean but weak evidence gets a 5% probation
@@ -267,7 +284,7 @@ its own [results document](docs/portfolio-backtest-series-results.md) and also f
 - [Architecture](docs/architecture.md) and [demo walkthrough](docs/demo.md).
 - [Project history](docs/project-history.md): every experiment and how the goals changed.
 - [How this project was built with Claude Code](docs/agent-workflow.md): division of labour, guardrails and verification.
-- [Performance results](docs/performance-results.md), [replay results](docs/replay-results.md), [paper acceptance results](docs/paper-acceptance-results.md), [intraday momentum results](docs/intraday-momentum-results.md), [overnight and multi-day results](docs/multiday-results.md), [overnight auction results](docs/overnight-auction-results.md), [ML day-trader results](docs/ml-daytrader-results.md), [longer-horizon results](docs/longer-horizons-results.md), [post-earnings drift results](docs/earnings-drift-results.md), [analyst-upgrade results](docs/analyst-upgrade-results.md), [development readiness results](docs/research-readiness-results.md)
+- [Performance results](docs/performance-results.md), [replay results](docs/replay-results.md), [paper acceptance results](docs/paper-acceptance-results.md), [intraday momentum results](docs/intraday-momentum-results.md), [overnight and multi-day results](docs/multiday-results.md), [overnight auction results](docs/overnight-auction-results.md), [ML day-trader results](docs/ml-daytrader-results.md), [longer-horizon results](docs/longer-horizons-results.md), [post-earnings drift results](docs/earnings-drift-results.md), [idea-loop results](docs/idea-loop-results.md), [analyst-upgrade results](docs/analyst-upgrade-results.md), [development readiness results](docs/research-readiness-results.md)
   and [free-data suitability results](docs/free-data-suitability-results.md).
 - [Research roadmap](docs/research-improvement-roadmap.md) and [dashboard design system](DESIGN.md).
 - [Contributing](CONTRIBUTING.md) and [agent instructions](AGENTS.md): setup, checks, conventions,

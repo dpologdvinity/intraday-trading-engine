@@ -13,6 +13,7 @@ reported, not gated. Because many ideas are tried, the Sharpe ratio is deflated 
 number of trials.
 """
 
+import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -362,19 +363,38 @@ def ledger_preamble() -> str:
 def append_ledger_row(path: Path, row: str) -> None:
     """Append one table row to the ledger at `path`, newline-terminated.
 
-    A missing or blank file starts with the sleeve-rows note (`ledger_preamble`) and the
-    table header (`ledger_header`); otherwise the
-    existing text is kept as is, with a newline added first when it lacks one.
+    A missing or blank file is written fresh: the sleeve-rows note (`ledger_preamble`), the
+    table header (`ledger_header`) and the row. A file with content is opened in append
+    mode and only the row is written (after a newline when the file does not end in one),
+    so the existing text is never rewritten and a crash cannot truncate it.
     """
     text = path.read_text() if path.exists() else ""
     if not text.strip():
-        text = ledger_preamble() + ledger_header()
-    path.write_text(text + ("" if text.endswith("\n") else "\n") + row + "\n")
+        path.write_text(ledger_preamble() + ledger_header() + row + "\n")
+        return
+    with path.open("a") as ledger:
+        ledger.write(("" if text.endswith("\n") else "\n") + row + "\n")
 
 
 def _cell(text: object) -> str:
     """Markdown-safe table cell: no pipes, no line breaks."""
     return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+def param_value(value: object) -> str:
+    """Text of one parameter value in the ledger's `params` cell.
+
+    A nested dict (a regime row's `inner_params`) is compact JSON with sorted keys, so the
+    cell round-trips through `hft.ideas.proposer.parse_ledger`; anything else is `str`.
+    """
+    if isinstance(value, dict):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return str(value)
+
+
+def params_cell(params: dict) -> str:
+    """The ledger's `params` cell: `key=value` pairs sorted by key and joined by ", ", or "-"."""
+    return ", ".join(f"{k}={param_value(v)}" for k, v in sorted(params.items())) or "-"
 
 
 def result_row(result: IdeaResult, date: str) -> str:
@@ -386,7 +406,7 @@ def result_row(result: IdeaResult, date: str) -> str:
     "excess bp" is net minus the cost-free equal-weight benchmark over the same holds.
     """
     spec = result.spec
-    params = ", ".join(f"{k}={v}" for k, v in sorted(spec.params.items())) or "-"
+    params = params_cell(spec.params)
     cells = [
         date,
         spec.name,
