@@ -55,11 +55,18 @@ def default_name(budgets, strategy):
     return "-".join(budgets)[:40] + "-" + strategy.name.replace(":", "")
 
 
+def _budget_key(key) -> str:
+    """A budget key as text: the symbol, or `sleeve/symbol` for a sleeve book."""
+    return "/".join(key) if isinstance(key, tuple) else key
+
+
 def run_identity(
     budgets, strategy, *, daily_loss, max_drawdown, max_spread_bps, engine, engine_version, feed
 ):
     bundle = None
-    if strategy.name == "news-picks":
+    if strategy.name == "portfolio":
+        bundle = hashlib.sha256(Path(strategy.bundle).read_bytes()).hexdigest()
+    elif strategy.name == "news-picks":
         folder = Path(strategy.bundle)
         weights = sorted(p for p in folder.iterdir() if p.name.startswith("daily"))
         digest = hashlib.sha256((folder / "config.json").read_bytes())
@@ -69,7 +76,7 @@ def run_identity(
     elif strategy.bundle is not None:
         bundle = hashlib.sha256((Path(strategy.bundle) / "model.onnx").read_bytes()).hexdigest()
     value = {
-        "budgets": {s: str(b) for s, b in budgets.items()},
+        "budgets": {_budget_key(s): str(b) for s, b in budgets.items()},
         "strategy": [strategy.name, strategy.version, bundle],
         "engine": [engine, engine_version],
         "risk": asdict(budget_risk_config(daily_loss, max_drawdown)),
