@@ -149,6 +149,14 @@ python -m hft trade --replay 2026-10-07 --symbols NVDA=100 AAPL=100   # rerun a 
 the same engine, strategy, sizing and risk limits with simulated quote-level fills; it
 shows what the bot would have done, not broker results.
 
+`--strategy portfolio:<config>` (for example `configs/portfolio-paper.toml`) runs the
+momentum and fallback sleeves of the portfolio core on one paper account, each sleeve with
+its own books and its own drawdown guard, sized every Monday by the evidence-based
+allocator. `--shadow-only` runs everything except orders. Honest state: no sleeve has
+passed the funding evidence, so the allocation starts fallback-heavy (95% fallback basket,
+5% momentum probation) and the first weeks are a forward record, not a profit claim; only
+a shadow dry start has been run so far ([operations](docs/operations.md#portfolio-paper-run)).
+
 Bar strategies, `ema-crossover`, `hold-day` or `model:<bundle>` (a trained model,
 for the stock it was trained on), decide on 5-second bars. The run waits for the
 open, trades, goes flat before the close and repeats daily; Ctrl-C cancels orders,
@@ -254,7 +262,9 @@ allocated goes to the fallback basket. A nested walk-forward backtester
 replays the sleeves and the allocator on daily bars with the idea harness's cost model.
 The development dry run (2016-2022 bars, criteria over 2021-2022) fails: +1.3% total at
 1x costs against +12.8% for holding, 10 of 24 months positive, 2022 at -21.7%
-([results](docs/portfolio-backtest-results.md)). The holdout run is deferred.
+([results](docs/portfolio-backtest-results.md)). The holdout run is deferred. A live paper runner for the same sleeves exists
+(`hft/trading/portfolio_runner.py`); no sleeve is funded yet, so it starts fallback-heavy and
+begins with a shadow-only session.
 
 ```bash
 .venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development --out docs/portfolio-backtest-results.md

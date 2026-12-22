@@ -318,3 +318,20 @@ The account latch is off when every traded sleeve is multi-day; the 2% daily hal
 cover the limit, exits, release, restart and per-sleeve isolation. No performance claim:
 no portfolio paper session has run. **Decision.** Keep the limits fixed until paper sessions
 exist; revise only through a new pre-registration.
+
+## 2026-12-22: portfolio paper runner built, shadow dry start (plan 5, task 6)
+
+**Idea.** Run the plan-1 portfolio (fallback basket plus momentum sleeve, weekly allocator)
+as a forward paper test, so that evidence accrues while the research tracks continue.
+**Method.** Plan 5 ([plan](plans/2026-12-22-portfolio-paper-runner.md)) built the live bars,
+config, runner, sleeve-keyed broker books, multi-day guard and report in tasks 1-5. Task 6 is an
+off-hours `--shadow-only` start on 2026-12-21 at 22:45 ET (`timeout 120`, run
+`portfolio-shadow-check`): 136 books started and finished, one allocator row (fallback 0.95,
+momentum 0.05, probation), a saved state, and the account's open orders (0), total orders
+(498) and positions (0) unchanged before and after. **Result.** The runner starts, writes its
+files, sends nothing and stops on SIGTERM; bars and decisions were not exercised off hours.
+No performance claim: no sleeve is funded, so the first weeks are fallback-heavy. **Decision.**
+After the merge, run one full detached shadow session, then the owner decides on removing
+`--shadow-only`, the account (recommendation: account 2 once the standalone momentum bot has
+liquidated at its next monthly rebalance) and the cron lines
+([operations](operations.md#portfolio-paper-run)).
