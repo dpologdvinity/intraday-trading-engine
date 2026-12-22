@@ -96,10 +96,30 @@ produce no pass with positive excess.
 
 ## GPU hand-off
 
-The loop is CPU-only. Work that needs a GPU, such as the bounded reinforcement-learning
-re-run under traded-price costs, is a separate pre-registered job: package the data
-(`python -m hft.ml.package`), run the Kaggle kernel, and collect its output into
-`artifacts/` before summarising it. Plan 4, task 5 adds the pre-registration and the
-collection script (`scripts/collect_kaggle.sh`); until that task is merged those files do
-not exist. GPU results never enter the idea ledger and never reopen the spent 2023-2024
-holdout.
+The loop is CPU-only. Work that needs a GPU is a separate pre-registered job. The first
+one is the bounded reinforcement-learning re-run under traded-price costs
+([pre-registration](../specs/2026-12-22-rl-rerun-preregistration.md)). The steps are:
+
+1. Commit the pre-registration alone.
+2. Package the data and code with `python -m hft.ml.package --data data/ml --out
+   dist/kaggle`. The data zip holds the bars, `1DayRaw`, news and the calendar, and never
+   `.env`, `.state/`, `logs/` or `tmp/`.
+3. Upload new versions of the private datasets `kaitlynbassford/hft-ml-data` and
+   `kaitlynbassford/hft-ml-code` with `kaggle datasets version -p <dir> -m <note>`, where
+   `<dir>` holds one zip and a `dataset-metadata.json` naming the existing slug.
+4. Push the kernel (`notebooks/kaggle_rl.ipynb` with a `kernel-metadata.json` that names
+   both datasets and `enable_gpu: true`) with `kaggle kernels push -p <dir>`. It runs for
+   hours, so do not wait for it.
+5. When the kernel finishes, collect and summarise it:
+
+```bash
+scripts/collect_kaggle.sh --trials 238 --expected 4 kaitlynbassford/hft-rl-rawfloor
+```
+
+The script downloads the kernel output into `artifacts/rl-search-rawfloor/`, writes
+`summary.json` there, and refuses to overwrite an existing summary without `--force`. The
+`--trials` and `--expected` values are the ones the pre-registration fixes. Record the
+verdict in `docs/ml-daytrader-results.md` and `docs/project-history.md`.
+
+GPU results never enter the idea ledger and never reopen the spent 2023-2024 holdout.
+Minute-bar sequence sleeves, the other GPU family, wait for a later plan.

@@ -38,7 +38,7 @@ trials: the 124 earlier variants, every ledger row so far and the idea itself.
 | Total | 36 | 19 | 2 |
 
 By hold: 14 of 16 ideas with a 21-session hold passed, 5 of 12 with a 5-session hold, and
-none of 8 with a 1-session hold. Short holds lose to costs. The two beta-only passes are a
+none of 8 with a 1-session hold. Short holds did not clear costs. The two beta-only passes are a
 regime-wrapped low_vol idea (-20.5 bp excess) and turn_of_month (-6.1 bp excess), whose
 net means are +19.7 and +176.2 bp per trade but trail equal-weight holding.
 

@@ -22,7 +22,7 @@ to read a report is in [docs/research/loop-playbook.md](../../../docs/research/l
   in a section of `docs/specs/` and are committed alone before any code or run.
 - Development split only (2016-2022). Never run the holdout, the final test or `--holdout`.
 - Never call a ledger pass "fundable", "frozen" or "validated". A pass is a research result;
-  funding is the allocator's decision (deflated Sharpe at least 0.9, PBO below 0.5, or a long
+  funding is the allocator's decision (deflated Sharpe at least 0.9 AND PBO below 0.5, or a long
   enough positive paper record).
 - The loop does not edit costs, the pass rule or the parameter spaces after results are seen.
   A new candidate value is a new, separately pre-registered family or space.

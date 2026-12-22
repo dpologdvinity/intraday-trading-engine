@@ -272,3 +272,24 @@ the ledger is append-only, so they stay. `earnings_drift` is deferred (the signa
 has no filing dates). Results in [docs/idea-loop-results.md](idea-loop-results.md).
 **Next.** Pre-register and add one new family per session; stop after two cycles with no
 pass that has positive excess.
+
+## 2026-12-21: refreshed Kaggle package and bounded RL re-run under traded-price costs (plan 4)
+
+**Idea.** The RL search of 2026-11-12 priced the half-cent tick floor on adjusted prices.
+Re-train the best configurations with the floor at the traded price and see whether the
+verdict changes. **Method.** Pre-registered first
+([spec](specs/2026-12-22-rl-rerun-preregistration.md), commit 59cbf99): four
+configurations (`B-conv-rich-dsr`, `B-conv-rich-log`, `B-gru-rich-dsr`, `A-conv-rich-dsr`),
+3 seeds, unchanged pass rule, 238 trials, 9-hour cap. 2023 to 2024 is the already-spent RL
+holdout, so this is a re-observation and not fresh evidence. The data package was rebuilt
+from the complete `data/ml` (1.7 GB, fingerprint c16d22548496, with `1DayRaw` and the
+re-downloaded `1Min`) and uploaded as new versions of the two private Kaggle datasets
+(data version 4, code version 5). Packaging now leaves `.env`, `.state/`, `logs/` and
+`tmp/` out of the data zip and its manifest. Kernel `kaitlynbassford/hft-rl-rawfloor` was
+pushed on a T4 GPU at 2026-12-21 20:05 ET and was running 4 minutes later. **Result.**
+Pending. The original per-configuration times predict about 6.7 hours, so collect after
+about 03:00 ET on 2026-12-22 with `scripts/collect_kaggle.sh --trials 238 --expected 4
+kaitlynbassford/hft-rl-rawfloor`. Issue #28 check: with `1Min` re-downloaded, the median
+gap between minute and daily closes over 2016 to 2022 is at most 0.042% for every symbol
+(PDBC 0.037%, COST 0.007%, PFE 0%), far below the 0.5% tolerance. **Decision.** Wait for
+the kernel; any verdict is a cost-handling result, not grounds to spend the test years.

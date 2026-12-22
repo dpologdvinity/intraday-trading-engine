@@ -236,7 +236,9 @@ under the idea harness's costs, appends every result to the ledger and writes a 
 first run tried 36 ideas and 19 passed the absolute rule, 2 only as market beta; the best
 earned +326.6 bp per trade with a deflated Sharpe of 0.67 at about 214 trials, below the
 0.9 funding bar, and the top rows are near-duplicates ([results](docs/idea-loop-results.md)).
-A pass is a research result, not funding. See the [playbook](docs/research/loop-playbook.md).
+A pass is a research result, not funding. See the [playbook](docs/research/loop-playbook.md),
+which also covers the GPU hand-off: `scripts/collect_kaggle.sh` collects the output of the
+bounded Kaggle reinforcement-learning re-run under traded-price costs.
 
 ```bash
 taskset -c 0-3,6-9 .venv/bin/python scripts/idea_loop.py --root data/ml --cycles 3 --proposals-per-cycle 12 --budget-seconds 1200 --seed 1
