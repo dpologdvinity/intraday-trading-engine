@@ -8,24 +8,31 @@ space stays the one fixed in docs/specs/2026-12-22-idea-loop-signals-preregistra
 
 A batch of `count` specs is split in thirds:
 
-- neighbours: one parameter (or the hold) of one of the five seed rows (see below) moved to an adjacent value of its candidate list (an off-grid value is
-  snapped to the nearest grid values on either side, and unmoved off-grid values to the
-  nearest grid value);
+- neighbours: one parameter (or the hold) of one of the five seed rows (see below) moved
+  to an adjacent value of its candidate list (an off-grid value is snapped to the nearest
+  grid values on either side, and unmoved off-grid values to the nearest grid value);
 - regime composites: `regime` specs, an inner family with parameters from that family's
   own space, gated by a `window` from the regime space;
-- uniform random untried specs over every family, parameter combination and hold.
+- random untried specs: each draw picks a family uniformly among the families that still
+  have untried specs (never `always`), then a spec uniformly among that family's untried
+  specs. Drawing the family first matters: 192 of the 288 specs are `regime` wrappers, so
+  a draw uniform over specs would propose `regime` about two times in three.
 
-The seed rows are the five best development-split rows by lower confidence end
-(`ci_low_bp`) among those with positive excess over equal-weight holding (`excess_bp > 0`);
-fewer than five such rows are topped up with the remaining development rows by `ci_low_bp`.
-Beta is available through the fallback sleeve, so exploration favours rows with positive
-excess over equal-weight holding.
+The seed rows are the five best development-split rows by annualised Sharpe ratio among
+those with positive excess over equal-weight holding (`excess_bp > 0`); fewer than five
+such rows are topped up with the remaining development rows by Sharpe ratio. The Sharpe
+ratio, not the lower confidence end in bp per trade, ranks rows because bp per trade grows
+with the hold, so ranking by it favours the longest hold mechanically. Beta is available
+through the fallback sleeve, so exploration favours rows with positive excess.
+
+`families` restricts every third to specs whose signal is one of the named families (a
+`regime` spec counts as the `regime` family, whatever its inner signal).
 
 When `count` is not divisible by three the remainder goes to the random third. A third
 with too few untried candidates is topped up from the others. The search is deterministic
-for a given ledger, seed and `holds`, and it never returns a spec whose key (signal,
-parameters, hold, whatever the split or name) is already in the ledger or already in the
-batch. If fewer than `count` untried specs exist it returns all of them.
+for a given ledger, seed, `holds` and `families`, and it never returns a spec whose key
+(signal, parameters, hold, whatever the split or name) is already in the ledger or already
+in the batch. If fewer than `count` untried specs exist it returns all of them.
 
 Ledger `params` cells are `key=value` pairs joined by ", " (see `harness.params_cell`);
 values are coerced to int, float or str, and a nested dict (a regime row's `inner_params`)
@@ -60,6 +67,7 @@ _CELL_SPLIT = re.compile(r"(?<!\\)\|")
 _DATE_ROW = re.compile(r"^\|\s*\d{4}-\d{2}-\d{2}\s*\|")
 _NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 _INT = re.compile(r"[+-]?\d+")
+_SPLIT_MARKER = re.compile(r"\[([A-Za-z]+)\]\s*$")  # "momentum 252 [holdout]"
 
 
 @dataclass(frozen=True)
@@ -79,6 +87,7 @@ class LedgerRow:
     dsr: float
     verdict: str
     excess_bp: float = math.nan  # net minus the cost-free equal-weight benchmark
+    sharpe: float = math.nan  # annualised Sharpe ratio of the entry-day cohort returns
 
 
 def _normalise(value: object) -> object:
@@ -160,7 +169,15 @@ def _parse_params(cell: str) -> dict:
 
 
 def _split_of(idea: str) -> str:
-    """The split an idea ran on: the ledger records it only through the idea name."""
+    """The split an idea ran on: the ledger records it only through the idea name.
+
+    `scripts/try_idea.py` appends a ` [<split>]` marker to the name of every run off the
+    development split; that marker wins. Older rows carry no marker, so a split name as a
+    whole word of the idea name is the fallback.
+    """
+    marker = _SPLIT_MARKER.search(idea)
+    if marker and marker.group(1).lower() in SPLITS:
+        return marker.group(1).lower()
     words = set(re.findall(r"[a-z]+", idea.lower()))
     return next((name for name in SPLITS if name in words), "development")
 
@@ -171,9 +188,7 @@ def _parse_row(line: str, number: int) -> LedgerRow:
         raise ValueError(
             f"ledger line {number}: {len(cells)} cells, expected {len(LEDGER_COLUMNS)}"
         )
-    date, idea, signal, params, hold, n, net, ci, _share, net3, excess, _sharpe, dsr, verdict = (
-        cells
-    )
+    date, idea, signal, params, hold, n, net, ci, _share, net3, excess, sharpe, dsr, verdict = cells
     sleeve = signal == SLEEVE
     # A sleeve interval cell reads "95%/day: a .. b bp"; the lower end is the first number
     # after the colon. A rule row's reads "a to b".
@@ -192,6 +207,7 @@ def _parse_row(line: str, number: int) -> LedgerRow:
         dsr=_first_number(dsr),
         verdict=verdict,
         excess_bp=_first_number(excess),
+        sharpe=_first_number(sharpe),
     )
 
 
@@ -309,48 +325,86 @@ def _row_neighbours(row: LedgerRow, holds: tuple[int, ...]) -> list[tuple[str, d
     return [_snap(*c, holds) for c in out]
 
 
+def rank_rows(rows: list[LedgerRow]) -> list[LedgerRow]:
+    """`rows` with a finite Sharpe ratio, best first: positive excess before the rest.
+
+    Within each group rows are ranked by annualised Sharpe ratio (highest first); a NaN
+    excess is not positive. Ties keep the input order.
+    """
+    by_sharpe = sorted((r for r in rows if math.isfinite(r.sharpe)), key=lambda r: -r.sharpe)
+    positive = [r for r in by_sharpe if r.excess_bp > 0]
+    return positive + [r for r in by_sharpe if not r.excess_bp > 0]
+
+
 def seed_rows(ledger: list[LedgerRow]) -> list[LedgerRow]:
     """The (up to) `TOP_ROWS` ledger rows whose neighbours the proposer explores.
 
-    Development-split rule rows only. Rows with `excess_bp > 0` come first, ranked by
-    `ci_low_bp`; a shortfall is filled with the other rows by `ci_low_bp`. Ties keep file order.
+    Development-split rule rows only, ranked by `rank_rows`: rows with `excess_bp > 0`
+    first by Sharpe ratio, then the others by Sharpe ratio. Ties keep file order.
     """
     rule_rows = [
         r
         for r in ledger
-        if r.signal in SPACES
-        and r.signal not in NOT_PROPOSED
-        and r.split == "development"
-        and math.isfinite(r.ci_low_bp)
+        if r.signal in SPACES and r.signal not in NOT_PROPOSED and r.split == "development"
     ]
-    by_ci = sorted(rule_rows, key=lambda r: -r.ci_low_bp)  # stable: file order ties
-    positive = [r for r in by_ci if r.excess_bp > 0]  # NaN excess is not positive
-    rest = [r for r in by_ci if not r.excess_bp > 0]
-    return (positive + rest)[:TOP_ROWS]
+    return rank_rows(rule_rows)[:TOP_ROWS]
+
+
+def proposable_families() -> tuple[str, ...]:
+    """The signal families the proposer may spend trials on, in `SPACES` order."""
+    return tuple(f for f in SPACES if f not in NOT_PROPOSED)
+
+
+def _check_families(families: tuple[str, ...] | None) -> tuple[str, ...]:
+    if families is None:
+        return proposable_families()
+    families = tuple(families)
+    if not families:
+        raise ValueError("families must name at least one family")
+    unknown = [f for f in families if f not in proposable_families()]
+    if unknown:
+        raise ValueError(
+            f"families not proposable: {unknown}; choose from {list(proposable_families())}"
+        )
+    return families
 
 
 def propose(
-    ledger: list[LedgerRow], *, count: int, seed: int, holds: tuple[int, ...] = DEFAULT_HOLDS
+    ledger: list[LedgerRow],
+    *,
+    count: int,
+    seed: int,
+    holds: tuple[int, ...] = DEFAULT_HOLDS,
+    families: tuple[str, ...] | None = None,
 ) -> list[IdeaSpec]:
     """Up to `count` untried development-split specs: thirds neighbours, composites, random.
 
     Only development-split ledger rows seed neighbours, so holdout results never steer
-    development candidates; the duplicate check covers rows of every split. See the
-    module docstring for the rules. Deterministic for a given `ledger`, `seed`
-    and `holds`.
+    development candidates; the duplicate check covers rows of every split. `families`
+    (default: every proposable family) restricts all three thirds; an unknown family, or
+    the `always` reference, raises `ValueError`. See the module docstring for the rules.
+    Deterministic for a given `ledger`, `seed`, `holds` and `families`.
     """
     if count < 0:
         raise ValueError("count must not be negative")
+    allowed = _check_families(families)
     rng = np.random.default_rng(seed)
-    space = candidate_space(holds)
+    space = [c for c in candidate_space(holds) if c[0] in allowed]
     seen = {_key(r.signal, r.params, r.hold) for r in ledger}
 
     top = seed_rows(ledger)
-    neighbours = [c for row in top for c in _row_neighbours(row, holds)]
+    neighbours = [c for row in top for c in _row_neighbours(row, holds) if c[0] in allowed]
     composites = [c for c in space if c[0] == "regime"]
     third = count // 3
-    pools = [neighbours, composites, space]
-    shuffled = [[c[i] for i in rng.permutation(len(c))] if c else [] for c in pools]
+    shuffled = [
+        [c[i] for i in rng.permutation(len(c))] if c else [] for c in (neighbours, composites)
+    ]
+    # The random third: one shuffled queue per family; a draw picks a family uniformly
+    # among those with an untried spec left, then that family's next untried spec.
+    queues: dict[str, list[tuple[str, dict, int]]] = {}
+    for cand in space:
+        queues.setdefault(cand[0], []).append(cand)
+    queues = {f: [q[i] for i in rng.permutation(len(q))] for f, q in sorted(queues.items())}
     limits = [third, third, count - 2 * third]
 
     chosen: list[tuple[str, dict, int]] = []
@@ -366,10 +420,26 @@ def propose(
                 chosen.append(cand)
                 taken += 1
 
-    for pool, limit in zip(shuffled, limits):
-        take(pool, limit)
-    for pool in (shuffled[2], shuffled[0], shuffled[1]):
-        take(pool, count - len(chosen))
+    def take_random(limit: int) -> None:
+        for _ in range(limit):
+            if len(chosen) >= count:
+                return
+            for queue in queues.values():  # drop specs already tried or already chosen
+                while queue and _key(*queue[0]) in seen:
+                    queue.pop(0)
+            open_families = [f for f, q in queues.items() if q]
+            if not open_families:
+                return
+            cand = queues[open_families[int(rng.integers(len(open_families)))]].pop(0)
+            seen.add(_key(*cand))
+            chosen.append(cand)
+
+    take(shuffled[0], limits[0])
+    take(shuffled[1], limits[1])
+    take_random(limits[2])
+    take_random(count - len(chosen))
+    take(shuffled[0], count - len(chosen))
+    take(shuffled[1], count - len(chosen))
     return [
         IdeaSpec(
             name=_spec_name(*c),

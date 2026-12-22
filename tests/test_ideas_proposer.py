@@ -29,7 +29,9 @@ def _row(
     ci_low: float = 1.0,
     split="development",
     excess: float = math.nan,
+    sharpe: float | None = None,
 ):
+    """A ledger row; its Sharpe ratio defaults to `ci_low` so both rank rows alike."""
     return LedgerRow(
         date="2026-12-21",
         idea=f"{signal} {split}",
@@ -44,6 +46,7 @@ def _row(
         dsr=0.1,
         verdict="fail",
         excess_bp=excess,
+        sharpe=ci_low if sharpe is None else sharpe,
     )
 
 
@@ -110,6 +113,7 @@ def test_parse_ledger_reads_rule_rows_and_marks_sleeve_rows(tmp_path):
     assert (first.hold, first.n, first.split, first.verdict) == (21, 120, "holdout", "fail")
     assert first.net_bp == pytest.approx(12.5) and first.ci_low_bp == pytest.approx(30.9)
     assert first.net_bp_3x == pytest.approx(3.1) and first.dsr == pytest.approx(0.7)
+    assert first.sharpe == pytest.approx(0.8)
     assert second.params == {"inner": "momentum", "inner_params": inner, "window": 200}
     assert second.split == "development" and second.date == "2026-12-22"
     assert (third.n, third.hold, third.params) == (5405, 1, {})
@@ -279,7 +283,7 @@ def test_seed_rows_prefer_positive_excess_over_a_higher_ci_low():
     beta = _mom(5, ci_low=300.0, excess=-6.0)
     positives = [_mom(10, 20.0, 5.0), _mom(20, 15.0, 4.0)]
     seeds = seed_rows([beta, *positives])
-    assert seeds[:2] == positives  # ranked by ci_low among positive excess
+    assert seeds[:2] == positives  # ranked by Sharpe (here equal to ci_low) among positives
     assert seeds[2] == beta  # only filled in once the positive rows run out
 
 
@@ -298,3 +302,51 @@ def test_seed_rows_fall_back_to_other_rows_when_few_have_positive_excess():
     assert seeds == [positive, others[0], others[1], others[2]]
     holdout = _row("momentum", {"lookback": 126, "skip": 0, "top": 5}, 21, 99.0, "holdout", 9.0)
     assert holdout not in seed_rows([holdout, positive])
+
+
+def test_seed_rows_rank_by_sharpe_not_ci_low():
+    # A hold-21 row has a far larger bp-per-trade interval end but a lower Sharpe ratio.
+    long_hold = _row(
+        "momentum", {"lookback": 126, "skip": 0, "top": 5}, 21, 40.0, excess=3.0, sharpe=0.4
+    )
+    short_hold = _row("reversal", {"lookback": 10, "bottom": 5}, 1, 2.0, excess=1.0, sharpe=1.2)
+    beta = _row("breakout", {"window": 126}, 5, 90.0, excess=-1.0, sharpe=2.0)
+    no_sharpe = _row("low_vol", {"window": 20, "bottom": 5}, 1, 99.0, excess=5.0, sharpe=math.nan)
+    assert seed_rows([long_hold, beta, no_sharpe, short_hold]) == [short_hold, long_hold, beta]
+
+
+def test_random_third_draws_families_uniformly():
+    families = [f for f in SPACES if f != "always"]
+    counts = {f: 0 for f in families}
+    total = 0
+    for seed in range(20):
+        # An empty ledger and a batch of 2 leave no neighbour or composite slot: all random.
+        for spec in propose([], count=2, seed=seed):
+            counts[spec.signal] += 1
+            total += 1
+    share = 1 / len(families)
+    assert total == 40
+    for family, n in counts.items():
+        assert share - 0.15 <= n / total <= share + 0.15, (family, counts)
+
+
+def test_propose_families_restricts_every_third():
+    ledger = TOP_ROWS  # neighbours of momentum, reversal, ... would be proposed otherwise
+    specs = propose(ledger, count=12, seed=1, families=("breakout",))
+    assert specs and {s.signal for s in specs} == {"breakout"}
+    assert len(specs) == 6 - 1  # 2 windows x 3 holds, minus the ledger's breakout row
+    with_regime = propose(ledger, count=12, seed=1, families=("breakout", "regime"))
+    assert {s.signal for s in with_regime} == {"breakout", "regime"}
+    for bad in (("always",), ("nope",), ()):
+        with pytest.raises(ValueError):
+            propose(ledger, count=3, seed=1, families=bad)
+
+
+def test_split_marker_wins_over_the_word_fallback(tmp_path):
+    ledger = tmp_path / "ledger.md"
+    base = IdeaSpec("x", "momentum", {"lookback": 252, "skip": 21, "top": 10}, 21)
+    for name in ("my idea [holdout]", "development check [holdout]", "plain holdout", "plain"):
+        spec = IdeaSpec(name, base.signal, base.params, base.hold)
+        append_ledger_row(ledger, result_row(_result(spec, 1.0), "2026-12-22"))
+    splits = [r.split for r in parse_ledger(ledger)]
+    assert splits == ["holdout", "holdout", "holdout", "development"]
