@@ -370,9 +370,14 @@ sleeves for days or weeks, so the intraday limits above are adapted
 - Each traded multi-day sleeve named in `[multiday_drawdown]` has a rolling guard over
   its last 60 session-mark equities (a return index, so weekly resizing is not a loss).
   It blocks that sleeve's new entries when equity is at or below its 60-session peak
-  times `1 - limit`, and releases them when the sleeve sets a new 60-session high.
-  Limits come from the recovery study: momentum 8%, fallback 10%.
+  times `1 - limit`. The halt is released only by a strict new high above the peak in
+  force when it began; ageing never releases it, so a sleeve that stays flat stays halted.
+  Every traded multi-day sleeve must have a limit in the config. Limits come from the
+  recovery study: momentum 8%, fallback 10%.
 - Exits, trims and every other sleeve are never blocked by this guard.
+- Manual reset: after reviewing the halt, stop the run, delete the sleeve's entry from
+  `extra["portfolio"]["multiday"]` in the run's saved state (the account-keyed state file
+  of `AccountStateStore`), and restart; the guard then starts a fresh window. There is no CLI.
 - The 5% peak-drawdown latch is not applied to multi-day sleeves, since it would turn an
   ordinary dip into a permanent halt of the account. The account-wide daily loss halt
   still applies. Intraday fraction-based limits are unchanged.

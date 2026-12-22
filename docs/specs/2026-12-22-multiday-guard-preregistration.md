@@ -25,18 +25,25 @@ Each multi-day sleeve gets one `MultiDayGuard(limit, window=60)`.
 2. The guard keeps the last 60 session equities, including the current one. Let `peak`
    be their maximum.
 3. The sleeve halts when `equity <= peak x (1 - limit)` (inclusive).
-4. The halt stays until the sleeve sets a new window high (`equity >= peak`, which is
-   the recovery event of the study). Merely ageing the old peak out of the window does
-   not clear it by itself; only a new high does.
+4. The halt is released only by a strict new high: an equity above the peak in force when
+   the halt began (`halt_peak`, saved with the guard), the recovery event of the study.
+   Ageing never releases it. A halted sleeve cannot enter, so its index is often flat, and
+   once the old peak left the window a flat value would tie the window maximum and look
+   like a recovery. A sleeve that stays flat stays halted until the operator clears its
+   saved guard state after review (see `docs/trading-spec.md`, "Multi-day sleeves").
+   (Amended 2026-12-22 before any session ran: the first draft released on `equity >= peak`
+   of the rolling window, which let a flat halt expire by ageing.)
 5. A halt blocks that sleeve's new entries only. Exits, trims and the exit pass keep
    running every tick, and other sleeves are unaffected.
 6. Observing the same session id twice (a restart after the mark) changes nothing.
 
 Equity index: a sleeve's capital moves weekly with the allocator, so the guard is fed a
 return index rather than dollars. At each mark the index is multiplied by
-`1 + (profit now - profit at the last mark) / capital at the last mark`, where profit is
+`1 + (profit now - profit at the last mark) / D`, where `D` is the larger of the sleeve's
+allocator capital and the marked value of its holdings at the last mark (a sleeve whose
+trims failed is measured against what it really held), and profit is
 the sum over the sleeve's books of marked equity minus initial cash (fees included) and
-the index returns 1 when the sleeve had no capital. Resizing a sleeve therefore never
+the index does not move while `D` is zero. A non-positive index halts the sleeve. Resizing a sleeve therefore never
 looks like a loss.
 
 ## Limits
@@ -53,9 +60,10 @@ names chosen by cost alone and has a much deeper tail). The tighter 10% is chose
 that argument. It was not tuned on any outcome: no portfolio paper session has run, and
 the holdout and test years are untouched.
 
-A traded sleeve without an entry in `[multiday_drawdown]` gets no multi-day guard.
-Momentum and fallback are multi-day by kind. A `series` sleeve never trades, so it has
-no guard to apply.
+Every traded multi-day sleeve must have an entry in `[multiday_drawdown]`; the config
+fails to load without one, because with the account latch off this limit is the sleeve's
+only drawdown bound. Momentum and fallback are multi-day by kind. A `series` sleeve never
+trades or holds anything, so it has no guard to apply.
 
 ## What changes and what stays
 

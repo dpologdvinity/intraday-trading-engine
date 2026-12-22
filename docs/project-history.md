@@ -309,7 +309,9 @@ runs that flatten daily and would permanently halt the account after an ordinary
 **Method.** Pre-registered first ([spec](specs/2026-12-22-multiday-guard-preregistration.md),
 commit 51618e9): a per-sleeve guard on a return index of the last 60 session marks, halting
 that sleeve's entries at 8% (momentum) or 10% (fallback) below the window peak and releasing
-on a new window high, with the limits from the recovery study. The fallback gets 10%, not
+on a strict new high above the peak the halt began at (amended before any session: the first
+draft released on a window high, which let a flat halt expire by ageing), with the limits from
+the recovery study. The fallback gets 10%, not
 the spread proxy's 16%, because its basket is closer to the diversified universe curve.
 The account latch is off when every traded sleeve is multi-day; the 2% daily halt stays.
 **Result.** Implemented in `hft/trading/multiday_guard.py` and the runner; synthetic tests

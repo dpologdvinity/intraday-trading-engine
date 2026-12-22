@@ -84,8 +84,10 @@ profit at the last mark) / capital at the last mark` (profit is the sum of the s
 books' marked equity minus initial cash, so weekly resizing never reads as a loss). A halt
 blocks only that sleeve's NEW ENTRIES (`_rebalance`); `_exits`, trims and every other
 sleeve are unaffected. Each guard and its index are saved in `extra["portfolio"]["multiday"]`
-with the mark, so a restart neither forgets a halt nor counts a session twice. A sleeve
-without an entry has no multi-day guard. Paper only.
+with the mark, so a restart neither forgets a halt nor counts a session twice. The config
+requires a limit for every traded multi-day sleeve, since this guard is their only drawdown
+bound. A halt is released only by a strict new high above the peak it began at; the index
+is divided by `max(allocator capital, marked held value)` of the previous mark. Paper only.
 """
 
 import asyncio
@@ -869,30 +871,35 @@ class PortfolioRunner(OvernightRunner):
             return "weights sum above 1"
         return None
 
-    def _sleeve_profit(self, sleeve) -> Decimal:
-        """Marked equity minus initial cash over the sleeve's books (fees included)."""
-        profit = Decimal(0)
+    def _sleeve_marks(self, sleeve) -> tuple[Decimal, Decimal]:
+        """`(profit, held value)` over the sleeve's books: marked equity minus initial cash
+        (fees included), and the marked value of what it holds."""
+        profit = held = Decimal(0)
         for key in self._sleeve_keys(sleeve):
             account = self._book(key).account
             equity = account.cash
             if account.position > 0:
                 price = self.last_prices.get(key[1], (account.entry_price, 0))[0]
                 equity = account.mark(price)
+                held += account.position * price
             profit += equity - account.initial_cash
-        return profit
+        return profit, held
 
-    def _observe_multiday(self, sleeve, session_id, now, rows) -> None:
-        """Advance the sleeve's return index and rolling guard once; queue a halt row.
+    def _observe_multiday(self, sleeve, session_id, rows) -> None:
+        """Advance the sleeve's return index and rolling guard once; queue halt rows.
 
-        The index changes by the profit since the last mark over the capital the sleeve had
-        then (no change while it had none), so a resized sleeve never looks like a loss.
+        The index changes by the profit since the last mark over the denominator saved then,
+        `max(allocator capital, marked held value)`: a sleeve whose trims failed holds more
+        than its capital, and its losses are measured against what it really held. The index
+        does not move while the sleeve had neither. A non-positive index halts (the guard
+        never raises) with a quality row.
         """
         guard = self.multiday.get(sleeve)
         if guard is None or self.shadow_only:
             return
         saved = self.state["multiday"].get(sleeve)
         index = Decimal(saved["index"]) if saved else Decimal(1)
-        profit = self._sleeve_profit(sleeve)
+        profit, held = self._sleeve_marks(sleeve)
         if saved and Decimal(saved["capital"]) > 0:
             index *= 1 + (profit - Decimal(saved["profit"])) / Decimal(saved["capital"])
         before = guard.halted
@@ -901,11 +908,17 @@ class PortfolioRunner(OvernightRunner):
             "guard": guard.to_state(),
             "index": str(index),
             "profit": str(profit),
-            "capital": str(self._capital(sleeve)),
+            "capital": str(max(self._capital(sleeve), held)),
         }
+        if index <= 0:
+            self._note(
+                f"multi-day index of {sleeve} is {index}: entries halted", self._sleeve_keys(sleeve)
+            )
+        keys = self._sleeve_keys(sleeve)
         if reason and not before:
-            for key in self._sleeve_keys(sleeve):
-                rows.append((key, "halt", {"reason": reason}))
+            rows.extend((key, "halt", {"reason": reason}) for key in keys)
+        elif before and not reason:
+            rows.extend((key, "release", {"reason": before, "index": index}) for key in keys)
 
     def _mark(self, window, now):
         """Once per session: equity rows of trading sleeves and shadow rows of the others."""
@@ -914,7 +927,7 @@ class PortfolioRunner(OvernightRunner):
             return
         rows = []
         for name in self.traders:
-            self._observe_multiday(name, sid, now, rows)
+            self._observe_multiday(name, sid, rows)
             capital = self._capital(name)
             keys = self._sleeve_keys(name)
             if capital > 0 or self._holds(name):

@@ -12,8 +12,9 @@
     [allocator]                    # any `AllocatorConfig` field
     probation = 0.05
 
-    [multiday_drawdown]            # rolling drawdown limit per sleeve (enforced by the multi-day guard)
+    [multiday_drawdown]            # rolling 60-session limit, required for every traded sleeve
     momentum = 0.08
+    fallback = 0.10
 
     [[sleeves]]
     name = "fallback"
@@ -41,8 +42,8 @@ Semantics:
   fractions sum to at most 1 and the fallback gets only the remainder). In a portfolio run
   the operative limits are the account-wide `AccountGuard` (daily loss on `total_budget`
   plus profit; its 5% drawdown latch is off while every traded sleeve is multi-day), the
-  broker's own cash check on every buy and the per-sleeve multi-day drawdown guard. The per-book budget gateway limits (fractions
-  of a book's budget) are not operative.
+  broker's own cash check on every buy and the per-sleeve multi-day drawdown guard. The
+  per-book budget gateway limits (fractions of a book's budget) are not operative.
 - The run identity hashes this file's bytes. Things it only points to are not part of
   the identity: the membership of `universe = "ml"` (`hft.ml.universe`) and the contents
   of `validation_series` directories (the evidence is expected to change).
@@ -53,9 +54,11 @@ Semantics:
 - `pbo` (optional, per sleeve) is the sleeve's estimated probability of backtest
   overfitting. Without it the deflated Sharpe cannot fund the sleeve.
 - `series` sleeves are validation series only: they have no live trader and no books.
-- `multiday_drawdown` is parsed and validated here; `hft/trading/multiday_guard.py` enforces
-  it (a rolling 60-session limit that blocks the sleeve's entries, never its exits). A
-  traded sleeve without an entry has no multi-day guard.
+- `multiday_drawdown` is parsed and validated here and REQUIRED for every traded sleeve
+  (momentum, fallback), because the account's 5% latch is off for multi-day sleeves and
+  this limit is their only drawdown bound. `hft/trading/multiday_guard.py` enforces it (a
+  rolling 60-session limit that blocks the sleeve's entries, never its exits). `series`
+  sleeves hold nothing and take no limit.
 """
 
 import math
@@ -68,6 +71,7 @@ from typing import Literal
 
 from ..portfolio.allocator import AllocatorConfig
 from .broker import SLEEVE_NAME, BookKey
+from .multiday_guard import MULTIDAY_KINDS
 
 ROOT = Path(__file__).resolve().parents[2]
 SleeveKind = Literal["momentum", "fallback", "series"]
@@ -218,6 +222,14 @@ class PortfolioConfig:
         if isinstance(weekday, bool) or not isinstance(weekday, int) or not 0 <= weekday <= 4:
             raise ValueError("allocate_weekday must be 0 (Monday) to 4 (Friday)")
         traded = {s.name for s in self.sleeves if s.traded}
+        for sleeve in self.sleeves:
+            multiday = sleeve.traded and sleeve.kind in MULTIDAY_KINDS
+            if multiday and sleeve.name not in self.multiday_drawdown:
+                raise ValueError(
+                    f"multiday_drawdown needs a limit for the traded sleeve {sleeve.name!r}: "
+                    "the account's 5% latch is off for multi-day sleeves, so this limit is "
+                    "their only drawdown bound"
+                )
         for sleeve, limit in self.multiday_drawdown.items():
             if sleeve not in traded:
                 raise ValueError(f"multiday_drawdown names an unknown traded sleeve: {sleeve!r}")
