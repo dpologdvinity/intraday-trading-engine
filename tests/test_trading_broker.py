@@ -826,3 +826,28 @@ def test_status_rows_carry_sleeve(tmp_path):
     old_rows = stock_rows(root, "old")
     assert {r["sleeve"] for r in old_rows} == {"default"}
     assert "sleeve" not in format_status(root, "old")
+
+
+def test_a_split_that_leaves_a_sleeve_a_non_terminating_quantity_is_refused(tmp_path):
+    """1-for-3 reverse split over sleeves holding 1 and 2 shares: 1/3 and 2/3 cannot be
+    ledger quantities, so nothing is scaled or saved and the run stops for review."""
+    exchange = Exchange()
+    broker = sleeved(tmp_path, exchange)
+    try:
+        _hold_in(exchange, broker, "a", "NVDA", "1")
+        _hold_in(exchange, broker, "b", "NVDA", "2")
+        assert broker.reconcile()
+        broker.save()
+        before = {key: book.account.to_state() for key, book in broker.books.items()}
+        exchange.positions["NVDA"] = Decimal(1)
+        exchange.activities = split_rows("NVDA", "3", "1")
+        with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
+            broker.reconcile()
+        assert {key: book.account.to_state() for key, book in broker.books.items()} == before
+        assert broker.split_ids == set()
+        (path,) = tmp_path.glob("*.json")
+        saved = json.loads(path.read_text())["state"]["books"]
+        assert saved["a/NVDA"]["account"]["position"] == "1"
+        assert saved["b/NVDA"]["account"]["position"] == "2"
+    finally:
+        broker.close()

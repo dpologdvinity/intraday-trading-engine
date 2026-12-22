@@ -93,7 +93,8 @@ def format_status(root: Path, name=None):
         for r in rows:
             prefix = f"  {r['sleeve']:<10}" if sleeved else ""
             lines.append(
-                f"{prefix}  {r['symbol']:<7} {r['status']:<16} {r['budget']:>8} {r['position']:>11} "
+                f"{prefix}  {r['symbol']:<7} {r['status']:<16} {r['budget']:>8} "
+                f"{r['position']:>11} "
                 f"{r['equity'] or 'n/a':>11} {r['profit'] or 'n/a':>10}  "
                 f"{'open' if r['pending'] else '-'}"
             )

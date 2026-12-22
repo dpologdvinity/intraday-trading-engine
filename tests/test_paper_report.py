@@ -287,10 +287,76 @@ def test_paper_report_reads_sleeve_layout_and_totals_per_sleeve(tmp_path):
     lots = module.load_open_lots(tmp_path)
     assert [(lot["sleeve"], lot["symbol"]) for lot in lots] == [("beta", "BAC")]
     sessions = module.load_sessions(tmp_path)
-    assert sessions["2025-10-09"]["fills"]["BAC"]
+    assert sessions["2025-10-09"]["fills"][("beta", "BAC")]
     text = module.markdown("demo", trades, sessions, (), lots)
     assert "| Sleeve | Trades | Net $ | Net % | Win days |" in text
     assert "| alpha | 2 | +6.00 | +1.23% | 2 |" in text
     assert "| beta | 1 | -1.00 | -0.41% | 0 |" in text
     assert "| Portfolio | 3 | +5.00 | +0.68% | 2 |" in text
     assert "| Sleeve | Symbol |" in text  # open positions say which sleeve holds the lot
+
+
+def _write_day_journal(path, sleeve, symbol, fills, trade=None, picks=None):
+    """A sleeve journal for 2025-10-08: optional picks row, fills (id, qty, price, ns), trade."""
+    log = EventLog(path, clock=lambda: 1_759_952_100 * NS)
+    log.write("start", event_ns=1, sleeve=sleeve)
+    if picks is not None:
+        log.write("picks", event_ns=fills[0][3], session="2025-10-08", picks=picks, picked=True)
+    for execution_id, quantity, price, stamp in fills:
+        log.write(
+            "fill",
+            event_ns=stamp,
+            execution={
+                "execution_id": execution_id,
+                "signed_quantity": quantity,
+                "price": price,
+                "timestamp_ns": stamp,
+            },
+        )
+    if trade:
+        entry, exit_, pnl = trade
+        log.write(
+            "trade", event_ns=exit_, entry_ns=entry, exit_ns=exit_, pnl=pnl, opening_notional="100"
+        )
+    log.close()
+
+
+def test_markdown_keeps_sleeves_apart_when_two_trade_the_same_stock_on_one_day(tmp_path):
+    buy, sell = 1_759_930_260 * NS, 1_759_952_100 * NS  # 2025-10-08 09:31 and 15:35 ET
+    # alpha buys and sells KO the same day; beta only buys KO (still open) at another price.
+    _write_day_journal(
+        tmp_path / "alpha" / "KO-1.jsonl",
+        "alpha",
+        "KO",
+        [("a1", "2", "50", buy), ("a2", "-2", "52", sell)],
+        trade=(buy, sell, "4"),
+        picks=["KO"],
+    )
+    _write_day_journal(
+        tmp_path / "beta" / "KO-1.jsonl", "beta", "KO", [("b1", "1", "60", buy)], picks=["BAC"]
+    )
+    module = _module()
+    trades = module.load_trades(tmp_path)
+    sessions = module.load_sessions(tmp_path)
+    assert sessions["2025-10-08"]["sleeve_picks"] == {"alpha": ["KO"], "beta": ["BAC"]}
+    text = module.markdown("demo", trades, sessions, (), module.load_open_lots(tmp_path))
+    assert "| Session | Sleeve | Picks | Stock | Bought | Sold | Net $ | bp |" in text
+    assert "| 2025-10-08 | alpha | KO | KO | 50.00 | 52.00 | +4.00 | +400 |" in text
+    assert "| 2025-10-08 | beta | BAC | KO | 60.00 | - | open | |" in text
+
+
+def test_stray_subfolders_do_not_add_sleeves_to_a_legacy_report(tmp_path):
+    _write_hold_the_month_journals(tmp_path)
+    module = _module()
+    plain = module.markdown(
+        "demo", module.load_trades(tmp_path), module.load_sessions(tmp_path), (), []
+    )
+    (tmp_path / "backup").mkdir()  # no journals
+    (tmp_path / "backup" / "notes.txt").write_text("x")
+    (tmp_path / "old.2025").mkdir()  # not a sleeve name, even with a journal inside
+    _write_trade(tmp_path / "old.2025" / "KO-1.jsonl", "KO", 1, 2, "9")
+    assert {sleeve for sleeve, _, _ in module.journal_files(tmp_path)} == {"default"}
+    again = module.markdown(
+        "demo", module.load_trades(tmp_path), module.load_sessions(tmp_path), (), []
+    )
+    assert again == plain

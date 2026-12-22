@@ -4,14 +4,16 @@ Reads `logs/trade/<run>/<SYMBOL>-<start_ns>.jsonl` (every restart of the run wri
 a new file) and, for runs with several sleeves (strategies sharing one account),
 `logs/trade/<run>/<sleeve>/<SYMBOL>-<start_ns>.jsonl`; the first layout is sleeve
 "default". It verifies each hash chain, and reports per-stock and per-day results
-from the broker fills recorded there, plus per-sleeve totals when there are several. Paper fills are simulated by the broker and
-rule-strategy runs never count as graduation evidence.
+from the broker fills recorded there, plus per-sleeve totals when there are several.
+Paper fills are simulated by the broker and rule-strategy runs never count as graduation
+evidence.
 
     .venv/bin/python scripts/paper_report.py --run overnight
     .venv/bin/python scripts/paper_report.py --run news-picks --markdown docs/news-picks-forward.md
 """
 
 import argparse
+import re
 import sys
 import time
 from collections import defaultdict
@@ -28,14 +30,22 @@ from hft.logs import iter_log
 
 NEW_YORK = ZoneInfo("America/New_York")
 DEFAULT_SLEEVE = "default"
+# Same rule as `hft.trading.broker.SLEEVE_NAME`: a sleeve folder is a plain name.
+SLEEVE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def journal_files(log_dir):
-    """(sleeve, symbol, path) of every journal: legacy files first, then one folder per sleeve."""
+    """(sleeve, symbol, path) of every journal: legacy files first, then one folder per sleeve.
+
+    A subfolder counts as a sleeve only when its name is a valid sleeve name and it holds
+    journals, so a stray backup folder cannot add a sleeve to a legacy run's report.
+    """
     log_dir = Path(log_dir)
     files = [(DEFAULT_SLEEVE, path.name.split("-")[0], path) for path in log_dir.glob("*.jsonl")]
-    for folder in sorted(p for p in log_dir.iterdir() if p.is_dir()) if log_dir.is_dir() else []:
-        files += [(folder.name, path.name.split("-")[0], path) for path in folder.glob("*.jsonl")]
+    folders = sorted(p for p in log_dir.iterdir() if p.is_dir()) if log_dir.is_dir() else []
+    for folder in folders:
+        if SLEEVE_NAME.fullmatch(folder.name):
+            files += [(folder.name, p.name.split("-")[0], p) for p in folder.glob("*.jsonl")]
     return sorted(files, key=lambda f: (f[2].parent != log_dir, str(f[2])))
 
 
@@ -63,15 +73,18 @@ def load_trades(log_dir):
 
 
 def load_sessions(log_dir, windows=()):
-    """{day: {"picks": [...], "fills": {symbol: [(signed quantity, price)]}}} for every
-    day on which the run was running.
+    """{day: {"picks": [...], "sleeve_picks": {sleeve: [...]}, "fills": {(sleeve, symbol):
+    [(signed quantity, price)]}}} for every day on which the run was running.
+
+    `picks` is the latest picks row of any sleeve; `sleeve_picks` keeps each sleeve's own.
 
     With exchange session windows, only a journal row written during a session marks
     that session as running: a restart after the close (the machine was off all day)
     must not hide a missed session. Without windows, any row marks its New York day.
     """
-    sessions, seen = defaultdict(lambda: {"picks": None, "fills": defaultdict(list)}), set()
-    for _, symbol, path in journal_files(log_dir):
+    sessions = defaultdict(lambda: {"picks": None, "sleeve_picks": {}, "fills": defaultdict(list)})
+    seen = set()
+    for sleeve, symbol, path in journal_files(log_dir):
         for row in iter_log(path):
             if not windows:
                 sessions[exit_day(row["wall_ns"])]  # any row marks the day as running
@@ -79,13 +92,14 @@ def load_sessions(log_dir, windows=()):
                 sessions[window.session_id]  # a row during the session marks it as running
             if row.get("event") == "picks":
                 sessions[row["session"]]["picks"] = row["picks"]
+                sessions[row["session"]]["sleeve_picks"][sleeve] = row["picks"]
             elif row.get("event") == "fill":
                 execution = row["execution"]
                 if execution["execution_id"] in seen:
                     continue
                 seen.add(execution["execution_id"])
                 day = exit_day(execution["timestamp_ns"])
-                sessions[day]["fills"][symbol].append(
+                sessions[day]["fills"][(sleeve, symbol)].append(
                     (Decimal(str(execution["signed_quantity"])), Decimal(str(execution["price"])))
                 )
     return sessions
@@ -196,6 +210,12 @@ def markdown(run, trades, sessions, market_days=(), open_lots=()):
     by_day = defaultdict(list)
     for t in trades:
         by_day[exit_day(t["exit_ns"])].append(t)
+    sleeves = {t.get("sleeve", DEFAULT_SLEEVE) for t in trades}
+    sleeves |= {lot.get("sleeve", DEFAULT_SLEEVE) for lot in open_lots}
+    for session in sessions.values():
+        sleeves |= {sleeve for sleeve, _ in session["fills"]}
+    by_sleeve = len(sleeves) > 1  # several sleeves: rows say which sleeve they belong to
+    sleeve_head = " Sleeve |" if by_sleeve else ""
     lines = [
         f"# Paper forward record: `{run}`",
         "",
@@ -203,8 +223,8 @@ def markdown(run, trades, sessions, market_days=(), open_lots=()):
         f"`scripts/paper_report.py --run {run} --markdown`. Paper fills are simulated by the",
         "broker; results over a few days cannot establish an edge.",
         "",
-        "| Session | Picks | Stock | Bought | Sold | Net $ | bp |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: |",
+        f"| Session |{sleeve_head} Picks | Stock | Bought | Sold | Net $ | bp |",
+        ("| --- | --- " if by_sleeve else "| --- ") + "| --- | --- | ---: | ---: | ---: | ---: |",
     ]
     total, days = Decimal(0), []
     first, today = min(sessions, default=""), exit_day(time.time_ns())
@@ -212,35 +232,51 @@ def markdown(run, trades, sessions, market_days=(), open_lots=()):
     shown |= {d for d in market_days if first <= d <= today} | set(by_day)
     for day in sorted(shown):
         if day not in sessions and day not in by_day:
-            lines.append(f"| {day} | bot not running | - | | | | |")
+            gap = " |" if by_sleeve else ""
+            lines.append(f"| {day} |{gap} bot not running | - | | | | |")
             continue
         session = sessions.get(day, {"picks": None, "fills": {}})
-        picks = ", ".join(session["picks"]) if session["picks"] is not None else "-"
-        rows = sorted(by_day.get(day, []), key=lambda t: t["symbol"])
-        closed = {t["symbol"] for t in rows}
+
+        def picks_of(sleeve, session=session):
+            """The sleeve's own picks (the run's only picks row without several sleeves)."""
+            found = session.get("sleeve_picks", {}).get(sleeve) if by_sleeve else session["picks"]
+            return ", ".join(found) if found is not None else "-"
+
+        def lead(sleeve, session=session, day=day):
+            """The row's leading cells: session, then sleeve and picks."""
+            return f"| {day} |{f' {sleeve} |' if by_sleeve else ''} {picks_of(sleeve)} |"
+
+        rows = sorted(
+            by_day.get(day, []), key=lambda t: (t.get("sleeve", DEFAULT_SLEEVE), t["symbol"])
+        )
+        closed = {(t.get("sleeve", DEFAULT_SLEEVE), t["symbol"]) for t in rows}
         held = [  # bought (net) on this day and not completed in it: still open
-            symbol
-            for symbol, fills in sorted(session["fills"].items())
-            if symbol not in closed and sum(q for q, _ in fills) > 0
+            key
+            for key, fills in sorted(session["fills"].items())
+            if key not in closed and sum(q for q, _ in fills) > 0
         ]
         if not rows and not held:
-            lines.append(f"| {day} | {picks or 'none'} | - | | | | |")
+            if by_sleeve:
+                lines.append(f"| {day} | - | - | - | | | | |")
+            else:
+                lines.append(f"| {day} | {picks_of(DEFAULT_SLEEVE) or 'none'} | - | | | | |")
             continue
         if rows:
             net = sum(t["pnl"] for t in rows)
             total += net
             days.append((day, net, sum(t["notional"] for t in rows)))
         for t in rows:
-            fills = session["fills"].get(t["symbol"], [])
+            sleeve = t.get("sleeve", DEFAULT_SLEEVE)
+            fills = session["fills"].get((sleeve, t["symbol"]), [])
             bought, sold = _average(fills, 1), _average(fills, -1)
             lines.append(
-                f"| {day} | {picks} | {t['symbol']} | "
+                f"{lead(sleeve)} {t['symbol']} | "
                 f"{f'{bought:.2f}' if bought else '-'} | {f'{sold:.2f}' if sold else '-'} | "
                 f"{t['pnl']:+.2f} | {t['pnl'] / t['notional'] * 10_000:+.0f} |"
             )
-        for symbol in held:
-            bought = _average(session["fills"][symbol], 1)
-            lines.append(f"| {day} | {picks} | {symbol} | {bought:.2f} | - | open | |")
+        for sleeve, symbol in held:
+            bought = _average(session["fills"][(sleeve, symbol)], 1)
+            lines.append(f"{lead(sleeve)} {symbol} | {bought:.2f} | - | open | |")
     lines += [
         "",
         "| Session | Net $ | Return on invested | Cumulative $ |",
@@ -251,19 +287,17 @@ def markdown(run, trades, sessions, market_days=(), open_lots=()):
         running += net
         lines.append(f"| {day} | {net:+.2f} | {net / notional * 100:+.2f}% | {running:+.2f} |")
     lines += ["", f"Total {total:+.2f} over {len(trades)} trades on {len(days)} sessions.", ""]
-    sleeves = {t.get("sleeve", DEFAULT_SLEEVE) for t in trades}
-    sleeves |= {lot.get("sleeve", DEFAULT_SLEEVE) for lot in open_lots}
-    if len(sleeves) > 1:
+    if by_sleeve:
         lines += _sleeve_section(trades, sorted(sleeves))
     if open_lots:
         calendar = list(market_days) or [d for d in sorted(sessions) if _weekday(d)]
         last_day = max(sessions, default="")
-        by_sleeve = len(sleeves) > 1  # several sleeves: say which one holds each lot
         lines += [
             "## Open positions",
             "",
             ("| Sleeve " if by_sleeve else "")
-            + "| Symbol | Entered | Sessions | Quantity | Entry | Last | Unrealised % | Unrealised $ |",
+            + "| Symbol | Entered | Sessions | Quantity | Entry | Last | Unrealised % "
+            + "| Unrealised $ |",
             ("| --- " if by_sleeve else "")
             + "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
@@ -274,8 +308,9 @@ def markdown(run, trades, sessions, market_days=(), open_lots=()):
             usd = f"{lot['pnl']:+.2f}" if lot["mark"] is not None else "-"
             owner = f"| {lot.get('sleeve', DEFAULT_SLEEVE)} " if by_sleeve else ""
             lines.append(
-                f"{owner}| {lot['symbol']} | {lot['entered']} | {count} | {_quantity(lot['quantity'])} | "
-                f"{lot['entry_price']:.2f} | {last} | {pct} | {usd} |"
+                f"{owner}| {lot['symbol']} | {lot['entered']} | {count} | "
+                f"{_quantity(lot['quantity'])} | {lot['entry_price']:.2f} | {last} | "
+                f"{pct} | {usd} |"
             )
         marked = [lot for lot in open_lots if lot["mark"] is not None]
         if marked:

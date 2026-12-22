@@ -343,6 +343,8 @@ class PortfolioBroker:
             return False
         if not self._split_rows_agree(new, ratio):
             return False
+        if not self._split_scales_exactly(books, ratio, broker_quantity):
+            return False
         for book in books:
             if book.account.position > 0:  # a flat sleeve has nothing to scale
                 book.account.apply_split(
@@ -351,6 +353,23 @@ class PortfolioBroker:
         self.split_ids.update(r["id"] for r in new)
         self.save()  # the adjusted ledger and its activity id are one fact: persist them together
         return True
+
+    @staticmethod
+    def _split_scales_exactly(books, ratio, broker_quantity):
+        """True when scaling every book by `ratio` gives finite decimals that sum to the broker's.
+
+        A 1-for-3 reverse split of sleeves holding 1 and 2 shares would leave 1/3 and 2/3:
+        no ledger can hold those, and rounding them would disagree with the broker. Checked
+        before anything changes, so a refused split leaves every ledger as it was.
+        """
+        scaled = []
+        for book in books:
+            exact = Fraction(book.account.position) * ratio
+            as_decimal = Decimal(exact.numerator) / Decimal(exact.denominator)
+            if Fraction(as_decimal) != exact:
+                return False
+            scaled.append(as_decimal)
+        return sum(scaled, Decimal(0)) == broker_quantity
 
     @staticmethod
     def _split_rows_agree(rows, ratio):
@@ -417,7 +436,11 @@ class PortfolioBroker:
         return booked
 
     def _by_holding(self, symbol, amount):
-        """`amount` split over the books of `symbol` in proportion to the shares each holds."""
+        """`amount` split over the books of `symbol` in proportion to the shares each holds.
+
+        When no book holds shares (e.g. a dividend paid after the sale), the whole amount goes
+        to the first book of the symbol in key order.
+        """
         keys = sorted(key for key in self.books if key[1] == symbol)
         held = {
             k: self.books[k].account.position for k in keys if self.books[k].account.position > 0
