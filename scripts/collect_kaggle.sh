@@ -8,8 +8,11 @@
 # (`rl-rawfloor-results.zip`, whose single top-level directory holds one folder per
 # configuration) into <dest-dir> (default artifacts/rl-search-rawfloor), then runs
 #   python -m hft.ml.rl_train --out <dest-dir> --summarize [--trials N] [--expected N]
-# Refuses when <dest-dir>/summary.json already exists unless --force is given. --dry-run
-# prints the commands without running them. KAGGLE and PYTHON override the executables.
+# and tees the printed summary to <dest-dir>/summary.json (rl_train also writes that file
+# itself; the tee keeps the guard live whatever PYTHON runs). If the summary step fails, an
+# empty summary.json is removed so it cannot block a retry. Refuses when
+# <dest-dir>/summary.json already exists unless --force is given. --dry-run prints the
+# commands without running them. KAGGLE and PYTHON override the executables.
 #
 # For the bounded RL re-run (docs/specs/2026-12-22-rl-rerun-preregistration.md):
 #   scripts/collect_kaggle.sh --trials 238 --expected 4 kaitlynbassford/hft-rl-rawfloor
@@ -26,7 +29,7 @@ while [ $# -gt 0 ]; do
     --dry-run) dry=1 ;;
     --trials) trials="${2:?--trials needs a number}"; shift ;;
     --expected) expected="${2:?--expected needs a number}"; shift ;;
-    -h | --help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,18p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *) positional+=("$1") ;;
   esac
@@ -56,7 +59,7 @@ if [ "$dry" -eq 1 ]; then
   echo "$kaggle kernels output $kernel -p <tmpdir>"
   echo "unzip -q <tmpdir>/*.zip -d <tmpdir>/unpacked"
   echo "cp -R <tmpdir>/unpacked/<top-level-dir>/. $dest/"
-  echo "${summarize[*]}"
+  echo "${summarize[*]} | tee \"$dest/summary.json\""
   exit 0
 fi
 
@@ -77,4 +80,8 @@ if [ "${#top[@]}" -ne 1 ]; then
 fi
 cp -R "${top[0]}." "$dest/"
 [ -e "$dest/not-run.json" ] && echo "not run (time cap): $(cat "$dest/not-run.json")"
-"${summarize[@]}"
+if ! "${summarize[@]}" | tee "$dest/summary.json"; then
+  [ -s "$dest/summary.json" ] || rm -f "$dest/summary.json"
+  echo "summary failed; nothing kept in $dest/summary.json" >&2
+  exit 1
+fi

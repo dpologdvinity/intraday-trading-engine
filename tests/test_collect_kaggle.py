@@ -22,8 +22,8 @@ def _fake_kaggle(directory: Path) -> Path:
     return fake
 
 
-def _run(tmp_path, *args):
-    env = {**os.environ, "KAGGLE": str(_fake_kaggle(tmp_path)), "PYTHON": "echo"}
+def _run(tmp_path, *args, python: str = "echo"):
+    env = {**os.environ, "KAGGLE": str(_fake_kaggle(tmp_path)), "PYTHON": python}
     return subprocess.run(
         ["bash", str(SCRIPT), *args], capture_output=True, text=True, env=env, check=False
     )
@@ -35,6 +35,16 @@ def test_collects_the_results_zip_and_summarises(tmp_path):
     assert done.returncode == 0, done.stderr
     assert (dest / "B-conv-rich-dsr" / "result.json").exists()  # the top directory is stripped
     assert f"--out {dest} --summarize --trials 238 --expected 4" in done.stdout
+    # The printed summary is also kept in summary.json, which the overwrite guard checks.
+    assert "--summarize --trials 238" in (dest / "summary.json").read_text()
+
+
+def test_a_failed_summary_leaves_no_summary_file_to_block_a_retry(tmp_path):
+    dest = tmp_path / "dest"
+    failed = _run(tmp_path, "user/kernel", str(dest), python="false")
+    assert failed.returncode != 0
+    assert not (dest / "summary.json").exists()
+    assert _run(tmp_path, "user/kernel", str(dest)).returncode == 0  # no --force needed
 
 
 def test_refuses_an_existing_summary_unless_forced(tmp_path):
@@ -50,4 +60,5 @@ def test_dry_run_prints_the_commands_and_changes_nothing(tmp_path):
     dest = tmp_path / "dest"
     done = _run(tmp_path, "--dry-run", "user/kernel", str(dest))
     assert done.returncode == 0 and "kernels output user/kernel" in done.stdout
+    assert f'| tee "{dest}/summary.json"' in done.stdout
     assert not dest.exists()
