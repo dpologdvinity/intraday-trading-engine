@@ -250,3 +250,25 @@ PDBC 62% apart and 25 of 65 symbols over 0.5%, most of them dividend payers. The
 pipelines now take the cost factor against the minute series itself and warn per symbol
 on a mismatch.
 
+## 2026-12-21: idea loop, first cycle (plan 4)
+
+**Idea.** Let a budgeted loop try untried daily-bar specs from pre-registered parameter
+spaces, so the search is wider than hand-picked ideas and every attempt still counts in the
+deflated Sharpe ratio. **Method.** Five new signal families (dual_momentum, breakout,
+low_vol, turn_of_month, regime) with declared spaces
+([pre-registration](specs/2026-12-22-idea-loop-signals-preregistration.md)), a ledger-driven
+proposer and `scripts/idea_loop.py`: 3 cycles, 12 proposals per cycle, 1200 s, seed 1, on
+cores 0-3 and 6-9, development years 2016-2022 only. The agent steps are in the
+`idea-loop` skill and the run rules in the [playbook](research/loop-playbook.md).
+**Result.** 36 ideas ran and 19 passed the absolute rule, 2 of them only as market beta
+(excess over equal-weight holding of 0 bp or less). The best row, momentum with lookback
+126, skip 21, top 5 and a 21-session hold, earned +326.6 bp per trade (lower interval end
++135.9 bp, +313.5 bp at 3x costs, +167.2 bp excess) with a deflated Sharpe of 0.67 at about
+214 trials. The top rows are near-duplicates (regime-wrapped variants sharing an inner
+signal). **Decision.** Nothing meets the 0.9 funding bar and nothing is frozen; the holdout
+is unspent. Passes are development-sample research results. The 36 loop rows and the report
+carry the UTC date 2026-12-22 for a run made on the evening of 2026-12-21 New York time;
+the ledger is append-only, so they stay. `earnings_drift` is deferred (the signal interface
+has no filing dates). Results in [docs/idea-loop-results.md](idea-loop-results.md).
+**Next.** Pre-register and add one new family per session; stop after two cycles with no
+pass that has positive excess.

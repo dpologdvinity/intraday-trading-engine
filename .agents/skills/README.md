@@ -10,9 +10,11 @@ Process skills used by coding agents in this repository. Codex reads them from
 | `safe-refactor` | Structural changes bracketed by verification, behavior preserved. |
 | `lean-build` | Feature work with a strict scope and an explicit stop condition. |
 | `verify-and-stop` | Validation-only tasks: the smallest proof set, then stop. |
+| `idea-loop` | Adding a signal family to the daily-bar idea loop and running one pre-registered cycle. |
 
 ## Attribution
 
-These skills are unmodified copies from [Caveman](https://github.com/JuliusBrussee/caveman)
-3.0.0, Copyright 2026 Julius Brussee, licensed under the Apache License 2.0
-(see [LICENSE](LICENSE)). The rest of this repository is MIT-licensed.
+The five process skills above, other than `idea-loop`, are unmodified copies from
+[Caveman](https://github.com/JuliusBrussee/caveman) 3.0.0, Copyright 2026 Julius Brussee,
+licensed under the Apache License 2.0 (see [LICENSE](LICENSE)). `idea-loop` is written for
+this repository and is MIT-licensed like the rest of it.
