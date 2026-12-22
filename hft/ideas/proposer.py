@@ -73,6 +73,7 @@ class LedgerRow:
     net_bp_3x: float
     dsr: float
     verdict: str
+    excess_bp: float = math.nan  # net minus the cost-free equal-weight benchmark
 
 
 def _normalise(value: object) -> object:
@@ -165,7 +166,7 @@ def _parse_row(line: str, number: int) -> LedgerRow:
         raise ValueError(
             f"ledger line {number}: {len(cells)} cells, expected {len(LEDGER_COLUMNS)}"
         )
-    date, idea, signal, params, hold, n, net, ci, _share, net3, _excess, _sharpe, dsr, verdict = (
+    date, idea, signal, params, hold, n, net, ci, _share, net3, excess, _sharpe, dsr, verdict = (
         cells
     )
     sleeve = signal == SLEEVE
@@ -185,6 +186,7 @@ def _parse_row(line: str, number: int) -> LedgerRow:
         net_bp_3x=_first_number(net3),
         dsr=_first_number(dsr),
         verdict=verdict,
+        excess_bp=_first_number(excess),
     )
 
 

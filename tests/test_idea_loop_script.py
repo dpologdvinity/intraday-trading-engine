@@ -1,8 +1,11 @@
 """Tests for scripts/idea_loop.py: budget stop, per-idea appends, report wording, dry run."""
 
 import importlib.util
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -30,7 +33,7 @@ def _fake_result(spec, trials: int) -> IdeaResult:
         ci_high_bp=net + 8.0,
         positive_share=0.5,
         net_bp_3x=net - 3.0,
-        excess_bp=1.0,
+        excess_bp=net - 20.0,
         sharpe=0.5,
         deflated_sharpe=0.1,
         trials=trials,
@@ -138,3 +141,89 @@ def test_dry_run_writes_nothing(tmp_path, monkeypatch, capsys):
     assert ledger.read_text() == before
     assert not (tmp_path / "reports").exists()
     assert "DRY RUN: nothing recorded" in capsys.readouterr().out
+
+
+def _table_rows(text: str, heading: str) -> list[list[str]]:
+    """Cells of every line of the first table after `heading` (header and separator too)."""
+    lines = text.split(heading)[1].splitlines()[2:]
+    rows = []
+    for line in lines:
+        if not line.startswith("|"):
+            break
+        rows.append([c.strip() for c in line.strip("|").split(" | ")])
+    return rows
+
+
+def test_every_report_table_has_the_excess_column(tmp_path, monkeypatch):
+    module = _module()
+    _patched(monkeypatch, module)
+    _run(module, tmp_path)
+    text = next((tmp_path / "reports").glob("*.md")).read_text()
+    for heading in (
+        "## Ideas run this session",
+        "## Ledger top 5 by lower",
+        "## Ledger top 5 by excess",
+    ):
+        rows = _table_rows(text, heading)
+        assert len(rows) > 2
+        assert "excess bp (vs equal weight)" in rows[0]
+        column = rows[0].index("excess bp (vs equal weight)")
+        assert {len(r) for r in rows} == {len(rows[0])}
+        assert all(r[column].startswith(("+", "-")) for r in rows[2:])
+    assert "market beta, not an edge" in text
+    assert "near-duplicate" in text.lower()
+
+
+def test_second_top_five_is_ranked_by_excess(tmp_path, monkeypatch):
+    module = _module()
+    _patched(monkeypatch, module)
+    _run(module, tmp_path)
+    text = next((tmp_path / "reports").glob("*.md")).read_text()
+    excess = [float(r[-3]) for r in _table_rows(text, "## Ledger top 5 by excess")[2:]]
+    assert excess == sorted(excess, reverse=True)
+
+
+def test_beta_only_pass_is_flagged_in_the_report_only(tmp_path):
+    module = _module()
+    assert module.shown_verdict("pass", -6.1) == "pass (beta only)"
+    assert module.shown_verdict("pass", 0.0) == "pass (beta only)"
+    assert module.shown_verdict("pass", 12.0) == "pass"
+    assert module.shown_verdict("fail", -3.0) == "fail"
+    row = parse_ledger_text(
+        "| 2026-12-20 | tom | turn_of_month | days_after=1, days_before=1 | 21 | 9 | +176.2 "
+        "| +54.1 to +298.7 | 0.5 | +164.0 | -6.1 | 1.12 | 0.03 (231 trials) | pass |",
+        tmp_path,
+    )
+    assert row.excess_bp == -6.1
+    lines = module._top_table([row])
+    assert lines[-1].rstrip(" |").endswith("pass (beta only)")
+
+
+def parse_ledger_text(line: str, tmp_path: Path):
+    path = tmp_path / "one.md"
+    append_ledger_row(path, line)
+    return parse_ledger(path)[0]
+
+
+def test_dates_use_new_york_time_from_the_injected_now(tmp_path, monkeypatch):
+    module = _module()
+    _patched(monkeypatch, module)
+    # 2026-12-22 01:30 UTC is still 2026-12-21 evening in New York.
+    utc_night = datetime(2026, 12, 22, 1, 30, tzinfo=ZoneInfo("UTC"))
+    _run(module, tmp_path, cycles=1, now=lambda: utc_night)
+    assert [p.name for p in (tmp_path / "reports").glob("*.md")] == ["2026-12-21-seed1.md"]
+    assert {r.date for r in parse_ledger(tmp_path / "ledger.md")} == {"2026-12-21"}
+
+
+def test_dry_run_trial_counts_skip_no_trade_results(tmp_path, monkeypatch):
+    module = _module()
+    calls = _patched(monkeypatch, module)
+    real = module.run_idea
+
+    def zero_first(spec, bars, **kwargs):
+        result = real(spec, bars, **kwargs)
+        return replace(result, n_trades=0) if len(calls) == 1 else result
+
+    monkeypatch.setattr(module, "run_idea", zero_first)
+    _run(module, tmp_path, dry_run=True, cycles=1, proposals_per_cycle=3)
+    assert [t for _, t in calls] == [125, 125, 126]  # the no-trade idea is not a recorded trial

@@ -28,8 +28,9 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -53,9 +54,18 @@ from hft.ml.universe import UNIVERSE
 LEDGER = ROOT / "docs" / "research" / "idea-ledger.md"
 REPORTS = ROOT / "docs" / "research" / "loop-reports"
 TOP_N = 5
+MARKET_TZ = ZoneInfo("America/New_York")  # the repo's date convention for ledger rows
 NOT_FUNDING = (
     "A pass in this table is a research result, not funding; capital allocation is decided "
     "by the portfolio allocator from out-of-sample evidence."
+)
+BETA_CAVEAT = (
+    "A pass is the absolute rule on the 2016-2022 development sample; a pass with "
+    "non-positive excess over equal-weight holding is market beta, not an edge."
+)
+DUPLICATE_NOTE = (
+    "Near-duplicate rows are expected: regime-wrapped variants that share an inner signal "
+    "often share statistics, so the rows are fewer independent trials than their count."
 )
 
 
@@ -100,22 +110,73 @@ def _ledger_row(result: IdeaResult, date: str) -> LedgerRow:
         net_bp_3x=result.net_bp_3x,
         dsr=result.deflated_sharpe,
         verdict="pass" if result.passed else "fail",
+        excess_bp=result.excess_bp,
     )
 
 
-def _top(rows: list[LedgerRow]) -> list[LedgerRow]:
-    """The best development rule rows by lower confidence end (sleeve rows use other units)."""
+def shown_verdict(verdict: str, excess_bp: float) -> str:
+    """The verdict as the report shows it: a pass with excess <= 0 is flagged beta only.
+
+    The ledger keeps the harness verdict; only the report adds the flag.
+    """
+    if verdict == "pass" and excess_bp <= 0:
+        return "pass (beta only)"
+    return verdict
+
+
+def _top(rows: list[LedgerRow], by: str = "ci_low_bp") -> list[LedgerRow]:
+    """The best development rule rows by `ci_low_bp` or `excess_bp` (sleeve rows use other
+    units); rows whose ranking value is not a number are left out."""
     rule = [
         r
         for r in rows
-        if r.split == "development" and r.signal in SPACES and math.isfinite(r.ci_low_bp)
+        if r.split == "development" and r.signal in SPACES and math.isfinite(getattr(r, by))
     ]
-    return sorted(rule, key=lambda r: -r.ci_low_bp)[:TOP_N]
+    return sorted(rule, key=lambda r: -getattr(r, by))[:TOP_N]
 
 
 def _table(header: list[str], body: list[list[str]]) -> list[str]:
     lines = ["| " + " | ".join(header) + " |", "| " + " | ".join("---" for _ in header) + " |"]
     return lines + ["| " + " | ".join(c.replace("|", "\\|") for c in row) + " |" for row in body]
+
+
+EXCESS_HEADER = "excess bp (vs equal weight)"
+
+
+def _top_table(top: list[LedgerRow]) -> list[str]:
+    """A table of ledger rows (statistics from the ledger), or a note when there are none."""
+    if not top:
+        return ["The ledger has no development rows."]
+    header = [
+        "idea",
+        "signal",
+        "params",
+        "hold (sessions)",
+        "n",
+        "net bp/trade",
+        "CI low bp",
+        "3x net bp",
+        EXCESS_HEADER,
+        "DSR",
+        "verdict",
+    ]
+    body = [
+        [
+            r.idea,
+            r.signal,
+            params_cell(r.params),
+            str(r.hold),
+            str(r.n),
+            f"{r.net_bp:+.1f}",
+            f"{r.ci_low_bp:+.1f}",
+            f"{r.net_bp_3x:+.1f}",
+            f"{r.excess_bp:+.1f}",
+            f"{r.dsr:.2f}",
+            shown_verdict(r.verdict, r.excess_bp),
+        ]
+        for r in top
+    ]
+    return _table(header, body)
 
 
 def build_report(
@@ -164,8 +225,9 @@ def build_report(
             f"{r.net_bp:+.1f}",
             f"{r.ci_low_bp:+.1f} to {r.ci_high_bp:+.1f}",
             f"{r.net_bp_3x:+.1f}",
+            f"{r.excess_bp:+.1f}",
             f"{r.deflated_sharpe:.2f}",
-            "pass" if r.passed else "fail",
+            shown_verdict("pass" if r.passed else "fail", r.excess_bp),
         ]
         for r in summary.results
     ]
@@ -178,40 +240,16 @@ def build_report(
         "net bp/trade",
         f"{LEVEL}% CI bp",
         "3x net bp",
+        EXCESS_HEADER,
         "DSR",
         "verdict",
     ]
     out += _table(header, body) if body else ["No idea ran."]
+    out += ["", BETA_CAVEAT, "", DUPLICATE_NOTE]
     out += ["", "## Ledger top 5 by lower confidence end (development)", ""]
-    top = [
-        [
-            r.idea,
-            r.signal,
-            params_cell(r.params),
-            str(r.hold),
-            str(r.n),
-            f"{r.net_bp:+.1f}",
-            f"{r.ci_low_bp:+.1f}",
-            f"{r.net_bp_3x:+.1f}",
-            f"{r.dsr:.2f}",
-            r.verdict,
-        ]
-        for r in _top(rows)
-    ]
-    top_header = [
-        "idea",
-        "signal",
-        "params",
-        "hold (sessions)",
-        "n",
-        "net bp/trade",
-        "CI low bp",
-        "3x net bp",
-        "DSR",
-        "verdict",
-    ]
-    out += (_table(top_header, top) if top else ["The ledger has no development rows."]) + [""]
-    out += [NOT_FUNDING, "", "## Suggested next families", ""]
+    out += _top_table(_top(rows)) + ["", NOT_FUNDING]
+    out += ["", "## Ledger top 5 by excess over equal-weight holding (development)", ""]
+    out += _top_table(_top(rows, "excess_bp")) + ["", "## Suggested next families", ""]
     counts = Counter(r.signal for r in rows)
     families = sorted((f for f in SPACES if f not in NOT_PROPOSED), key=lambda f: (counts[f], f))
     out += [f"- {family}: {counts[family]} ledger rows" for family in families]
@@ -238,23 +276,26 @@ def run_loop(
     reports_dir: Path,
     dry_run: bool,
     clock: Callable[[], float] = time.monotonic,
+    now: Callable[[], datetime] = lambda: datetime.now(MARKET_TZ),
     log: Callable[[str], None] = print,
 ) -> LoopSummary:
     """Run up to `cycles` cycles of `proposals_per_cycle` ideas within `budget_seconds`.
 
     Cycle k proposes with seed `seed + k`. Each result is appended to `ledger` at once
     (not in a dry run, which also writes no report file and prints the report instead).
+    The report file name and the ledger row dates use the `now()` date in New York time.
     A result with no trades is a data or parameter mistake, not evidence, so it is not
     recorded and is not proposed again this session.
     """
     started = clock()
-    date = datetime.now(UTC).date().isoformat()
+    date = now().astimezone(MARKET_TZ).date().isoformat()
     symbols = universe_symbols()
     bars = load_bars(root, symbols, "development")
     half_spreads = universe_half_spreads(list(bars.symbols))
     rows = parse_ledger(ledger)  # in memory too, so a dry run does not repeat proposals
     skipped: set[str] = set()
     results: list[IdeaResult] = []
+    recorded = 0  # results that are (or in a dry run would be) ledger rows
     trial_counts: list[int] = []
     stopped_by = "cycles"
     cycles_run = 0
@@ -274,7 +315,7 @@ def run_loop(
                 stopped_by = "budget"
                 break
             # The file grows as the loop appends; a dry run counts its own results instead.
-            trials = ledger_trials(ledger) + (len(results) if dry_run else 0) + 1
+            trials = ledger_trials(ledger) + (recorded if dry_run else 0) + 1
             idea_started = clock()
             result = run_idea(spec, bars, half_spreads=half_spreads, trials=trials)
             log(
@@ -289,6 +330,7 @@ def run_loop(
                 log(f"  no trades: not recorded ({spec.name})")
                 continue
             rows.append(_ledger_row(result, date))
+            recorded += 1
             if not dry_run:
                 append_ledger_row(ledger, result_row(result, date))
         if stopped_by == "budget":
