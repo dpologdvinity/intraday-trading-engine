@@ -101,6 +101,9 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-21 | CAT, CMI, NFLX | CMI | 436.79 | 439.85 | +6.92 | +70 |
 | 2026-12-21 | CAT, CMI, NFLX | NFLX | 61.47 | 63.09 | +1.62 | +264 |
 | 2026-12-22 | none | - | | | | |
+| 2026-12-23 | NBIS, MS, DIS | DIS | 134.46 | 134.72 | +1.91 | +19 |
+| 2026-12-23 | NBIS, MS, DIS | MS | 167.27 | 167.34 | +0.42 | +4 |
+| 2026-12-23 | NBIS, MS, DIS | NBIS | 91.54 | 95.39 | +42.11 | +421 |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
@@ -120,5 +123,6 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-17 | +46.29 | +2.32% | +99.42 |
 | 2026-12-18 | +22.12 | +0.74% | +121.54 |
 | 2026-12-21 | +13.04 | +0.64% | +134.58 |
+| 2026-12-23 | +44.44 | +1.49% | +179.02 |
 
-Total +134.58 over 54 trades on 16 sessions.
+Total +179.02 over 57 trades on 17 sessions.
