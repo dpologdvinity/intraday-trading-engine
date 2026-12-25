@@ -166,6 +166,7 @@ def handle_trade(args):
         return _run_overnight(
             args, name, budgets, strategy, identity, client, calendar, portfolio=portfolio
         )
+    budgets = _symbol_budgets(budgets)  # only scheduled strategies have sleeve books
     config = TradeConfig(
         name,
         tuple(budgets),
@@ -195,6 +196,13 @@ def handle_trade(args):
         return asyncio.run(_run_until_signal(runner))
     finally:
         broker.close()
+
+
+def _symbol_budgets(budgets) -> dict[str, Decimal]:
+    """The budgets of a bar-strategy run, keyed by symbol (never `(sleeve, symbol)`)."""
+    if not all(isinstance(key, str) for key in budgets):
+        raise ValueError("a bar strategy trades symbols, not sleeve books")
+    return {key: budget for key, budget in budgets.items() if isinstance(key, str)}
 
 
 def _portfolio_budgets(args, strategy):
@@ -298,6 +306,9 @@ def _run_overnight(args, name, budgets, strategy, identity, client, calendar, po
         )
         if strategy.name == "portfolio":
             from .portfolio_runner import PortfolioRunner
+
+            if portfolio is None:
+                raise ValueError("a portfolio strategy needs its loaded config")
 
             runner = PortfolioRunner(
                 config,
