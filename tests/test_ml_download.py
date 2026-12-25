@@ -308,3 +308,22 @@ def test_a_second_refresher_waits_for_the_refresh_lock(tmp_path):
     for thread in threads:
         thread.join(timeout=5)
     assert order == ["first done", "second in"]
+
+
+def test_a_refresher_gives_up_on_a_busy_lock_after_its_bound(tmp_path):
+    from hft.ml.download import refresh_lock
+
+    now = [0.0]
+    with refresh_lock(tmp_path) as first:
+        assert first
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            now[0] += seconds
+
+        with refresh_lock(tmp_path, 5.0, clock=lambda: now[0], sleep=sleep) as second:
+            assert second is False
+        assert sum(waits) == 5.0  # waited the whole bound, then gave up
+    with refresh_lock(tmp_path, 0.0) as again:
+        assert again  # released: the next refresher gets it at once

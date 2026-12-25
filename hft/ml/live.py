@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from .datasets import write_data_manifest
-from .download import download_bars, refresh_lock, update_calendar
+from .download import REFRESH_LOCK_TIMEOUT, download_bars, refresh_lock, update_calendar
 from .features import daily_frame
 from .news import download_news, read_news
 from .news_features import news_features
@@ -37,11 +37,19 @@ class NewsPicker:
             self.config["symbols"] or [s.ticker for s in UNIVERSE if s.ticker not in trade_only]
         )
 
-    def refresh(self, today: date, calendar, client=None):
+    def refresh(self, today: date, calendar, client=None, *, lock_timeout=REFRESH_LOCK_TIMEOUT):
         """Bring bars (through yesterday), news (through now) and the calendar up to date.
 
-        Holds `refresh_lock`, since the portfolio runner refreshes the same files."""
-        with refresh_lock(self.root):
+        Holds `refresh_lock`, since the portfolio runner refreshes the same files. When the
+        lock stays busy for `lock_timeout` seconds, one warning is printed and the refresh
+        is skipped: the picks use the data already on disk instead of missing the open."""
+        with refresh_lock(self.root, lock_timeout) as locked:
+            if not locked:
+                print(
+                    f"warning: refresh lock busy for {lock_timeout:.0f} s; using the data on disk",
+                    flush=True,
+                )
+                return
             self._refresh(today, calendar, client)
 
     def _refresh(self, today: date, calendar, client=None):

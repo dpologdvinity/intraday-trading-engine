@@ -25,6 +25,7 @@ import numpy as np
 
 from ..ideas.signals import Bars
 from ..ml.download import (
+    REFRESH_LOCK_TIMEOUT,
     _refresh_manifest,
     download_bars,
     download_raw_daily,
@@ -114,19 +115,25 @@ def refresh_daily(
     end: date,
     client: Any = None,
     log: Callable[..., Any] = print,
+    lock_timeout: float = REFRESH_LOCK_TIMEOUT,
 ) -> None:
     """Download `1Day` and `1DayRaw` through `end` for `symbols` plus SPY and QQQ.
 
     Uses `hft.ml.download` (`download_bars`, `download_raw_daily`), so completed years
     are skipped, the last stored year is refetched and a re-adjusted history (split or
     dividend) is fetched again in full. Rewrites the manifest once at the end when one
-    exists. Never touches `1Min`. Holds `hft.ml.download.refresh_lock` throughout.
+    exists. Never touches `1Min`. Holds `hft.ml.download.refresh_lock` throughout; when
+    another refresh holds it longer than `lock_timeout` seconds, one warning is logged and
+    the refresh is skipped, so the runner trades on the data already on disk.
     """
     root = Path(root)
     wanted = sorted({*symbols, *BENCHMARKS})
     starts = {s.ticker: s.first_date for s in UNIVERSE}
     # Other bots refresh the same files at the same time (`refresh_lock`): one at a time.
-    with refresh_lock(root):
+    with refresh_lock(root, lock_timeout) as locked:
+        if not locked:
+            log(f"warning: refresh lock busy for {lock_timeout:.0f} s; using the data on disk")
+            return
         for symbol in wanted:
             # An empty window list is enough: only minute bars are cut at session closes.
             download_bars(

@@ -131,21 +131,43 @@ def temporary_path(path: Path) -> Path:
 REFRESH_LOCK = ".refresh.lock"
 
 
+REFRESH_LOCK_TIMEOUT = 600.0  # seconds a morning refresh waits for another one
+
+
 @contextmanager
-def refresh_lock(root: Path) -> Iterator[None]:
-    """Hold an exclusive `fcntl.flock` on `<root>/.refresh.lock` (blocking).
+def refresh_lock(
+    root: Path,
+    timeout: float = REFRESH_LOCK_TIMEOUT,
+    *,
+    poll: float = 1.0,
+    clock: Callable[[], float] = time_module.monotonic,
+    sleep: Callable[[float], Any] = time_module.sleep,
+) -> Iterator[bool]:
+    """Try an exclusive `fcntl.flock` on `<root>/.refresh.lock` for at most `timeout` s.
 
     The morning refreshes of several bots (the portfolio runner's
     `hft.portfolio.live_bars.refresh_daily` and `hft.ml.live.NewsPicker.refresh`) download
-    into the same `data/ml` files; under this lock they run one after the other. The
-    lock is released when the holder exits or dies.
+    into the same `data/ml` files; under this lock they run one after the other. Yields
+    True while holding the lock, or False when the wait ran out (a degraded data API can
+    hold it for minutes): the caller then skips its refresh and uses the data on disk
+    rather than blocking its trading loop. The lock is released when the holder exits or
+    dies.
     """
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     with open(root / REFRESH_LOCK, "a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        deadline = clock() + timeout
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if clock() >= deadline:
+                    yield False
+                    return
+                sleep(poll)
         try:
-            yield
+            yield True
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
 

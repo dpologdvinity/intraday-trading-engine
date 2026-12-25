@@ -191,3 +191,32 @@ def test_news_picker_refresh_holds_the_shared_refresh_lock(tmp_path, monkeypatch
     picker.config = {"daily": {"news": False}}
     picker.refresh(date(2024, 1, 5), [])
     assert held == [True, True, True, True]  # calendar, AAA, SPY, QQQ
+
+
+def test_refreshers_skip_the_refresh_when_the_lock_stays_busy(tmp_path, monkeypatch, capsys):
+    """A refresh stuck on a degraded API must not block the other bot's trading loop."""
+    from hft.ml import live
+    from hft.portfolio import live_bars
+
+    calls = []
+    for module, name in [
+        (live_bars, "download_bars"),
+        (live_bars, "download_raw_daily"),
+        (live_bars, "_refresh_manifest"),
+        (live, "download_bars"),
+        (live, "update_calendar"),
+    ]:
+        monkeypatch.setattr(module, name, lambda *a, _n=name, **k: calls.append(_n))
+    import fcntl
+
+    logged = []
+    with open(tmp_path / ".refresh.lock", "a") as holder:  # another refresh holds the lock
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        refresh_daily(tmp_path, ["AAA"], end=date(2024, 1, 4), log=logged.append, lock_timeout=0.2)
+        picker = object.__new__(live.NewsPicker)
+        picker.root, picker.symbols = tmp_path, ("AAA",)
+        picker.config = {"daily": {"news": False}}
+        picker.refresh(date(2024, 1, 5), [], lock_timeout=0.2)
+    assert calls == []  # nothing downloaded: both use the data on disk
+    assert len(logged) == 1 and "refresh lock busy" in logged[0]
+    assert capsys.readouterr().out.count("refresh lock busy") == 1
