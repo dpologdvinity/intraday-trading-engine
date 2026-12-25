@@ -282,7 +282,8 @@ out-of-sample returns to the portfolio dry run as a sleeve; that diagnostic is w
 its own [results document](docs/portfolio-backtest-series-results.md) and also fails
 (+1.4% total at 1x costs over 2021-2022).
 
-A pre-registered grid of GRU and CNN nets on 120-minute bar windows (8 variants, Kaggle T4) is specified but not yet run ([results page](docs/minute-sequence-results.md)).
+A pre-registered grid of GRU and CNN nets on 120-minute bar windows (8 variants, Kaggle T4)
+is specified but not yet run ([results page](docs/minute-sequence-results.md)).
 
 ```bash
 .venv/bin/python scripts/sleeve_search.py --root data/ml --out artifacts/sleeves --threads 4
