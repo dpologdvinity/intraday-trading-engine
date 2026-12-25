@@ -9,6 +9,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from hft.ideas.harness import ledger_trials
 from hft.ml import seq_train
 from hft.ml.seq_data import LOOKBACK, SymbolMinutes, decision_minutes
 from hft.ml.seq_train import (
@@ -167,6 +168,7 @@ def _fake_data(monkeypatch):
 
 def test_run_variant_writes_sleeve_layout_and_summarize_scores_dsr_and_pbo(tmp_path, monkeypatch):
     data = _fake_data(monkeypatch)
+    data[0] = replace(data[0], factor_fallbacks=3)
     specs = [replace(SeqSpec("gru", 15, k), **TINY) for k in (1.0, 2.0)]
     for spec in specs:
         summary = run_variant(
@@ -188,6 +190,8 @@ def test_run_variant_writes_sleeve_layout_and_summarize_scores_dsr_and_pbo(tmp_p
             "summary.json",
         ):
             assert (folder / name).exists(), name
+        config = json.loads((folder / "config.json").read_text())
+        assert config["factor_fallback_sessions"] == 3
         daily = np.load(folder / "oos-daily.npy")
         days = np.load(folder / "oos-dates.npy")
         assert daily.dtype == np.float64 and days.dtype == np.dtype("U10")
@@ -330,3 +334,39 @@ def test_random_matched_draws_the_same_non_overlapping_trade_count():
     )
     assert count == 2  # two 60-minute trades always fit without overlap
     assert daily[0] == pytest.approx(2 * (60 - 2.0) / 1e4, rel=1e-3)
+
+
+def _ledger(path, ideas):
+    rows = "".join(f"| 2026-12-2{i % 9} | {idea} | x |\n" for i, idea in enumerate(ideas))
+    path.write_text("| date | idea | signal |\n| --- | --- | --- |\n" + rows)
+    return path
+
+
+def test_summary_trials_floor_ignores_explicit_lower_trials_and_own_rows(tmp_path):
+    missing = tmp_path / "none.md"
+    floor = seq_train.TRIALS_PRIOR + len(seq_train.GRID)
+    assert seq_train.summary_trials(missing, 10) == max(floor, ledger_trials(missing) + 8)
+    others = [f"idea {i}" for i in range(400)]
+    plain = _ledger(tmp_path / "a.md", others)
+    expected = ledger_trials(plain) + 8
+    assert seq_train.summary_trials(plain, 300) == expected > 300  # --trials 300 cannot lower it
+    recorded = _ledger(tmp_path / "b.md", others + [f"seq v{i} seq-gru-h15" for i in range(8)])
+    assert seq_train.summary_trials(recorded) == expected  # re-summarising does not double count
+    assert seq_train.summary_trials(plain, expected + 5) == expected + 5
+
+
+def test_summarize_cli_prints_exactly_the_summary_file(tmp_path, monkeypatch, capsys):
+    data = _fake_data(monkeypatch)
+    monkeypatch.setattr(seq_train, "load_universe", lambda root, symbols: data[: len(symbols)])
+    monkeypatch.setattr(seq_train, "SMOKE_LOOKBACK", 16)
+    monkeypatch.setattr(seq_train, "SMOKE_FOLDS", (2022,))
+    out = tmp_path / "out"
+    seq_train.main(["--root", str(tmp_path), "--out", str(out), "--smoke", "--variants", "0"])
+    capsys.readouterr()
+    ledger = tmp_path / "ledger.md"
+    seq_train.main(["--out", str(out), "--summarize", "--smoke", "--expected", "1", "--record",
+                    str(ledger)])  # fmt: skip
+    printed = capsys.readouterr().out
+    assert printed == (out / "summary.json").read_text()
+    result = json.loads(printed)
+    assert result["variants"] and result["trials"] == seq_train.summary_trials(ledger)

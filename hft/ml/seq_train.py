@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
@@ -234,20 +235,23 @@ def fit_fold(
                 break
     if best_state is not None:
         model.load_state_dict(best_state)
-    model.lookback = spec.lookback  # read by `predict_session`
     return model.eval()
 
 
-def predict_session(model: nn.Module, sm: SymbolMinutes, row: int, horizon: int, *, device):
-    """Predicted net bp at each of the session's decision minutes.
-
-    The window length is the model's `lookback` attribute (set by `fit_fold`), else
-    `LOOKBACK`.
-    """
+def predict_session(
+    model: nn.Module,
+    sm: SymbolMinutes,
+    row: int,
+    horizon: int,
+    *,
+    device,
+    lookback: int = LOOKBACK,
+):
+    """Predicted net bp at each of the session's decision minutes (`lookback`-minute windows,
+    the spec's value for the model)."""
     minutes = decision_minutes(int(sm.last_minute[row]), horizon)
     if not len(minutes):
         return np.empty(0)
-    lookback = getattr(model, "lookback", LOOKBACK)
     x = scaled_windows(sm.channels, np.full(len(minutes), row), minutes, lookback)
     with torch.no_grad():
         return model(torch.from_numpy(x).to(device)).float().cpu().numpy().astype(np.float64)
@@ -431,7 +435,6 @@ def _fold_model(spec, data, year, sessions, out, device, per_session, log=print)
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(model.state_dict(), path)
         _write_json(sidecar, fingerprint)
-    model.lookback = spec.lookback
     cuda = str(device).startswith("cuda")
     info = {
         "torch_version": torch.__version__,
@@ -477,6 +480,7 @@ def run_variant(
             "per_session": per_session,
             "symbols": [sm.symbol for sm in data],
             "trials": trials,
+            "factor_fallback_sessions": sum(sm.factor_fallbacks for sm in data),
         },
     )
     sessions = all_sessions(data)
@@ -487,9 +491,11 @@ def run_variant(
         wanted = set(validate.tolist())
         one, three, stats = {}, {}, {"skipped_no_exit": 0}
         for sm in data:
-            for row in np.flatnonzero([d in wanted for d in sm.dates.tolist()]):
+            for row in np.flatnonzero([d in wanted for d in sm.dates.tolist()]).tolist():
                 minutes = decision_minutes(int(sm.last_minute[row]), spec.horizon)
-                preds = predict_session(model, sm, int(row), spec.horizon, device=device)
+                preds = predict_session(
+                    model, sm, row, spec.horizon, device=device, lookback=spec.lookback
+                )
                 key = (sm.symbol, str(sm.dates[row]))
                 one[key] = simulate_session(
                     preds, minutes, sm, row, spec.horizon, spec.gate, stats=stats
@@ -658,13 +664,37 @@ def ledger_row(summary: dict, trials: int, day: date) -> str:
 # CLI ------------------------------------------------------------------------------------
 
 
+def _is_seq_row(line: str) -> bool:
+    """True for a dated ledger row whose idea cell starts with `seq ` (this grid's rows)."""
+    cells = [c.strip() for c in line.split("|")]
+    return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", cells[1])) and cells[2].startswith("seq ")
+
+
+def summary_trials(ledger: Path, requested: int | None = None) -> int:
+    """Trial count for `--summarize`: never below `TRIALS_PRIOR + len(GRID)` (300) or the
+    ledger's trials plus the grid, whatever `requested` says.
+
+    Ledger rows of this grid (idea cell starting with `seq `) are excluded, so re-summarising
+    after `--record` does not count the grid twice.
+    """
+    own = 0
+    if ledger.exists():
+        own = sum(
+            1
+            for line in ledger.read_text().splitlines()
+            if line.startswith("|") and line.count("|") > 2 and _is_seq_row(line)
+        )
+    floor = ledger_trials(ledger) - own + len(GRID)
+    return max(requested or 0, TRIALS_PRIOR + len(GRID), floor)
+
+
 def load_universe(root: Path, symbols: Sequence[str]) -> list[SymbolMinutes]:
     """Development minute data (through 2022) for `symbols`."""
     return [load_symbol_minutes(root, s, last_year=2022) for s in symbols]
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     parser.add_argument("--root", type=Path, default=Path("data/ml"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--variants", type=int, nargs="*", help="GRID indices (default all)")
@@ -678,7 +708,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if args.summarize:
         ledger = args.record or LEDGER
-        trials = args.trials or max(TRIALS_PRIOR + len(GRID), ledger_trials(ledger) + len(GRID))
+        trials = summary_trials(ledger, args.trials)
         grid = [smoke_spec(s) for s in GRID] if args.smoke else GRID
         result = summarize(args.out, trials=trials, expected=args.expected, grid=grid)
         if args.record:
@@ -689,7 +719,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 append_ledger_row(
                     args.record, ledger_row(summary, trials, datetime.now(EASTERN).date())
                 )
-        print(json.dumps({k: v for k, v in result.items() if k != "variants"}, indent=2))
+        print(json.dumps(result, indent=2, sort_keys=True))  # exactly out/summary.json
         return
 
     indices = args.variants if args.variants else range(len(GRID))

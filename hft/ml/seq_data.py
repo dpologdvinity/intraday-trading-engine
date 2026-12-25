@@ -17,7 +17,7 @@ from .download import load_calendar
 from .features import MINUTES, minute_store
 from .fills import SLIPPAGE_BPS, half_spread_bps
 from .folds import HOLDOUT_START
-from .prices import minute_session_factors
+from .prices import minute_factor_fallbacks, minute_session_factors
 from .sleeve_search import universe_half_spreads
 
 DECISION_STEP = 5  # minutes between decisions (matches rl_env.STEP_MINUTES)
@@ -34,7 +34,9 @@ class SymbolMinutes:
 
     `open` is NaN where no bar printed; `channels` are the causal per-minute features
     (NaN possible); `last_minute` is the last minute a position may be held;
-    `rt_cost_bp` is the round-trip cost in bp, one value per session.
+    `rt_cost_bp` is the round-trip cost in bp, one value per session;
+    `factor_fallbacks` counts traded sessions without a `1DayRaw` factor (their cost uses
+    an earlier session's factor or the minute price).
     """
 
     symbol: str
@@ -43,6 +45,7 @@ class SymbolMinutes:
     channels: np.ndarray  # (n, 390, 5) float32
     last_minute: np.ndarray  # (n,) int
     rt_cost_bp: np.ndarray  # (n,) float32
+    factor_fallbacks: int = 0
 
 
 def load_symbol_minutes(root, symbol: str, *, last_year: int = 2022) -> SymbolMinutes:
@@ -66,6 +69,7 @@ def load_symbol_minutes(root, symbol: str, *, last_year: int = 2022) -> SymbolMi
     if reserved & set(dates.tolist()):
         raise ValueError(f"{symbol}: reserved final-test sessions in the loaded range")
     factors = minute_session_factors(root, symbol, minute, until_year=last_year, log=None)
+    fallbacks = minute_factor_fallbacks(root, symbol, minute, until_year=last_year)
     finite = np.isfinite(minute.open)
     first = np.where(
         finite.any(axis=1), minute.open[np.arange(len(dates)), finite.argmax(axis=1)], np.nan
@@ -88,6 +92,7 @@ def load_symbol_minutes(root, symbol: str, *, last_year: int = 2022) -> SymbolMi
         minute.channels.astype(np.float32),
         np.asarray(minute.last_minute, dtype=np.int64),
         cost,
+        fallbacks,
     )
 
 

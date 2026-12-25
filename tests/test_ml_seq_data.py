@@ -81,6 +81,7 @@ def test_load_symbol_minutes_refuses_holdout_and_reserved_sessions(tmp_path, mon
     traded = 50.0  # no 1DayRaw: factor 1.0
     expected = 2 * (half_spread_bps(universe_half_spreads([symbol])[0], traded) + SLIPPAGE_BPS)
     assert sm.rt_cost_bp[0] == pytest.approx(expected, rel=1e-5)
+    assert sm.factor_fallbacks == 1  # the one traded session has no 1DayRaw factor
 
     # Raising last_year past the holdout start must refuse before opening any file.
     monkeypatch.setattr(seq_data, "minute_store", lambda *a, **k: pytest.fail("opened"))
@@ -127,6 +128,16 @@ def test_gather_windows_zero_pads_and_never_crosses_sessions():
     assert (x[1, :5] == 0).all()  # never the previous session's bars
     assert x[1, 8, 2] == 0 and not np.isnan(x).any()  # NaN replaced by zero
     assert (x[2] == 3).all()  # full window inside session 2
+
+
+def test_gather_windows_right_edge_is_the_decision_minute():
+    channels = np.tile(np.arange(MINUTES, dtype=np.float32)[None, :, None], (2, 1, 5))
+    minutes = np.array([4, 200])
+    x = gather_windows(channels, np.array([0, 1]), minutes, lookback=10)
+    for i, m in enumerate(minutes):
+        assert (x[i, -1] == m).all()  # last step is minute m itself
+        assert x[i].max() <= m  # nothing after the decision minute
+    assert x[1, 0, 0] == 191  # first step is m - lookback + 1
 
 
 def test_sample_training_points_drops_nan_targets_and_respects_per_session():
