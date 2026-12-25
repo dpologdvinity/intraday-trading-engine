@@ -48,7 +48,9 @@ keeps its weight in cash, a buy cancelled at the end of the window is not retrie
 the next decision. A buy larger than the book's cash is capped and logged. In the same resizing sessions, a held name worth less than
 `1 - TRIM_BAND` times its target gets one top-up buy for the shortfall (step `"topup"`,
 priced and capped like an entry, attempted once per session, never after a trim of that
-name in the session). Top-ups are entries: the 2% halt and a multi-day halt block them, and
+name in the session). A top-up missed in its resizing session (crash, halt, no fresh quote)
+is not carried into later sessions like entries are; it waits for the next resizing session,
+which recurs weekly, so the failure mode is idle cash. Top-ups are entries: the 2% halt and a multi-day halt block them, and
 shadow sleeves send none. The edge gate is not applied to them, since it filters new names
 and the decision already keeps the held one. Only top-ups may buy into a long book
 (`OvernightBook.submit_order(add=True)`); the legacy bots never pass it. The backtester
@@ -651,7 +653,8 @@ class PortfolioRunner(OvernightRunner):
             book = self._book(key)
             order = book.pending
             if order and order.intent.side == "buy" and not order.cancel_requested:
-                self._note("entry not filled in the trade window; cancelled", [key])
+                step = "top-up" if book.account.position > 0 else "entry"  # long: a top-up
+                self._note(f"{step} not filled in the trade window; cancelled", [key])
                 book.cancel()
 
     # Account guard ----------------------------------------------------------
@@ -1155,7 +1158,10 @@ class PortfolioRunner(OvernightRunner):
 
         Called only with `entries` allowed (no 2% halt, no multi-day halt): a top-up spends
         cash like an entry. The edge gate is not applied again: it filters NEW names, and a
-        held name is already kept by the decision. Sized and priced like an entry.
+        held name is already kept by the decision. Sized and priced like an entry. A top-up
+        missed in its resizing session (crash, halt, no fresh quote) is not carried into later
+        sessions like entries are: it waits for the next resizing session, which recurs
+        weekly, so the failure mode is idle cash.
         """
         sid = window.session_id
         symbol = key[1]
@@ -1168,6 +1174,8 @@ class PortfolioRunner(OvernightRunner):
         if self.clock() < self.retry_after.get(step_key, 0):
             return
         price = self._fresh_price(symbol, now)
+        if price is None and self._fetch([symbol]):
+            price = self._fresh_price(symbol, now)
         if price is None:
             self.retry_after[step_key] = self.clock() + PRICE_RETRY_NS
             return
