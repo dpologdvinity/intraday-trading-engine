@@ -213,12 +213,56 @@ def _portfolio_budgets(args, strategy):
     return budgets, portfolio
 
 
+def _saved_run_kinds(state_dir: Path, log_dir: Path) -> set[bool]:
+    """Whether the run directory's saved states and journals belong to shadow runs.
+
+    A shadow state is saved with `mode` "shadow" (`ShadowBroker.save`), a real one with the
+    broker mode; a journal's first row is its `start` row, whose metadata records
+    `shadow_only`. Unreadable files are skipped: they say nothing about the run's kind.
+    """
+    kinds: set[bool] = set()
+    for path in sorted(Path(state_dir).glob("*.json")):
+        try:
+            state = json.loads(path.read_text())["state"]
+            kinds.add(state["mode"] == "shadow")
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    for path in sorted(Path(log_dir).rglob("*.jsonl")):
+        try:
+            with open(path) as f:
+                first = json.loads(f.readline())
+        except (OSError, ValueError):
+            continue
+        if isinstance(first, dict) and first.get("event") == "start":
+            kinds.add(bool((first.get("metadata") or {}).get("shadow_only", False)))
+    return kinds
+
+
+def check_run_kind(state_dir: Path, log_dir: Path, *, shadow_only: bool) -> None:
+    """Refuse to mix a shadow-only run and a real run under one run name.
+
+    They would share journals and state: shadow rows would read as paper evidence of a
+    traded run, or a real run would restore a shadow run's decisions as if it held them.
+    """
+    kinds = _saved_run_kinds(state_dir, log_dir)
+    if shadow_only and False in kinds:
+        raise ValueError(
+            "this run name holds a real (non-shadow) run; choose another --name for --shadow-only"
+        )
+    if not shadow_only and True in kinds:
+        raise ValueError(
+            "this run name holds a shadow-only run; choose another --name for a real start"
+        )
+
+
 def _run_overnight(args, name, budgets, strategy, identity, client, calendar, portfolio=None):
     from .broker import PortfolioBroker
     from .overnight import OvernightBook, OvernightConfig, OvernightRunner
 
     state_dir, log_dir = run_paths(name)
     shadow_only = portfolio is not None and getattr(args, "shadow_only", False)
+    if portfolio is not None:
+        check_run_kind(state_dir, log_dir, shadow_only=shadow_only)
     if shadow_only:
         from .portfolio_runner import ShadowBroker
 

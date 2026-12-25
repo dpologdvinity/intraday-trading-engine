@@ -285,8 +285,9 @@ runner refuses to start beside foreign positions. A changed config needs a new r
 
 ```bash
 # Shadow only: no orders, no account lock, no reconciliation; journals and allocator rows are written
-python -m hft trade --paper --strategy portfolio:configs/portfolio-paper.toml --name portfolio --shadow-only
-# Real paper orders (only after the shadow session is clean and the owner approves)
+python -m hft trade --paper --strategy portfolio:configs/portfolio-paper.toml --name portfolio-shadow --shadow-only
+# Real paper orders (only after the shadow session is clean and the owner approves).
+# Shadow and real runs never share a run name: the command refuses to mix them.
 python -m hft trade --paper --strategy portfolio:configs/portfolio-paper.toml --name portfolio
 python -m hft trade --status
 .venv/bin/python scripts/paper_report.py --run portfolio --markdown docs/portfolio-forward.md

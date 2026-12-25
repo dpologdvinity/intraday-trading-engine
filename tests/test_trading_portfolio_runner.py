@@ -573,7 +573,43 @@ def test_shadow_only_flag_sends_nothing(tmp_path, monkeypatch):
     assert allocation["reasons"]["momentum"] == "probation"
     assert allocation["evidence"]["shadow_only"] is True
     assert all(v["position"] == "0" for v in summary.values())
+    # The shadow run's journals and state mark the run name: a real start under it is
+    # refused before any broker is built, so the two never share state or journals.
+    args.shadow_only = False
+    with pytest.raises(ValueError, match="holds a shadow-only run"):
+        command.handle_trade(args)
+    args.shadow_only = True
     # A shadow-only flag on any other strategy is refused.
     args.strategy, args.symbols = "momentum", ["AAPL=100"]
     with pytest.raises(ValueError, match="shadow-only"):
         command.handle_trade(args)
+
+
+def test_run_kind_check_keeps_shadow_and_real_runs_apart(tmp_path):
+    from hft.trading.command import check_run_kind
+
+    state, logs = tmp_path / "state", tmp_path / "logs"
+    # An empty run name takes either kind.
+    check_run_kind(state, logs, shadow_only=True)
+    check_run_kind(state, logs, shadow_only=False)
+    # A real run's saved state (broker mode, not "shadow") refuses a shadow start.
+    real = AccountStateStore("paper-1", "broker-paper", root=state)
+    real.save({"mode": "broker-paper", "identity": "x", "extra": {}, "books": {}})
+    with pytest.raises(ValueError, match="holds a real"):
+        check_run_kind(state, logs, shadow_only=True)
+    check_run_kind(state, logs, shadow_only=False)  # the real run resumes
+    # A shadow run's state refuses a real start, and resumes as shadow.
+    shadow_state = tmp_path / "shadow-state"
+    AccountStateStore("shadow:x", "shadow", root=shadow_state).save(
+        {"mode": "shadow", "identity": "x", "extra": {}, "books": {}}
+    )
+    with pytest.raises(ValueError, match="holds a shadow-only run"):
+        check_run_kind(shadow_state, logs, shadow_only=False)
+    check_run_kind(shadow_state, logs, shadow_only=True)
+    # Journals alone decide too: a start row with shadow_only refuses a real start.
+    (logs / "momentum").mkdir(parents=True)
+    log = EventLog(logs / "momentum" / "AAPL-1.jsonl", clock=lambda: 1)
+    log.write("start", event_ns=1, metadata={"shadow_only": True})
+    with pytest.raises(ValueError, match="holds a shadow-only run"):
+        check_run_kind(tmp_path / "none", logs, shadow_only=False)
+    check_run_kind(tmp_path / "none", logs, shadow_only=True)
