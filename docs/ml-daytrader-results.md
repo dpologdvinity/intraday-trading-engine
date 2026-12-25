@@ -128,3 +128,37 @@ with the same timing, so the agent learned something. But it stays long only abo
 half the time and gives up more of the market's rise than its timing earns back. The
 intraday track learned to stay selective with the plain return reward and churned with
 the differential Sharpe reward, whose per-step signal rewarded frequent small trades.
+
+## Reinforcement learning re-run under traded-price costs (2026-12-25)
+
+The [pre-registered re-run](specs/2026-12-22-rl-rerun-preregistration.md) trains four of
+the sixteen configurations again with the half-cent tick floor taken at the traded price
+instead of the adjusted price (238 trials for the deflated Sharpe: 234 earlier trials
+plus 4). Kaggle kernel `kaitlynbassford/hft-rl-rawfloor` (T4) ran 2026-12-21 to 2026-12-22
+and was collected 2026-12-25 with `scripts/collect_kaggle.sh --trials 238 --expected 4`;
+4 of 4 configurations finished. Same environments, three seeds ensembled, early stopping
+on 2022, scored on 2023-2024. Holding the same symbols: +97.2%, Sharpe 2.04, maximum
+drawdown -14.4%.
+
+| Configuration | Total | Sharpe | Trades | Per trade | 3x costs | Earlier total (adjusted floor) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| B, convolution, rich, differential Sharpe | +51.3% | 1.90 | 3,433 | +81 bp | +42.4% | +51.9% |
+| B, GRU, rich, differential Sharpe | +49.2% | 1.79 | 3,227 | +83 bp | +40.9% | +50.4% |
+| B, convolution, rich, log return | +40.9% | 1.62 | 1,883 | +126 bp | +36.3% | +46.2% |
+| A, convolution, rich, differential Sharpe | -19.3% | -1.69 | 31,168 | -4 bp | -54.5% | -18.4% |
+
+Best (by Sharpe): B, convolution, rich, differential Sharpe: total +51.3%, annualized
+23.1%, Sharpe 1.90, maximum drawdown -9.1% over 502 days. Edge over holding -5.6 bp a day
+(95% interval -13.6 to +2.2). Deflated Sharpe 0.445 over 238 trials (0.531 at the 124
+the kernel used); probability of backtest overfitting 0.291 over the four configurations
+(a smaller pool than the original 16, so a weaker test). It beat the random trades with
+matched timing (+30.3%) and the news model (+47.8%), stayed positive at 3x costs, but
+not holding every session through the environment (+53.5%).
+
+**Decision: fails** the pre-registered bar on four of six checks (interval includes zero,
+below one baseline, deflated Sharpe below 0.95, PBO above 0.2). The traded-price floor
+moved no verdict: totals shifted by about one point or less on the B configurations
+(-5 on log return), and the intraday track still loses. 2023-2024 was already spent by
+the original search, so this is a re-observation, not fresh evidence. Nothing is frozen;
+the test years (2025 onward) stay unseen.
+
