@@ -335,3 +335,19 @@ After the merge, run one full detached shadow session, then the owner decides on
 `--shadow-only`, the account (recommendation: account 2 once the standalone momentum bot has
 liquidated at its next monthly rebalance) and the cron lines
 ([operations](operations.md#portfolio-paper-run)).
+
+## 2026-12-25: bounded RL re-run under traded-price costs, result
+
+**Idea.** Does the best RL configuration change its verdict when the half-cent tick floor
+is priced at the traded price? **Method.** The pre-registered
+[re-run](specs/2026-12-22-rl-rerun-preregistration.md) (four configurations, 3 seeds, 238
+trials) ran on Kaggle kernel `kaitlynbassford/hft-rl-rawfloor` 2026-12-21 to 2026-12-22 and
+was collected today with `scripts/collect_kaggle.sh --trials 238 --expected 4`. 2023 to 2024
+was already spent, so this is a re-observation. **Result.** All 4 finished. Best
+`B-conv-rich-dsr`: +51.3%, Sharpe 1.90, maximum drawdown -9.1% against holding +97.2%,
+Sharpe 2.04, -14.4%; deflated Sharpe 0.445 (238 trials), PBO 0.291; edge over holding
+interval -13.6 to +2.2 bp a day; below the hold-every-session baseline (+53.5%). The earlier
+adjusted-floor result was +51.9%, Sharpe 1.93. `A-conv-rich-dsr` still loses (-19.3%).
+Details in [ML day trader results](ml-daytrader-results.md). **Decision.** Fails
+the pass rule; the cost-floor change did not matter. Nothing frozen; test years unused.
+
