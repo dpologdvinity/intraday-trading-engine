@@ -24,7 +24,13 @@ from typing import Any
 import numpy as np
 
 from ..ideas.signals import Bars
-from ..ml.download import _refresh_manifest, download_bars, download_raw_daily, read_bars
+from ..ml.download import (
+    _refresh_manifest,
+    download_bars,
+    download_raw_daily,
+    read_bars,
+    refresh_lock,
+)
 from ..ml.features import _day
 from ..ml.prices import adjustment_factors
 from ..ml.universe import DATA_START, UNIVERSE
@@ -114,15 +120,17 @@ def refresh_daily(
     Uses `hft.ml.download` (`download_bars`, `download_raw_daily`), so completed years
     are skipped, the last stored year is refetched and a re-adjusted history (split or
     dividend) is fetched again in full. Rewrites the manifest once at the end when one
-    exists. Never touches `1Min`.
+    exists. Never touches `1Min`. Holds `hft.ml.download.refresh_lock` throughout.
     """
     root = Path(root)
     wanted = sorted({*symbols, *BENCHMARKS})
     starts = {s.ticker: s.first_date for s in UNIVERSE}
-    for symbol in wanted:
-        # An empty window list is enough: only minute bars are cut at session closes.
-        download_bars(
-            symbol, "1Day", starts.get(symbol, DATA_START), end, root, client=client, windows=[]
-        )
-    download_raw_daily(root, wanted, client=client, log=partial(log), end=end)
-    _refresh_manifest(root)
+    # Other bots refresh the same files at the same time (`refresh_lock`): one at a time.
+    with refresh_lock(root):
+        for symbol in wanted:
+            # An empty window list is enough: only minute bars are cut at session closes.
+            download_bars(
+                symbol, "1Day", starts.get(symbol, DATA_START), end, root, client=client, windows=[]
+            )
+        download_raw_daily(root, wanted, client=client, log=partial(log), end=end)
+        _refresh_manifest(root)

@@ -15,10 +15,13 @@ never stored.
 """
 
 import argparse
+import fcntl
 import json
+import os
 import sys
 import time as time_module
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
 from pathlib import Path
@@ -116,6 +119,37 @@ def _table(rows, timeframe, windows, reserved):
     return table.filter(pa.array(unique))
 
 
+def temporary_path(path: Path) -> Path:
+    """A temporary file beside `path`, unique to this process (`<file>.<pid>.tmp`).
+
+    Two processes refreshing the same file never write one shared temporary file; each
+    `os.replace`s its own complete copy into place.
+    """
+    return path.with_name(f"{path.name}.{os.getpid()}.tmp")
+
+
+REFRESH_LOCK = ".refresh.lock"
+
+
+@contextmanager
+def refresh_lock(root: Path) -> Iterator[None]:
+    """Hold an exclusive `fcntl.flock` on `<root>/.refresh.lock` (blocking).
+
+    The morning refreshes of several bots (the portfolio runner's
+    `hft.portfolio.live_bars.refresh_daily` and `hft.ml.live.NewsPicker.refresh`) download
+    into the same `data/ml` files; under this lock they run one after the other. The
+    lock is released when the holder exits or dies.
+    """
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    with open(root / REFRESH_LOCK, "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def download_bars(symbol, timeframe, start, end, root, *, client=None, windows=None):
     """Write `root/<timeframe>/<SYMBOL>/<YEAR>.parquet`; returns the year files."""
     if timeframe not in ("1Day", "1Min"):
@@ -139,9 +173,9 @@ def download_bars(symbol, timeframe, start, end, root, *, client=None, windows=N
             continue
         first, last = max(start, date(year, 1, 1)), min(end, date(year, 12, 31))
         rows = _fetch(client, symbol, timeframe, first, last)
-        temporary = path.with_suffix(".parquet.tmp")
+        temporary = temporary_path(path)
         pq.write_table(_table(rows, timeframe, windows, reserved), temporary)
-        temporary.replace(path)
+        os.replace(temporary, path)
         path.with_suffix(".json").write_text(json.dumps({"through": last.isoformat()}) + "\n")
     return paths
 
@@ -198,9 +232,9 @@ def download_raw_daily(
             first, last = max(start, date(year, 1, 1)), min(end, date(year, 12, 31))
             fetch = partial(_fetch, client, symbol, "1Day", first, last, "raw")
             rows = _retry_rate_limits(symbol, fetch, log)
-            temporary = path.with_suffix(".parquet.tmp")
+            temporary = temporary_path(path)
             pq.write_table(_table(rows, "1Day", [], reserved), temporary)
-            temporary.replace(path)
+            os.replace(temporary, path)
             path.with_suffix(".json").write_text(json.dumps({"through": last.isoformat()}) + "\n")
         result[symbol] = sum(pq.read_metadata(p).num_rows for p in paths)
         seconds = time_module.monotonic() - started

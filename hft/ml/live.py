@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from .datasets import write_data_manifest
-from .download import download_bars, update_calendar
+from .download import download_bars, refresh_lock, update_calendar
 from .features import daily_frame
 from .news import download_news, read_news
 from .news_features import news_features
@@ -38,7 +38,13 @@ class NewsPicker:
         )
 
     def refresh(self, today: date, calendar, client=None):
-        """Bring bars (through yesterday), news (through now) and the calendar up to date."""
+        """Bring bars (through yesterday), news (through now) and the calendar up to date.
+
+        Holds `refresh_lock`, since the portfolio runner refreshes the same files."""
+        with refresh_lock(self.root):
+            self._refresh(today, calendar, client)
+
+    def _refresh(self, today: date, calendar, client=None):
         update_calendar(self.root, [w for w in calendar if w.session_id <= today.isoformat()])
         yesterday = date.fromordinal(today.toordinal() - 1)
         for symbol in {*self.symbols, "SPY", "QQQ"}:

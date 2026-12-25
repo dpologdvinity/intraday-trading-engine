@@ -271,3 +271,40 @@ def test_raw_daily_reports_symbols_outside_the_universe(tmp_path, monkeypatch, c
     assert "skipped 2 tickers outside the universe: NOPE, ZZ" in out
     assert (tmp_path / "1DayRaw" / "AAPL" / "2017.parquet").exists()  # the rest still runs
     assert not (tmp_path / "1DayRaw" / "NOPE").exists()
+
+
+def test_temporary_files_are_unique_to_the_process(tmp_path):
+    import os
+
+    from hft.ml.download import temporary_path
+
+    path = tmp_path / "1Day" / "AAPL" / "2024.parquet"
+    assert temporary_path(path) == path.with_name(f"2024.parquet.{os.getpid()}.tmp")
+    assert temporary_path(path).parent == path.parent  # same filesystem: os.replace is atomic
+
+
+def test_a_second_refresher_waits_for_the_refresh_lock(tmp_path):
+    import threading
+    import time
+
+    from hft.ml.download import refresh_lock
+
+    order, first_in = [], threading.Event()
+
+    def first():
+        with refresh_lock(tmp_path):
+            first_in.set()
+            time.sleep(0.3)
+            order.append("first done")
+
+    def second():
+        first_in.wait()
+        with refresh_lock(tmp_path):
+            order.append("second in")
+
+    threads = [threading.Thread(target=first), threading.Thread(target=second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert order == ["first done", "second in"]

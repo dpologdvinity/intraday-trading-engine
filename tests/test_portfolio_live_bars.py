@@ -140,3 +140,54 @@ def test_refresh_daily_downloads_both_series_and_rewrites_manifest(tmp_path):
     assert "1Day/AAA/2024.parquet" in manifest and "1DayRaw/SPY/2024.parquet" in manifest
     bars = load_live_bars(tmp_path, ["AAA", "SPY"], through="2024-01-04")
     assert bars.factors is not None and bars.factors[-1].tolist() == [2.0, 2.0]
+
+
+def test_refresh_daily_holds_the_shared_refresh_lock(tmp_path, monkeypatch):
+    """The news-picks bot refreshes the same files: refresh_daily downloads under the lock."""
+    import fcntl
+
+    from hft.portfolio import live_bars
+
+    held = []
+
+    def probe(*args, **kwargs):
+        with open(tmp_path / ".refresh.lock", "a") as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held.append(True)
+            else:
+                held.append(False)
+                fcntl.flock(other, fcntl.LOCK_UN)
+
+    monkeypatch.setattr(live_bars, "download_bars", probe)
+    monkeypatch.setattr(live_bars, "download_raw_daily", probe)
+    monkeypatch.setattr(live_bars, "_refresh_manifest", probe)
+    refresh_daily(tmp_path, ["AAA"], end=date(2024, 1, 4), client=None, log=lambda *a: None)
+    assert held and all(held)
+
+
+def test_news_picker_refresh_holds_the_shared_refresh_lock(tmp_path, monkeypatch):
+    import fcntl
+
+    from hft.ml import live
+
+    held = []
+
+    def probe(*args, **kwargs):
+        with open(tmp_path / ".refresh.lock", "a") as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held.append(True)
+            else:
+                held.append(False)
+                fcntl.flock(other, fcntl.LOCK_UN)
+
+    monkeypatch.setattr(live, "update_calendar", probe)
+    monkeypatch.setattr(live, "download_bars", probe)
+    picker = object.__new__(live.NewsPicker)  # no model needed to refresh
+    picker.root, picker.symbols = tmp_path, ("AAA",)
+    picker.config = {"daily": {"news": False}}
+    picker.refresh(date(2024, 1, 5), [])
+    assert held == [True, True, True, True]  # calendar, AAA, SPY, QQQ
