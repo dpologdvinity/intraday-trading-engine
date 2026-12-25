@@ -25,6 +25,7 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-21 | - | - | | | | |
 | 2026-12-22 | - | - | | | | |
 | 2026-12-23 | - | - | | | | |
+| 2026-12-24 | bot not running | - | | | | |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
