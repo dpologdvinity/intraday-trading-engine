@@ -86,8 +86,18 @@ class OvernightBook(SymbolBook):
         self.account.allow_overdraft = True
 
     def submit_order(
-        self, side, quantity, time_in_force, reference_price, now_ns, *, limit=None, cap=None
+        self,
+        side,
+        quantity,
+        time_in_force,
+        reference_price,
+        now_ns,
+        *,
+        limit=None,
+        cap=None,
+        add=False,
     ):
+        """Send one order; a buy while long is refused unless `add` (portfolio top-ups only)."""
         quantity, price = decimal(quantity), decimal(reference_price)
         limit = None if limit is None else decimal(limit)
         # Buys need a price ceiling for the cash checks: the limit, or for market-on-close
@@ -112,7 +122,7 @@ class OvernightBook(SymbolBook):
                 return RiskDecision(False, "buy_needs_limit")
             if self.risk.permanent_halt or self.risk.halted:
                 return RiskDecision(False, self.risk.halted or "permanent_halt")
-            if self.account.position > 0:
+            if self.account.position > 0 and not add:
                 return RiskDecision(False, "already_long")
             if quantity * ceiling > self.account.cash:
                 return RiskDecision(False, "cash_limit")

@@ -719,3 +719,97 @@ def test_documented_guard_reset_command_edits_a_saved_state(tmp_path):
     subprocess.run(command, shell=True, cwd=tmp_path, check=True, capture_output=True)
     state = AccountStateStore("paper-1", "broker-paper", root=run_dir).load()  # checksum ok
     assert state["extra"]["portfolio"]["multiday"] == {"fallback": {"index": "1"}}
+
+
+def _resized_on_day_two(tmp_path, weight, *, shadow_only=False):
+    """AAPL bought for $25 on day one; day two reallocates momentum to `weight`."""
+    clock, exchange = _bought_on_day_one(tmp_path)
+    broker, runner, _ = make(tmp_path, clock, exchange, shadow_only=shadow_only)
+    if not shadow_only:  # a shadow-only run keeps its own state and holds nothing
+        runner.state["weights"]["momentum"] = weight
+        runner.state["allocation"]["session"] = "2025-01-07"  # this session reallocated
+    return clock, exchange, broker, runner
+
+
+def test_a_held_name_below_its_band_is_topped_up_on_a_resizing_session(tmp_path):
+    # Capital $100: AAPL's target is $50, the $25 held is below 75% of it.
+    _, exchange, broker, runner = _resized_on_day_two(tmp_path, 0.1)
+    held = broker.book("momentum", "AAPL").account.position * LIVE["AAPL"]
+    assert held < Decimal("37.5")  # about $25, below 75% of the $50 target
+    summary = run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy"), ("AAPL", "buy")]
+    order = list(exchange.orders.values())[-1]
+    notional = Decimal(order["qty"]) * Decimal(order["limit_price"])
+    assert Decimal(50) - held - Decimal("0.1") < notional <= Decimal(50) - held  # want - held
+    assert order["limit_price"] == "75.75"
+    assert Decimal(summary["momentum/AAPL"]["position"]) * LIVE["AAPL"] > Decimal(
+        "49.5"
+    )  # fills at the limit
+    topups = [r for r in rows(tmp_path, "momentum", "AAPL") if r.get("step") == "topup"]
+    assert len(topups) == 1
+
+
+def test_a_shortfall_inside_the_band_is_not_topped_up(tmp_path):
+    # Target $30: $25 held is above 75% of it ($22.50).
+    _, exchange, broker, runner = _resized_on_day_two(tmp_path, 0.06)
+    run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy")]
+
+
+def test_no_top_up_between_resizing_sessions(tmp_path):
+    clock, exchange = _bought_on_day_one(tmp_path)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.state["weights"]["momentum"] = 0.1  # same week, no new decision: weights drift
+    run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy")]
+
+
+def test_a_halted_sleeve_gets_no_top_up_but_keeps_its_exits(tmp_path):
+    clock, exchange, broker, runner = _resized_on_day_two(tmp_path, 0.1)
+    guard = runner.multiday["momentum"]
+    guard.halted, guard.halt_peak = "multiday_drawdown", 1e9
+    decision = runner.state["decisions"]["momentum"]
+    decision["targets"] = {"AAPL": 0.5, "AMD": 0.5}  # AAPL kept, so nothing exits yet
+    run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy")]
+    clock.now = DAY2.open_ns + 30 * MINUTE
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    assert runner.multiday["momentum"].halted is not None
+    runner.state["decisions"]["momentum"]["targets"] = {"AMD": 1.0}  # AAPL dropped
+    run(broker, runner, DAY2.open_ns + 50 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy"), ("AAPL", "sell")]
+
+
+def test_a_shadow_only_run_journals_shadow_rows_and_sends_no_top_up(tmp_path):
+    _, exchange, broker, runner = _resized_on_day_two(tmp_path, 0.1, shadow_only=True)
+    run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy")]  # day one only
+    shadow = [r for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "shadow"]
+    assert [r["session"] for r in shadow] == ["2025-01-07"]
+
+
+def test_a_restart_after_a_top_up_was_attempted_does_not_resend_it(tmp_path):
+    def away(symbol, at):  # day two trades 5% above the last trade: the top-up rests
+        return LIVE[symbol] * (Decimal("1.05") if at >= DAY2.open_ns - 90 * MINUTE else 1)
+
+    clock, exchange, broker, runner = _resized_on_day_two(tmp_path, 0.1)
+    exchange.prices = away
+    runner.prices = lambda symbols: {s: (LIVE[s], clock()) for s in symbols}
+    run(broker, runner, DAY2.open_ns + 20 * MINUTE)  # shutdown cancels the resting buy
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy"), ("AAPL", "buy")]
+    assert ["momentum", "AAPL", "topup"] in broker.extra["portfolio"]["attempted"]["keys"]
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.prices = lambda symbols: {s: (LIVE[s], clock()) for s in symbols}
+    run(broker, runner, DAY2.open_ns + 40 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy"), ("AAPL", "buy")]
+
+
+def test_an_overnight_book_still_refuses_a_buy_while_long(tmp_path):
+    clock, exchange = _bought_on_day_one(tmp_path)
+    broker, _, _ = make(tmp_path, clock, exchange)
+    broker.refresh()
+    book = broker.book("momentum", "AAPL")
+    assert book.account.position > 0
+    decision = book.submit_order("buy", Decimal(1), "day", LIVE["AAPL"], clock(), limit=Decimal(76))
+    assert (decision.allowed, decision.reason) == (False, "already_long")
+    broker.close()

@@ -364,3 +364,6 @@ stopped after its 15:55 flat and the real run starts Tuesday 2026-12-29 before t
 top-up gap from the final review (#32) is built first as its own PR so the live runner resizes
 held names the way the backtester does. The allocation will be fallback-heavy with momentum at
 5% probation because no sleeve has met the funding bar.
+
+2026-12-25: the portfolio runner now tops up a held name below 75% of its target on resizing
+sessions (symmetric to the 125% trim band), so restored weights no longer idle in cash (#32).

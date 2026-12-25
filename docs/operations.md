@@ -281,9 +281,11 @@ emails the repository owner) otherwise.
 (schedule and rules: `hft/trading/portfolio_runner.py`; multi-day guard:
 [trading spec](trading-spec.md#multi-day-sleeves)). It needs at least the config's
 `total_budget` ($5,000) in free cash and a flat account with no open orders, because the
-runner refuses to start beside foreign positions. A changed config needs a new run name. A held name is not topped up when its weight
-rises; it only shrinks via trims and grows again after a full exit. This diverges from the
-backtester, which resizes exactly (issue #32).
+runner refuses to start beside foreign positions. A changed config needs a new run name. On a resizing session
+(a new decision or a new allocation), a held name worth more than 125% of its target is
+trimmed and one worth less than 75% is topped up with a day-limit buy for the shortfall,
+unless the 2% halt or the sleeve's multi-day halt blocks entries. Inside that band weights
+drift, as in the backtester.
 
 ```bash
 # Shadow only: no orders, no account lock, no reconciliation; journals and allocator rows are written
