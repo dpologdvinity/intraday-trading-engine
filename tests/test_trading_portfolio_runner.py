@@ -642,6 +642,36 @@ def test_entries_missed_in_the_deciding_session_are_sent_in_the_next(tmp_path):
     assert decision["entries_session"] == "2025-01-07" and decision["entered"] == ["AAPL"]
 
 
+class Crash(BaseException):
+    """The process dies: no handler runs and nothing is saved after this point."""
+
+
+def test_a_crash_right_after_an_entry_send_never_resends_it_later(tmp_path):
+    """The attempt and the decision's `entered` list reach disk in the send's own save."""
+    write_series(tmp_path, PROBATION_SERIES)
+    clock = Clock(PRE_OPEN)
+    exchange = Exchange(clock, quotes)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    send = runner._send
+
+    def send_then_crash(*args, **kwargs):
+        send(*args, **kwargs)
+        raise Crash
+
+    runner._send = send_then_crash
+    with pytest.raises(Crash):
+        run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy")]
+    for order in exchange.orders.values():
+        order["status"] = "expired"  # the buy expires unfilled
+    saved = AccountStateStore(broker.account_id, exchange.mode, root=tmp_path / "state").load()
+    assert saved["extra"]["portfolio"]["decisions"]["momentum"]["entered"] == ["AAPL"]
+    clock.now = DAY2.open_ns - 90 * MINUTE  # restarted the next session
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy")]  # no resend
+
+
 def test_a_held_name_without_a_trade_price_is_never_marked_at_its_entry_price(tmp_path):
     clock, exchange = _bought_on_day_one(tmp_path)
     broker, runner, _ = make(tmp_path, clock, exchange)

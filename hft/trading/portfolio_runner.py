@@ -41,10 +41,11 @@ allocation, a holding worth more than `1 + TRIM_BAND` times its target is sold d
 between them weights drift, as in the backtester. New names are bought with marketable
 day limits 1% above the latest trade (`DAY_LIMIT`), each attempted once per decision: in
 the deciding session, or in a later one if that session never reached the buy (a crash,
-the 2% halt, no quotes all window; the decision's `entered` and `entries_session` record
-this). Like the backtester, which drops an unfilled buy and keeps its weight in cash, a buy
-cancelled at the end of the window is not retried until the next decision. A buy larger
-than the book's cash is capped and logged. A held name is not topped up when its weight
+the 2% halt, no quotes all window, a multi-day halt released later in the month, or a
+weekly allocation that funds a previously unfunded sleeve; the decision's `entered` and
+`entries_session` record this). Like the backtester, which drops an unfilled buy and
+keeps its weight in cash, a buy cancelled at the end of the window is not retried until
+the next decision. A buy larger than the book's cash is capped and logged. A held name is not topped up when its weight
 rises; it only shrinks via trims and grows again after a full exit. This diverges from the
 backtester, which resizes exactly (issue #32). A held name with no known trade price is
 never marked or trimmed at its entry price: the session's mark waits and is retried.
@@ -1076,6 +1077,7 @@ class PortfolioRunner(OvernightRunner):
                 continue
             if key in self.attempted:
                 entered.append(symbol)
+                self.broker.save()
                 continue
             if self.clock() < self.retry_after.get(key, 0):
                 continue
@@ -1100,10 +1102,15 @@ class PortfolioRunner(OvernightRunner):
             if quantity * limit < MINIMUM_NOTIONAL:
                 self.attempted.add(key)  # too small to trade: counts as attempted
                 entered.append(symbol)
+                self.broker.save()
                 continue
+            # Listed BEFORE the send: `_send` saves the state with its attempt marker, so a
+            # crash right after it can never re-send this buy in a later session. A send
+            # refused locally saves nothing and is unlisted again.
+            entered.append(symbol)
             self._send(name, symbol, "buy", quantity, "day", price, now, "entry", window, limit)
-            if key in self.attempted:
-                entered.append(symbol)
+            if key not in self.attempted:
+                entered.remove(symbol)
         # Done once every target was attempted or is held; until then later ticks (and
         # later sessions) keep trying the rest.
         if all(
