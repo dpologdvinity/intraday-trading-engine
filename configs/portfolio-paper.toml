@@ -2,7 +2,9 @@
 # sleeve on one Alpaca paper account, sized by the evidence-based allocator.
 #
 #   python -m hft trade --paper --strategy portfolio:configs/portfolio-paper.toml \
-#       --name portfolio [--shadow-only]
+#       --name portfolio                         # real paper orders
+#   python -m hft trade --paper --strategy portfolio:configs/portfolio-paper.toml \
+#       --name portfolio-shadow --shadow-only    # shadow only; never reuse a real run name
 #
 # Field reference: hft/trading/portfolio_config.py. Changing this file changes the run
 # identity, so a changed portfolio needs a new run name.
@@ -24,7 +26,7 @@ paper_sessions_min = 20
 defund_window = 40
 
 [multiday_drawdown]                 # rolling 60-session limits (recovery study);
-momentum = 0.08                     # parsed now, enforced by the multi-day guard
+momentum = 0.08
 fallback = 0.10
 
 [[sleeves]]
