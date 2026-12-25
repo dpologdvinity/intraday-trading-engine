@@ -1,5 +1,6 @@
 """`scripts/collect_kaggle.sh` with a fake Kaggle CLI: no network, no real kernel."""
 
+import json
 import os
 import subprocess
 import zipfile
@@ -120,3 +121,19 @@ def test_dry_run_shows_the_summarizer_module(tmp_path):
     assert done.returncode == 0 and "-m hft.ml.seq_train --out" in done.stdout
     default = _run(tmp_path, "--dry-run", "k/s", str(tmp_path / "d"))
     assert "-m hft.ml.rl_train --out" in default.stdout
+
+
+def test_a_self_writing_summarizer_keeps_its_summary_json_valid(tmp_path):
+    fake = tmp_path / "python"
+    fake.write_text(
+        "#!/usr/bin/env bash\nset -e\n"
+        'echo \'{"full": true, "variants": {}}\' > "$4/summary.json"\n'
+        "echo 'printed text that differs'\n"
+    )
+    fake.chmod(0o755)
+    dest = tmp_path / "dest"
+    args = ("--summarizer", "hft.ml.seq_train", "user/kernel", str(dest))
+    done = _run(tmp_path, *args, python=str(fake))
+    assert done.returncode == 0, done.stderr
+    assert json.loads((dest / "summary.json").read_text()) == {"full": True, "variants": {}}
+    assert (dest / "summary.stdout").read_text() == "printed text that differs\n"

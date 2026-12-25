@@ -9,9 +9,10 @@
 # configuration) into <dest-dir> (default artifacts/rl-search-rawfloor), then runs
 #   python -m MODULE --out <dest-dir> --summarize [--trials N] [--expected N]
 # (MODULE is --summarizer, default hft.ml.rl_train; the sequence grid uses hft.ml.seq_train)
-# and tees the printed summary to <dest-dir>/summary.json (rl_train also writes that file
-# itself; the tee keeps the guard live whatever PYTHON runs). If the summary step fails, an
-# empty summary.json is removed so it cannot block a retry. Refuses when
+# and tees the printed summary to <dest-dir>/summary.json for the default rl_train (which
+# also writes that file itself; the tee keeps the guard live whatever PYTHON runs). Other
+# summarizers write summary.json themselves, so their output goes to <dest-dir>/summary.stdout.
+# If the summary step fails, an empty tee file is removed so it cannot block a retry. Refuses when
 # <dest-dir>/summary.json already exists unless --force is given. --dry-run prints the
 # commands without running them. KAGGLE and PYTHON override the executables.
 #
@@ -48,6 +49,8 @@ dest="${positional[1]:-artifacts/rl-search-rawfloor}"
 cd "$(dirname "$0")/.."
 kaggle="${KAGGLE:-kaggle}"
 python="${PYTHON:-.venv/bin/python}"
+tee_file="$dest/summary.json"
+[ "$summarizer" = "hft.ml.rl_train" ] || tee_file="$dest/summary.stdout"
 summarize=("$python" -m "$summarizer" --out "$dest" --summarize)
 [ -n "$trials" ] && summarize+=(--trials "$trials")
 [ -n "$expected" ] && summarize+=(--expected "$expected")
@@ -60,9 +63,9 @@ fi
 if [ "$dry" -eq 1 ]; then
   echo "mkdir -p $dest"
   echo "$kaggle kernels output $kernel -p <tmpdir>"
-  echo "unzip -q <tmpdir>/*.zip -d <tmpdir>/unpacked"
+  echo "unzip -q <tmpdir>/*-results.zip -d <tmpdir>/unpacked"
   echo "cp -R <tmpdir>/unpacked/<top-level-dir>/. $dest/"
-  echo "${summarize[*]} | tee \"$dest/summary.json\""
+  echo "${summarize[*]} | tee \"$tee_file\""
   exit 0
 fi
 
@@ -87,8 +90,9 @@ if [ "${#top[@]}" -ne 1 ]; then
 fi
 cp -R "${top[0]}." "$dest/"
 [ -e "$dest/not-run.json" ] && echo "not run (time cap): $(cat "$dest/not-run.json")"
-if ! "${summarize[@]}" | tee "$dest/summary.json"; then
-  [ -s "$dest/summary.json" ] || rm -f "$dest/summary.json"
-  echo "summary failed; nothing kept in $dest/summary.json" >&2
+[ -e "$dest/run-status.json" ] && echo "run status (not run, failed): $(cat "$dest/run-status.json")"
+if ! "${summarize[@]}" | tee "$tee_file"; then
+  [ -s "$tee_file" ] || rm -f "$tee_file"
+  echo "summary failed; nothing kept in $tee_file" >&2
   exit 1
 fi
