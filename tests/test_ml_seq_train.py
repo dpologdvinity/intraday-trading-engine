@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from hft.ml import seq_train
-from hft.ml.seq_data import SymbolMinutes, decision_minutes
+from hft.ml.seq_data import LOOKBACK, SymbolMinutes, decision_minutes
 from hft.ml.seq_train import (
     GRID,
     SeqSpec,
@@ -123,8 +123,10 @@ def test_simulate_session_skips_entries_without_an_exit_open():
     minutes = decision_minutes(385, 15)
     preds = np.zeros(len(minutes))
     preds[:2] = 100.0  # minutes 4 and 9 qualify
-    trades = simulate_session(preds, minutes, sm, 0, 15, 1.0)
+    stats = {}
+    trades = simulate_session(preds, minutes, sm, 0, 15, 1.0, stats=stats)
     assert [t.entry_minute for t in trades] == [10]
+    assert stats == {"skipped_no_exit": 1}
     late = np.array([380])  # exit 396 would be past last_minute
     assert simulate_session(np.array([100.0]), late, sm, 0, 15, 1.0) == []
 
@@ -160,9 +162,7 @@ def test_daily_series_is_mean_over_traded_symbols_and_zero_when_idle():
 
 def _fake_data(monkeypatch):
     dates = _calendar()
-    data = [_symbol("AAA", dates, 0), _symbol("BBB", dates, 1)]
-    monkeypatch.setattr(seq_train, "SMOKE_FOLDS", (2021, 2022))
-    return data
+    return [_symbol("AAA", dates, 0), _symbol("BBB", dates, 1)]
 
 
 def test_run_variant_writes_sleeve_layout_and_summarize_scores_dsr_and_pbo(tmp_path, monkeypatch):
@@ -175,7 +175,6 @@ def test_run_variant_writes_sleeve_layout_and_summarize_scores_dsr_and_pbo(tmp_p
             out=tmp_path,
             device="cpu",
             trials=300,
-            seed=0,
             folds=(2021, 2022),
             per_session=2,
         )
@@ -202,6 +201,9 @@ def test_run_variant_writes_sleeve_layout_and_summarize_scores_dsr_and_pbo(tmp_p
             "torch_version",
             "device",
             "wall_seconds",
+            "random_trades",
+            "skipped_no_exit",
+            "cudnn_deterministic",
         ):
             assert key in fold, key
         assert "total" in fold["at_3x"]
@@ -210,12 +212,56 @@ def test_run_variant_writes_sleeve_layout_and_summarize_scores_dsr_and_pbo(tmp_p
     # The two gates share one fit per fold.
     assert len(list((tmp_path / "fits").glob("*.pt"))) == 2
 
-    result = summarize(tmp_path, trials=300, expected=2)
+    foreign = tmp_path / "foreign123456"  # e.g. a smoke run in the same directory
+    foreign.mkdir()
+    (foreign / "summary.json").write_text(json.dumps({"variant": "foreign123456"}))
+    result = summarize(tmp_path, trials=300, expected=2, grid=specs)
     assert set(result["variants"]) == {s.variant_id for s in specs}
     assert 0.0 <= result["pbo"] <= 1.0
     assert result["complete"] is True
     assert result["frozen"] == [] or all(result["variants"][v]["passed"] for v in result["frozen"])
     assert (tmp_path / "summary.json").exists()
+
+    partial = summarize(tmp_path, trials=300, expected=8, grid=specs)
+    assert partial["complete"] is False and partial["frozen"] == [] and partial["pbo"] is None
+    assert partial["frozen_blocked_by_pbo"] is True and "incomplete" in partial["blocked_reason"]
+
+
+def test_training_and_prediction_windows_share_the_fixed_channel_scale(monkeypatch):
+    from hft.ml.rl_env import CHANNEL_SCALE
+
+    sm = _symbol("AAA", _calendar(per_year=1), 0)
+    raw = seq_train.gather_windows(sm.channels, np.array([0]), np.array([40]), 16)
+    train = seq_train._windows([sm], (np.array([0]), np.array([0]), np.array([40])), [0], 16)
+    np.testing.assert_allclose(train, raw * CHANNEL_SCALE)
+    seen = []
+
+    def model(x):
+        seen.append(x.numpy().copy())
+        return x[:, -1, 0]
+
+    seq_train.predict_session(model, sm, 0, 15, device="cpu")
+    minutes = decision_minutes(385, 15)
+    expected = seq_train.scaled_windows(sm.channels, np.zeros(1, int), minutes[7:8], LOOKBACK)
+    np.testing.assert_allclose(seen[0][7], expected[0])
+    assert np.abs(seen[0][7][..., 0]).max() > 0.05  # the return channel is no longer ~1e-3
+
+
+def test_cached_fit_with_a_different_fingerprint_is_refit(tmp_path):
+    dates = _calendar()
+    data = [_symbol("AAA", dates, 0), _symbol("BBB", dates, 1)]
+    spec = replace(SeqSpec("gru", 15, 1.0), **TINY)
+    sessions = seq_train.all_sessions(data)
+    _, first = seq_train._fold_model(spec, data, 2021, sessions, tmp_path, "cpu", 2)
+    _, again = seq_train._fold_model(spec, data, 2021, sessions, tmp_path, "cpu", 2)
+    assert first["fit_cached"] is False and again["fit_cached"] is True
+    logs = []
+    _, other = seq_train._fold_model(
+        spec, data, 2021, sessions, tmp_path, "cpu", 3, log=logs.append
+    )
+    assert other["fit_cached"] is False and logs
+    _, fewer = seq_train._fold_model(spec, data[:1], 2021, sessions, tmp_path, "cpu", 3)
+    assert fewer["fit_cached"] is False
 
 
 def test_passes_rule():
@@ -235,16 +281,20 @@ def test_smoke_cli_runs_on_cpu(tmp_path, monkeypatch):
     data = _fake_data(monkeypatch)
     monkeypatch.setattr(seq_train, "load_universe", lambda root, symbols: data[: len(symbols)])
     monkeypatch.setattr(seq_train, "SMOKE_LOOKBACK", 16)
+    monkeypatch.setattr(seq_train, "SMOKE_FOLDS", (2022,))
     seq_train.main(
         ["--root", str(tmp_path), "--out", str(tmp_path / "out"), "--smoke", "--variants", "0", "1"]
     )
     folders = [p for p in (tmp_path / "out").iterdir() if (p / "summary.json").exists()]
     assert len(folders) == 2
+    assert all(not (p / "fold-2021-metrics.json").exists() for p in folders)
+    assert all((p / "fold-2022-metrics.json").exists() for p in folders)
     seq_train.main(
         [
             "--out",
             str(tmp_path / "out"),
             "--summarize",
+            "--smoke",
             "--trials",
             "300",
             "--expected",
@@ -255,3 +305,28 @@ def test_smoke_cli_runs_on_cpu(tmp_path, monkeypatch):
     )
     ledger = (tmp_path / "ledger.md").read_text()
     assert ledger.count("seq-gru-h15") == 2
+    seq_train.main(
+        [
+            "--out",
+            str(tmp_path / "out"),
+            "--summarize",
+            "--smoke",
+            "--trials",
+            "300",
+            "--expected",
+            "2",
+            "--record",
+            str(tmp_path / "ledger.md"),
+        ]
+    )
+    assert (tmp_path / "ledger.md").read_text().count("seq-gru-h15") == 2  # no duplicates
+
+
+def test_random_matched_draws_the_same_non_overlapping_trade_count():
+    sm = _flat_session()
+    trades = {("AAA", "2021-01-04"): [Trade(5, 20, 1.0), Trade(25, 40, 1.0)]}
+    daily, count = seq_train._random_matched(
+        [sm], trades, 60, np.array(["2021-01-04"]), np.random.default_rng(0)
+    )
+    assert count == 2  # two 60-minute trades always fit without overlap
+    assert daily[0] == pytest.approx(2 * (60 - 2.0) / 1e4, rel=1e-3)

@@ -21,6 +21,8 @@ runs the grid under a wall cap; `scripts/collect_kaggle.sh` learns a `--summariz
 
 ## Global Constraints
 
+- Inputs scaled by the fixed `CHANNEL_SCALE` of `rl_env` ([1e3, 1, 1e2, 1, 1e2], not fitted)
+  at window-gather time for training and prediction; decided before any run.
 - Development years only in code paths that train or score: rows dated `>= 2023-01-01` are
   never read (`folds.HOLDOUT_START`); reserved final-test sessions are refused via
   `hft.training.reserved_final_sessions()`; tests cover both refusals.

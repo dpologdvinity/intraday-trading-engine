@@ -37,6 +37,8 @@ the same `oos-daily.npy` series the sleeve plumbing already scores (DSR, PBO, 3x
   (delta 50 bp) on the net target, AdamW (lr 1e-3, weight decay 1e-4), mixed precision, batch
   2048, at most 8 epochs with early stopping on the last 15% of training sessions (by session,
   never by row). Training windows are sampled: 20 decision minutes per symbol-session.
+- **Input scaling**: inputs scaled by the fixed `CHANNEL_SCALE` of `rl_env` ([1e3, 1, 1e2,
+  1, 1e2], not fitted); decided before any run.
 - **Trading rule** (evaluation): at each decision minute with no open position in the symbol,
   enter at `open[m+1]` when `pred >= k * rt_cost_bp`; exit at `open[m+1+H]`; at most T = 2
   round trips per symbol-session; realised trade return = gross log return minus `rt_cost_bp`.
