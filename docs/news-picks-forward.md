@@ -104,6 +104,7 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-23 | NBIS, MS, DIS | DIS | 134.46 | 134.72 | +1.91 | +19 |
 | 2026-12-23 | NBIS, MS, DIS | MS | 167.27 | 167.34 | +0.42 | +4 |
 | 2026-12-23 | NBIS, MS, DIS | NBIS | 91.54 | 95.39 | +42.11 | +421 |
+| 2026-12-24 | bot not running | - | | | | |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
