@@ -19,6 +19,11 @@ an untouched holdout. No probability of backtest overfitting has been estimated
 (`pbo` is null), so the allocator cannot fund the sleeve through the deflated Sharpe; it
 can reach probation or earn funding from its paper record.
 
+Timing versus the live runner: live decides on the month's first session with closes
+through the prior session and fills that morning; the backtester decides after that
+session's close and fills at the next open, one session later. Momentum picks are
+identical; the fallback trend check sees one more close in the backtest.
+
     .venv/bin/python scripts/momentum_validation_series.py --root data/ml
 """
 
@@ -85,7 +90,9 @@ def write_series(folder: Path, dates: np.ndarray, daily: np.ndarray, top: int = 
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(
+        description=(__doc__ or "Momentum validation series.").splitlines()[0]
+    )
     parser.add_argument("--root", type=Path, default=ROOT / "data" / "ml")
     parser.add_argument("--out", type=Path, default=OUT)
     args = parser.parse_args(argv)
