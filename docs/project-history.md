@@ -367,3 +367,12 @@ held names the way the backtester does. The allocation will be fallback-heavy wi
 
 2026-12-25: the portfolio runner now tops up a held name below 75% of its target on resizing
 sessions (symmetric to the 125% trim band), so restored weights no longer idle in cash (#32).
+
+## 2026-12-25: minute-bar sequence sleeve pre-registered
+
+**Idea.** Test GRU and CNN nets on 120-minute windows of one-minute bars, trained on the return
+net of traded-price costs, walk-forward 2019 to 2022, 8 variants (16 fits). **Method.** Spec
+`docs/specs/2026-12-25-minute-sequence-sleeve-design.md`; code `hft/ml/seq_data.py` and
+`hft/ml/seq_train.py`; Kaggle notebook `notebooks/kaggle_seq.ipynb`. **Result.** None yet;
+pre-registered, kernel to be pushed. **Decision.** Results page `docs/minute-sequence-results.md`
+is a skeleton until collection; nothing is frozen without PBO < 0.5 and a seed re-run.

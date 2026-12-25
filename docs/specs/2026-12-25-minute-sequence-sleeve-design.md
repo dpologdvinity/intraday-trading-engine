@@ -37,6 +37,8 @@ the same `oos-daily.npy` series the sleeve plumbing already scores (DSR, PBO, 3x
   (delta 50 bp) on the net target, AdamW (lr 1e-3, weight decay 1e-4), mixed precision, batch
   2048, at most 8 epochs with early stopping on the last 15% of training sessions (by session,
   never by row). Training windows are sampled: 20 decision minutes per symbol-session.
+- **Input scaling**: inputs scaled by the fixed `CHANNEL_SCALE` of `rl_env` ([1e3, 1, 1e2,
+  1, 1e2], not fitted); decided before any run.
 - **Trading rule** (evaluation): at each decision minute with no open position in the symbol,
   enter at `open[m+1]` when `pred >= k * rt_cost_bp`; exit at `open[m+1+H]`; at most T = 2
   round trips per symbol-session; realised trade return = gross log return minus `rt_cost_bp`.
@@ -77,14 +79,19 @@ and PBO < 0.5, or paper evidence) still applies.
 ## Controls reported alongside
 
 Holding (above); a random-entry baseline matched on trade count per fold (as `rl_train`'s
-`random_matched`); the earlier best intraday tree (-0.54 bp/day) for context.
+`random_matched`); the earlier best intraday tree (-0.54 bp/day) for context. Disclosed with the results (added
+after pre-registration, no rule changed): the per-fold share of entries skipped because the entry
+or exit open is missing (a skip that conditions on a future fact and favours the strategy), and
+that holding ends at the open of the last tradeable minute with simple returns while the strategy
+sums log returns.
 
 ## Artifacts
 
 `artifacts/seq-search/<variant>/{config.json, fold-<year>-metrics.json, oos-daily.npy,
 oos-dates.npy, summary.json}` and `artifacts/seq-search/summary.json`; one ledger row per
 variant; results in `docs/minute-sequence-results.md`; a project-history entry. Nothing is
-frozen or deployed by this spec; live integration of an intraday sleeve is its own plan.
+frozen or deployed by this spec; live integration of an intraday sleeve is its own plan. Each variant's `config.json` also
+records `factor_fallback_sessions`, the traded sessions without a `1DayRaw` cost factor.
 
 ## Cost and risk
 

@@ -225,13 +225,15 @@ def _minute_channels(close, volume, vwap, valid, length, gap):
     )
 
 
-def minute_store(root, symbols, sessions) -> dict[str, MinuteData]:
-    """Minute arrays per symbol on the exchange calendar `sessions` (SessionWindow list)."""
+def minute_store(root, symbols, sessions, until_year=None) -> dict[str, MinuteData]:
+    """Minute arrays per symbol on the exchange calendar `sessions` (SessionWindow list).
+
+    With `until_year`, only year files up to that year are opened (see `read_bars`)."""
     opens = np.array([w.open_ns for w in sessions], dtype=np.int64)
     closes = np.array([w.close_ns for w in sessions], dtype=np.int64)
     store = {}
     for symbol in symbols:
-        table = read_bars(root, "1Min", symbol)
+        table = read_bars(root, "1Min", symbol, until_year)
         t = table.column("t").to_numpy()
         session = np.searchsorted(opens, t, side="right") - 1
         keep = (session >= 0) & (t < closes[np.clip(session, 0, None)])

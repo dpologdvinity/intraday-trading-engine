@@ -190,6 +190,22 @@ def basis_mismatch(minute_close: np.ndarray, daily_close: np.ndarray) -> float:
     return float(np.median(np.abs(minute[usable] / daily[usable] - 1.0)))
 
 
+def minute_factor_fallbacks(
+    root: Path, symbol: str, minute: MinuteData, *, until_year: int | None = None
+) -> int:
+    """Traded minute sessions of `symbol` with no usable `1DayRaw` factor.
+
+    These are the sessions for which `minute_session_factors` borrows an earlier factor or
+    keeps the minute price (factor 1.0); the count is the one its log line reports.
+    """
+    index = np.asarray(minute.dates).astype("datetime64[D]")
+    close = minute_closes(minute)
+    raw = _closes_on(root, "1DayRaw", symbol, index, until_year)
+    _, known = _ratio_filled(raw, close)
+    traded = np.isfinite(close) & (close > 0)
+    return int((traded & ~known).sum())
+
+
 def minute_session_factors(
     root: Path,
     symbol: str,
