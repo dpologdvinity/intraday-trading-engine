@@ -55,6 +55,8 @@ def load_symbol_minutes(root, symbol: str, *, last_year: int = 2022) -> SymbolMi
     (`minute_session_factors`), a single reference price per session.
     """
     root = Path(root)
+    if f"{last_year + 1}-01-01" > HOLDOUT_START:
+        raise ValueError(f"{symbol}: last_year {last_year} reaches the holdout {HOLDOUT_START}")
     sessions = [w for w in load_calendar(root) if int(w.session_id[:4]) <= last_year]
     minute = minute_store(root, [symbol], sessions, until_year=last_year)[symbol]
     dates = np.asarray(minute.dates).astype("datetime64[D]").astype("U10")

@@ -82,10 +82,11 @@ def test_load_symbol_minutes_refuses_holdout_and_reserved_sessions(tmp_path, mon
     expected = 2 * (half_spread_bps(universe_half_spreads([symbol])[0], traded) + SLIPPAGE_BPS)
     assert sm.rt_cost_bp[0] == pytest.approx(expected, rel=1e-5)
 
-    # Raising last_year past the holdout start must refuse, not return holdout rows.
+    # Raising last_year past the holdout start must refuse before opening any file.
+    monkeypatch.setattr(seq_data, "minute_store", lambda *a, **k: pytest.fail("opened"))
     with pytest.raises(ValueError, match="holdout"):
         load_symbol_minutes(tmp_path, symbol, last_year=2023)
-    monkeypatch.setattr(seq_data, "HOLDOUT_START", "2023-01-01")
+    monkeypatch.undo()
     monkeypatch.setattr(seq_data, "reserved_final_sessions", lambda: {(symbol, "2022-12-29")})
     with pytest.raises(ValueError, match="reserved"):
         load_symbol_minutes(tmp_path, symbol, last_year=2022)
