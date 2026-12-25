@@ -113,6 +113,26 @@ operator activation remain prerequisites for the live path.
 - Entry points: `scripts/try_idea.py` (ledger in `docs/research/idea-ledger.md`) and
   `scripts/portfolio_backtest.py` (results in `docs/portfolio-backtest-results.md`).
 
+### Portfolio paper runner
+
+`python -m hft trade --strategy portfolio:<config>` runs the sleeves above on one paper
+account. Paper only; the live gate is unchanged.
+
+- `hft/portfolio/live_bars.py`: the morning daily-bar refresh, the rebuild of bars from disk
+  and today's opening price appended as the last row (live-only, not split-guarded).
+- `hft/trading/portfolio_config.py`: the TOML config (budget, schedule, sleeves, per-sleeve
+  drawdown limits) and the per-book budgets.
+- `hft/trading/portfolio_runner.py`: the session schedule, weekly allocator step, sleeve
+  decisions, sizing, exits and trims, shadow tracking, `ShadowBroker` for `--shadow-only` and
+  the `paper_daily` evidence the allocator reads. Journals go to `allocator.jsonl` and
+  `<sleeve>/<SYMBOL>-<ns>.jsonl`.
+- `hft/trading/multiday_guard.py`: the rolling 60-session drawdown guard of each traded
+  multi-day sleeve, persisted in the run state.
+- `hft/trading/sleeve_return.py`: the chain-linked sleeve return shared by the guard, the
+  paper report and the dashboard Sleeves table.
+- `hft/trading/broker.py`: `PortfolioBroker` keys books by `(sleeve, symbol)`; several sleeves
+  may hold one stock, and reconciliation compares each symbol with the sum over its books.
+
 ## C++ engine and the ITCH order book
 
 `hftcore` (`cpp/`) is one static library with two independent groups of units.

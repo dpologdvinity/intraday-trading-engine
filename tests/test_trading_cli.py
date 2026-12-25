@@ -91,3 +91,27 @@ def test_status_reads_state_and_journal_tail(tmp_path):
     (log_dir / "NVDA-1.jsonl").write_text("\n".join(json.dumps(r) for r in journal) + "\n")
     text = format_status(tmp_path, "demo")
     assert "NVDA" in text and "201.25" in text and "1.25" in text and "trading" in text
+
+
+def test_multiday_status_reports_the_halt_and_the_index_versus_its_peak():
+    from hft.trading.status import multiday_status
+
+    guard = {"equities": ["1", "0.95"], "last_session": "2025-10-13"}
+    saved = {
+        "momentum": {
+            "guard": {**guard, "halted": "multiday_drawdown", "halt_peak": "1.0"},
+            "index": "0.95",
+        },
+        "fallback": {"guard": {**guard, "halted": None, "halt_peak": None}, "index": "1.02"},
+        "broken": {"index": "1"},  # unreadable: skipped, never a false "no halt"
+    }
+    assert multiday_status(saved) == {
+        "momentum": {
+            "halted": "multiday_drawdown",
+            "index": 0.95,
+            "halt_peak": 1.0,
+            "below_peak_pct": -5.0,
+        },
+        "fallback": {"halted": None, "index": 1.02, "halt_peak": None, "below_peak_pct": None},
+    }
+    assert multiday_status(None) == {}

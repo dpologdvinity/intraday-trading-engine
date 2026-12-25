@@ -37,7 +37,10 @@ and is listed in ``BacktestResult.unresolved_positions``; inventory never disapp
 Allocation is nested: from row ``first_allocation_rows``, every ``rebalance_every``
 rows, ``allocate`` sees each sleeve's realised daily returns so far (from the row of its
 first fill; zeros before a sleeve ever trades are not evidence). The weights it returns
-apply from the next row until the next call. The portfolio return is
+apply from the next row until the next call. The backtester estimates no probability of
+backtest overfitting and has no paper record, so the allocator funds no sleeve here (a
+missing PBO is not funded); a sleeve with a positive record gets at most the probation
+weight. The portfolio return is
 ``sum(weight * sleeve_daily) + fallback_weight * fallback_daily``, a blend that rebalances
 the sleeve weights daily. Before the first allocation the portfolio is all fallback.
 

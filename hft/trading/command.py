@@ -55,11 +55,24 @@ def default_name(budgets, strategy):
     return "-".join(budgets)[:40] + "-" + strategy.name.replace(":", "")
 
 
+def _budget_key(key) -> str:
+    """A budget key as text: the symbol, or `sleeve/symbol` for a sleeve book."""
+    return "/".join(key) if isinstance(key, tuple) else key
+
+
 def run_identity(
     budgets, strategy, *, daily_loss, max_drawdown, max_spread_bps, engine, engine_version, feed
 ):
+    """Hash of everything that must not change within one run (state refuses a new one).
+
+    For `portfolio:<toml>` the config file's bytes are hashed, not what it points to: the
+    membership of `universe = "ml"` and the validation series' contents are outside the
+    identity (the evidence is meant to change from week to week).
+    """
     bundle = None
-    if strategy.name == "news-picks":
+    if strategy.name == "portfolio":
+        bundle = hashlib.sha256(Path(strategy.bundle).read_bytes()).hexdigest()
+    elif strategy.name == "news-picks":
         folder = Path(strategy.bundle)
         weights = sorted(p for p in folder.iterdir() if p.name.startswith("daily"))
         digest = hashlib.sha256((folder / "config.json").read_bytes())
@@ -69,7 +82,7 @@ def run_identity(
     elif strategy.bundle is not None:
         bundle = hashlib.sha256((Path(strategy.bundle) / "model.onnx").read_bytes()).hexdigest()
     value = {
-        "budgets": {s: str(b) for s, b in budgets.items()},
+        "budgets": {_budget_key(s): str(b) for s, b in budgets.items()},
         "strategy": [strategy.name, strategy.version, bundle],
         "engine": [engine, engine_version],
         "risk": asdict(budget_risk_config(daily_loss, max_drawdown)),
@@ -93,10 +106,17 @@ def handle_trade(args):
     if args.live or not args.paper:
         raise ValueError(LIVE_REFUSAL)
     strategy = parse_strategy(args.strategy)
-    # Scheduled strategies poll prices over REST, so the stream's symbol limit does not apply.
-    budgets = parse_symbols(
-        args.symbols, SCHEDULED_SYMBOLS if strategy.is_scheduled else MAX_SYMBOLS
-    )
+    portfolio = None
+    if strategy.name == "portfolio":
+        budgets, portfolio = _portfolio_budgets(args, strategy)
+    else:
+        if getattr(args, "shadow_only", False):
+            raise ValueError("--shadow-only runs a portfolio:<config.toml> strategy only")
+        # Scheduled strategies poll prices over REST, so the stream's symbol limit does not
+        # apply.
+        budgets = parse_symbols(
+            args.symbols, SCHEDULED_SYMBOLS if strategy.is_scheduled else MAX_SYMBOLS
+        )
     if strategy.version != STRATEGY_VERSION:
         raise ValueError("unsupported strategy version")
     if strategy.bundle is not None and not strategy.is_scheduled:
@@ -106,7 +126,11 @@ def handle_trade(args):
             raise ValueError("a trained model trades exactly one stock")
         if OnnxPolicy(strategy.bundle).metadata["symbol"] != next(iter(budgets)):
             raise ValueError("the model was trained for a different stock")
-    name = args.name or default_name(budgets, strategy)
+    if portfolio is not None:
+        shadow = getattr(args, "shadow_only", False)
+        name = args.name or ("portfolio-shadow" if shadow else "portfolio")
+    else:
+        name = args.name or default_name(budgets, strategy)
     state_dir, log_dir = run_paths(name)
 
     from ..broker import AlpacaClient
@@ -133,6 +157,16 @@ def handle_trade(args):
         engine_version=engine_version,
         feed="iex",
     )
+    client = AlpacaClient("broker-paper")
+
+    def calendar():
+        return calendar_from_records(fetch_calendar(client))
+
+    if strategy.is_scheduled:
+        return _run_overnight(
+            args, name, budgets, strategy, identity, client, calendar, portfolio=portfolio
+        )
+    budgets = _symbol_budgets(budgets)  # only scheduled strategies have sleeve books
     config = TradeConfig(
         name,
         tuple(budgets),
@@ -145,13 +179,6 @@ def handle_trade(args):
         engine=args.engine,
         frames=args.frames,
     )
-    client = AlpacaClient("broker-paper")
-
-    def calendar():
-        return calendar_from_records(fetch_calendar(client))
-
-    if strategy.is_scheduled:
-        return _run_overnight(args, name, budgets, strategy, identity, client, calendar)
     broker = PortfolioBroker(
         client,
         budgets,
@@ -171,25 +198,105 @@ def handle_trade(args):
         broker.close()
 
 
-def _run_overnight(args, name, budgets, strategy, identity, client, calendar):
+def _symbol_budgets(budgets) -> dict[str, Decimal]:
+    """The budgets of a bar-strategy run, keyed by symbol (never `(sleeve, symbol)`)."""
+    if not all(isinstance(key, str) for key in budgets):
+        raise ValueError("a bar strategy trades symbols, not sleeve books")
+    return {key: budget for key, budget in budgets.items() if isinstance(key, str)}
+
+
+def _portfolio_budgets(args, strategy):
+    """Book budgets keyed `(sleeve, symbol)` and the config of a `portfolio:<toml>` run."""
+    from .portfolio_config import book_budgets, load_config
+
+    if args.symbols:
+        raise ValueError("a portfolio run takes its symbols from the config, not --symbols")
+    portfolio = load_config(strategy.bundle, root=ROOT)
+    budgets = book_budgets(portfolio)
+    if not budgets:
+        raise ValueError("the portfolio config has no traded sleeve")
+    # The limit counts distinct symbols: several sleeves may hold the same stock.
+    if len({symbol for _, symbol in budgets}) > SCHEDULED_SYMBOLS:
+        raise ValueError(f"a portfolio trades at most {SCHEDULED_SYMBOLS} distinct symbols")
+    return budgets, portfolio
+
+
+def _saved_run_kinds(state_dir: Path, log_dir: Path) -> set[bool]:
+    """Whether the run directory's saved states and journals belong to shadow runs.
+
+    A shadow state is saved with `mode` "shadow" (`ShadowBroker.save`), a real one with the
+    broker mode; a journal's first row is its `start` row, whose metadata records
+    `shadow_only`. Unreadable files are skipped: they say nothing about the run's kind.
+    """
+    kinds: set[bool] = set()
+    for path in sorted(Path(state_dir).glob("*.json")):
+        try:
+            state = json.loads(path.read_text())["state"]
+            kinds.add(state["mode"] == "shadow")
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    for path in sorted(Path(log_dir).rglob("*.jsonl")):
+        try:
+            with open(path) as f:
+                first = json.loads(f.readline())
+        except (OSError, ValueError):
+            continue
+        if isinstance(first, dict) and first.get("event") == "start":
+            kinds.add(bool((first.get("metadata") or {}).get("shadow_only", False)))
+    return kinds
+
+
+def check_run_kind(state_dir: Path, log_dir: Path, *, shadow_only: bool) -> None:
+    """Refuse to mix a shadow-only run and a real run under one run name.
+
+    They would share journals and state: shadow rows would read as paper evidence of a
+    traded run, or a real run would restore a shadow run's decisions as if it held them.
+    """
+    kinds = _saved_run_kinds(state_dir, log_dir)
+    if shadow_only and False in kinds:
+        raise ValueError(
+            "this run name holds a real (non-shadow) run; choose another --name for --shadow-only"
+        )
+    if not shadow_only and True in kinds:
+        raise ValueError(
+            "this run name holds a shadow-only run; choose another --name for a real start"
+        )
+
+
+def _run_overnight(args, name, budgets, strategy, identity, client, calendar, portfolio=None):
     from .broker import PortfolioBroker
     from .overnight import OvernightBook, OvernightConfig, OvernightRunner
 
     state_dir, log_dir = run_paths(name)
-    broker = PortfolioBroker(
-        client,
-        budgets,
-        Costs(),
-        lambda s: budget_gateway(budgets[s], args.daily_loss, args.max_drawdown),
-        run_dir=state_dir,
-        identity=identity,
-        clock=time.time_ns,
-        book_class=OvernightBook,
-    )
+    shadow_only = portfolio is not None and getattr(args, "shadow_only", False)
+    if portfolio is not None:
+        check_run_kind(state_dir, log_dir, shadow_only=shadow_only)
+    if shadow_only:
+        from .portfolio_runner import ShadowBroker
+
+        # No account lock, no reconciliation, no orders: the broker clock and quotes only.
+        broker = ShadowBroker(
+            client, budgets, Costs(), run_dir=state_dir, identity=identity, clock=time.time_ns
+        )
+    else:
+        broker = PortfolioBroker(
+            client,
+            budgets,
+            Costs(),
+            lambda s: budget_gateway(budgets[s], args.daily_loss, args.max_drawdown),
+            run_dir=state_dir,
+            identity=identity,
+            clock=time.time_ns,
+            book_class=OvernightBook,
+            # A portfolio's books overlap (each may hold its sleeve's capital): the account
+            # needs only the total budget in free cash.
+            total_budget=None if portfolio is None else portfolio.total_budget,
+        )
+    symbols = portfolio.symbols if portfolio is not None else tuple(budgets)
     try:
         config = OvernightConfig(
             name,
-            tuple(budgets),
+            symbols,
             budgets,
             strategy,
             log_dir=log_dir,
@@ -197,7 +304,31 @@ def _run_overnight(args, name, budgets, strategy, identity, client, calendar):
             daily_loss=args.daily_loss,
             max_drawdown=args.max_drawdown,
         )
-        if strategy.name == "news-picks":
+        if strategy.name == "portfolio":
+            from .portfolio_runner import PortfolioRunner
+
+            if portfolio is None:
+                raise ValueError("a portfolio strategy needs its loaded config")
+
+            runner = PortfolioRunner(
+                config,
+                broker,
+                calendar(),
+                portfolio=portfolio,
+                data_root=ROOT / "data" / "ml",
+                log_dir=log_dir,
+                calendar_source=calendar,
+                shadow_only=shadow_only,
+            )
+            sleeves = ", ".join(s.name for s in portfolio.sleeves)
+            print(
+                f"portfolio paper trading as run '{name}': sleeves {sleeves} on "
+                f"{len(symbols)} symbols, ${portfolio.total_budget} sized by the allocator"
+                + ("; SHADOW ONLY: no orders are sent" if shadow_only else "")
+                + "; Ctrl-C cancels orders",
+                flush=True,
+            )
+        elif strategy.name == "news-picks":
             from ..ml.live import NewsPicker
             from .news_picks import NewsPicksRunner
 

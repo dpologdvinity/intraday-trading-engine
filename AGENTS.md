@@ -104,7 +104,8 @@ engine, and C++ tests under ASan/UBSan.
   fees, latency and partial fills. Carried bar prices are not executable quotes.
 - Liquidation uses real subsequent quotes; unresolved inventory cannot disappear.
 - Keep loss, drawdown, exposure, rate, reconciliation and activation guards. Budget
-  paper runs use a separate budget path; fraction-based limits stay unchanged.
+  paper runs use a separate budget path; intraday fraction-based limits stay unchanged, and
+  multi-day portfolio sleeves use the [pre-registered rolling guard](docs/specs/2026-12-22-multiday-guard-preregistration.md).
 - Feature schema v3: 17 float32 features, actions 0 flat / 1 long. Contract changes
   need versioning and fresh experiments; never relabel artifacts.
 - Separate synthetic, replay, dry-run, broker-paper and live evidence. Rule-strategy

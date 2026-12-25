@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -563,5 +564,290 @@ def test_split_rows_without_an_id_stop_the_run_with_the_mismatch(tmp_path, keep_
         with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
             broker.reconcile()
         assert broker.split_ids == set()
+    finally:
+        broker.close()
+
+
+# --- Sleeve-keyed books: several strategies share one paper account ---------------------
+
+
+def sleeved(tmp_path, exchange, budgets=None, identity="run-a"):
+    """A broker whose books are keyed (sleeve, symbol); the risk factory receives that key."""
+    budgets = budgets or {("a", "NVDA"): 300, ("b", "NVDA"): 200, ("b", "AAPL"): 100}
+    return PortfolioBroker(
+        exchange,
+        budgets,
+        Costs(0, 0),
+        lambda key: budget_gateway(budgets[key]),
+        run_dir=tmp_path,
+        identity=identity,
+        clock=lambda: NOW,
+    )
+
+
+def buy_in(book, symbol):
+    """Submit a budget buy on one book (a sleeve's or a legacy stock's)."""
+    quote = Quote("q", NOW, NOW, Decimal("99.99"), Decimal("100.01"), Decimal(500), Decimal(500))
+    intent = make_budget_intent(
+        1, book.account, quote, LIMITS, NOW, budget=book.account.initial_cash, symbol=symbol
+    )
+
+    def snapshot():
+        return Snapshot(
+            quote,
+            SESSION,
+            book.account.position,
+            book.account.mark(quote.mid),
+            book.account.initial_cash,
+            book.account.cash,
+            (),
+        )
+
+    return book.submit(intent, snapshot, NOW)
+
+
+def fill_order(exchange, order_id, price="100"):
+    """Fill one resting order completely (Exchange.fill fills every order of a symbol)."""
+    order = exchange.orders[order_id]
+    qty = Decimal(order["qty"])
+    order.update(status="filled", filled_qty=order["qty"], filled_avg_price=price)
+    exchange.positions[order["symbol"]] = exchange.positions.get(order["symbol"], 0) + qty
+    exchange.cash -= qty * Decimal(price)
+
+
+def test_legacy_state_with_plain_symbol_keys_restores_unchanged(tmp_path):
+    exchange = Exchange()
+    broker = portfolio(tmp_path, exchange)
+    buy(broker, "NVDA")
+    exchange.fill("NVDA")
+    broker.poll()
+    position = broker.book("NVDA").account.position
+    broker.close()
+    (path,) = tmp_path.glob("*.json")
+    saved = json.loads(path.read_text())["state"]["books"]
+    assert set(saved) == {"NVDA", "AAPL"}  # plain symbol keys, the layout the live bots hold
+    resumed = portfolio(tmp_path, exchange)
+    try:
+        assert set(resumed.books) == {("default", "NVDA"), ("default", "AAPL")}
+        assert resumed.book("NVDA") is resumed.book("default", "NVDA")
+        assert resumed.book("NVDA").account.position == position
+        assert resumed.book("NVDA").sleeve == "default"
+        assert resumed.reconcile()
+        resumed.save()
+    finally:
+        resumed.close()
+    assert set(json.loads(path.read_text())["state"]["books"]) == {"NVDA", "AAPL"}
+
+
+def test_sleeve_state_round_trips_and_mixing_layouts_is_refused(tmp_path):
+    exchange = Exchange()
+    broker = sleeved(tmp_path, exchange)
+    assert buy_in(broker.book("a", "NVDA"), "NVDA").allowed
+    broker.close()
+    (path,) = tmp_path.glob("*.json")
+    assert set(json.loads(path.read_text())["state"]["books"]) == {"a/NVDA", "b/NVDA", "b/AAPL"}
+    resumed = sleeved(tmp_path, exchange)
+    try:
+        assert resumed.book("a", "NVDA").pending is not None
+        assert resumed.book("b", "NVDA").pending is None
+        assert resumed.book("a", "NVDA").sleeve == "a"
+    finally:
+        resumed.close()
+    with pytest.raises(ValueError, match="sleeve"):
+        portfolio(tmp_path, exchange)  # plain-symbol budgets against a sleeve run
+    with pytest.raises(ValueError, match="mix"):
+        sleeved(tmp_path, exchange, budgets={("a", "NVDA"): 100, "AAPL": 100})
+
+
+def test_two_sleeves_same_symbol_reconcile_against_summed_position(tmp_path):
+    exchange = Exchange()
+    broker = sleeved(tmp_path, exchange)
+    try:
+        assert buy_in(broker.book("a", "NVDA"), "NVDA").allowed
+        assert buy_in(broker.book("b", "NVDA"), "NVDA").allowed
+        exchange.fill("NVDA")
+        broker.poll()
+        total = (
+            broker.book("a", "NVDA").account.position + broker.book("b", "NVDA").account.position
+        )
+        assert total == exchange.positions["NVDA"] > 0
+        assert broker.positions_by_symbol() == {"NVDA": total, "AAPL": Decimal(0)}
+        assert broker.reconcile()
+        exchange.positions["NVDA"] += 1  # a mismatch belongs to the symbol, not a sleeve
+        with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
+            broker.reconcile()
+        exchange.positions["NVDA"] -= 1
+        exchange.positions["MSFT"] = Decimal(1)
+        with pytest.raises(RuntimeError, match="unexpected broker position: MSFT"):
+            broker.reconcile()
+    finally:
+        broker.close()
+
+
+def test_fill_lands_in_the_submitting_sleeves_book(tmp_path):
+    exchange = Exchange()
+    broker = sleeved(tmp_path, exchange)
+    try:
+        assert buy_in(broker.book("a", "NVDA"), "NVDA").allowed
+        assert buy_in(broker.book("b", "NVDA"), "NVDA").allowed
+        order_b = broker.book("b", "NVDA").pending.intent.client_order_id
+        (b_id,) = [o["id"] for o in exchange.orders.values() if o["client_order_id"] == order_b]
+        fill_order(exchange, b_id)
+        fills = broker.poll()
+        assert [key for key, _ in fills] == [("b", "NVDA")]
+        assert broker.book("b", "NVDA").account.position > 0
+        assert broker.book("a", "NVDA").account.position == 0
+        assert broker.book("a", "NVDA").pending is not None  # sleeve a's order still rests
+        assert broker.reconcile()  # an open order maps to its own sleeve's pending order
+        # An open order whose id belongs to no book (or to another symbol) stops the run.
+        exchange.orders[b_id].update(status="new")
+        with pytest.raises(RuntimeError, match="unexpected broker order"):
+            broker.reconcile()
+    finally:
+        broker.close()
+
+
+def _hold_in(exchange, broker, sleeve, symbol, quantity, price="100"):
+    broker.book(sleeve, symbol).account.execute(Decimal(quantity), Decimal(price), 0, NOW)
+    exchange.positions[symbol] = exchange.positions.get(symbol, Decimal(0)) + Decimal(quantity)
+    exchange.cash -= Decimal(quantity) * Decimal(price)
+
+
+def test_split_and_income_booking_cover_every_sleeve_book(tmp_path):
+    exchange = Exchange()
+    broker = sleeved(tmp_path, exchange)
+    try:
+        _hold_in(exchange, broker, "a", "NVDA", "3")
+        _hold_in(exchange, broker, "b", "NVDA", "1")
+        assert broker.reconcile()
+        a, b = broker.book("a", "NVDA").account, broker.book("b", "NVDA").account
+        exchange.positions["NVDA"] = Decimal(32)  # 8-for-1 on 4 shares held across two sleeves
+        exchange.activities = split_rows("NVDA", "4", "32")
+        assert broker.reconcile()
+        assert (a.position, b.position) == (Decimal(24), Decimal(8))
+        assert a.entry_price == b.entry_price == Decimal("12.5")
+        assert a.splits[0]["source"] == b.splits[0]["source"]
+        assert broker.reconcile()  # booked once
+        # A dividend goes to the sleeves that hold the shares, pro rata by quantity.
+        exchange.cash += Decimal("0.40")
+        exchange.activities = [
+            *exchange.activities,
+            {"id": "d1", "activity_type": "DIV", "symbol": "NVDA", "net_amount": "0.40"},
+        ]
+        assert broker.reconcile()
+        assert Decimal(str(a.income[0]["amount"])) == Decimal("0.30")
+        assert Decimal(str(b.income[0]["amount"])) == Decimal("0.10")
+        assert broker.reconcile()
+    finally:
+        broker.close()
+
+
+def test_fees_are_split_over_the_sleeves_that_sold(tmp_path):
+    exchange = Exchange()
+    broker = sleeved(tmp_path, exchange)
+    try:
+        _hold_in(exchange, broker, "a", "NVDA", "3")
+        _hold_in(exchange, broker, "b", "NVDA", "1")
+        assert broker.reconcile()
+        stamp = NOW  # sells on the fee's date: a sold 3 at 100, b sold 1 at 100
+        for sleeve, qty in (("a", "-3"), ("b", "-1")):
+            broker.book(sleeve, "NVDA").account.execute(Decimal(qty), Decimal(100), 0, stamp)
+        exchange.positions["NVDA"] = Decimal(0)
+        exchange.cash += Decimal(400)
+        day = datetime.fromtimestamp(NOW / 1e9, UTC).astimezone(ZoneInfo("America/New_York"))
+        exchange.cash -= Decimal("0.04")
+        exchange.activities = [
+            {
+                "id": "f1",
+                "activity_type": "FEE",
+                "net_amount": "-0.04",
+                "date": day.date().isoformat(),
+            }
+        ]
+        assert broker.reconcile()
+        a, b = broker.book("a", "NVDA").account, broker.book("b", "NVDA").account
+        assert Decimal(str(a.income[0]["amount"])) == Decimal("-0.03")
+        assert Decimal(str(b.income[0]["amount"])) == Decimal("-0.01")
+    finally:
+        broker.close()
+
+
+def test_journal_paths_and_start_metadata_follow_the_run_layout(tmp_path):
+    log_dir = tmp_path / "logs"
+    legacy = portfolio(tmp_path / "legacy", Exchange())
+    try:
+        book = legacy.book("NVDA")
+        assert legacy.journal_path(log_dir, book, 7) == log_dir / "NVDA-7.jsonl"
+        assert legacy.journal_metadata(book) == {}
+    finally:
+        legacy.close()
+    sleeves = sleeved(tmp_path / "sleeves", Exchange())
+    try:
+        book = sleeves.book("b", "AAPL")
+        assert sleeves.journal_path(log_dir, book, 7) == log_dir / "b" / "AAPL-7.jsonl"
+        assert sleeves.journal_metadata(book) == {"sleeve": "b"}
+    finally:
+        sleeves.close()
+
+
+@pytest.mark.parametrize("sleeve", ["", "a/b", "..", "a b", "x.y"])
+def test_unsafe_sleeve_names_are_refused(tmp_path, sleeve):
+    with pytest.raises(ValueError, match="sleeve name"):
+        sleeved(tmp_path, Exchange(), budgets={(sleeve, "NVDA"): 100})
+
+
+def test_status_rows_carry_sleeve(tmp_path):
+    from hft.logs import EventLog
+    from hft.trading.status import format_status, stock_rows
+
+    root = tmp_path
+    state_dir, log_dir = root / ".state" / "trade" / "demo", root / "logs" / "trade" / "demo"
+    broker = sleeved(state_dir, Exchange())
+    try:
+        for book in broker.books.values():
+            log = EventLog(broker.journal_path(log_dir, book, 5), clock=lambda: NOW)
+            log.write("start", event_ns=NOW, **broker.journal_metadata(book))
+            log.write("equity", event_ns=NOW, equity="150", cash="100", position="0")
+            log.close()
+    finally:
+        broker.close()
+    rows = stock_rows(root, "demo")
+    assert [(r["sleeve"], r["symbol"]) for r in rows] == [
+        ("a", "NVDA"),
+        ("b", "NVDA"),
+        ("b", "AAPL"),
+    ]
+    assert {(r["sleeve"], r["symbol"]): r["equity"] for r in rows}[("b", "AAPL")] == "150.00"
+    assert "sleeve" in format_status(root, "demo")
+    # A legacy run reports sleeve "default" and its text layout is unchanged.
+    legacy_state = root / ".state" / "trade" / "old"
+    old = portfolio(legacy_state, Exchange())
+    old.close()
+    old_rows = stock_rows(root, "old")
+    assert {r["sleeve"] for r in old_rows} == {"default"}
+    assert "sleeve" not in format_status(root, "old")
+
+
+def test_a_split_that_leaves_a_sleeve_a_non_terminating_quantity_is_refused(tmp_path):
+    """1-for-3 reverse split over sleeves holding 1 and 2 shares: 1/3 and 2/3 cannot be
+    ledger quantities, so nothing is scaled or saved and the run stops for review."""
+    exchange = Exchange()
+    broker = sleeved(tmp_path, exchange)
+    try:
+        _hold_in(exchange, broker, "a", "NVDA", "1")
+        _hold_in(exchange, broker, "b", "NVDA", "2")
+        assert broker.reconcile()
+        broker.save()
+        before = {key: book.account.to_state() for key, book in broker.books.items()}
+        exchange.positions["NVDA"] = Decimal(1)
+        exchange.activities = split_rows("NVDA", "3", "1")
+        with pytest.raises(RuntimeError, match="inventory mismatch: NVDA"):
+            broker.reconcile()
+        assert {key: book.account.to_state() for key, book in broker.books.items()} == before
+        assert broker.split_ids == set()
+        (path,) = tmp_path.glob("*.json")
+        saved = json.loads(path.read_text())["state"]["books"]
+        assert saved["a/NVDA"]["account"]["position"] == "1"
+        assert saved["b/NVDA"]["account"]["position"] == "2"
     finally:
         broker.close()

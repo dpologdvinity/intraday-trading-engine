@@ -257,10 +257,108 @@ state to a private backup repository (`HFT_RECORDS`, default
 30 16 * * 1-5 cd ~/git/hft && scripts/record_paper_day.sh news-picks >> tmp/record.log 2>&1
 ```
 
+For a portfolio run (`--strategy portfolio:<config>`) the same script works with
+`portfolio` as the name (`docs/portfolio-forward.md`). Its record adds a per-sleeve table
+with each sleeve's return on its own allocator capital, the weekly allocator weights read
+from `logs/trade/<name>/allocator.jsonl`, and the portfolio return per month. The return is
+chain-linked over the session marks: each mark is measured on the capital (or held value, if
+larger) of the previous mark, so a weekly reweight is neither a gain nor a loss. This is the
+construction of the multi-day guard's return index, and the dashboard shows the same number
+(`hft/trading/sleeve_return.py`). It is unavailable ("-") until a sleeve has two marks. The
+dashboard's paper trading panel shows a Sleeves table (weight, capital, return on capital,
+positions) and the latest allocation reasons.
+![Sleeves table in the paper trading panel on synthetic demo data](img/portfolio-sleeves.png)
+
 The record lists market days on which the run wrote no journal row as "bot not
 running". The `Paper bot watch` workflow (`.github/workflows/paper-watch.yml`) checks
 at 19:30 ET on market days that today's row exists and is healthy, and fails (GitHub
 emails the repository owner) otherwise.
+
+### Portfolio paper run
+
+`--strategy portfolio:<config>` runs the momentum and fallback sleeves of
+`configs/portfolio-paper.toml` on one paper account, sized by the weekly allocator
+(schedule and rules: `hft/trading/portfolio_runner.py`; multi-day guard:
+[trading spec](trading-spec.md#multi-day-sleeves)). It needs at least the config's
+`total_budget` ($5,000) in free cash and a flat account with no open orders, because the
+runner refuses to start beside foreign positions. A changed config needs a new run name. A held name is not topped up when its weight
+rises; it only shrinks via trims and grows again after a full exit. This diverges from the
+backtester, which resizes exactly (issue #32).
+
+```bash
+# Shadow only: no orders, no account lock, no reconciliation; journals and allocator rows are written
+python -m hft trade --paper --strategy portfolio:configs/portfolio-paper.toml --name portfolio-shadow --shadow-only
+# Real paper orders (only after the shadow session is clean and the owner approves).
+# Shadow and real runs never share a run name: the command refuses to mix them.
+python -m hft trade --paper --strategy portfolio:configs/portfolio-paper.toml --name portfolio
+python -m hft trade --status
+.venv/bin/python scripts/paper_report.py --run portfolio --markdown docs/portfolio-forward.md
+scripts/record_paper_day.sh portfolio          # evening: forward record plus backup of logs and state
+```
+
+`tmp/start-portfolio.sh` (Git-ignored, same style as the news-picks and momentum start
+scripts) starts the run detached on cores 4-5 with `setsid`, writes `tmp/<run>.pid` and checks
+after 60 seconds that it is alive. `SHADOW=1` (default) adds `--shadow-only`; `SHADOW=0`
+trades. `PORTFOLIO_ACCOUNT=2` maps the `ALPACA_PAPER2_*` keys onto `ALPACA_PAPER_*` (default:
+account 1). `RUN` and `CONFIG` override the run name (default `portfolio`) and config file.
+
+```bash
+tmp/start-portfolio.sh                                   # shadow, account 1
+SHADOW=0 PORTFOLIO_ACCOUNT=2 tmp/start-portfolio.sh      # real paper orders on account 2
+kill -TERM $(cat tmp/portfolio.pid)                      # stop
+```
+
+Stopping cancels open orders and keeps positions; a restart with the same name resumes them.
+A shadow run holds nothing, so it can run beside another bot on the same account, but it
+uses its own run name and its journals never mix with a real run's. Cron lines for the
+watchdog and the evening record, modelled on the momentum ones. They start a shadow run (the
+script's default), which is safe to copy as is:
+
+```bash
+*/10 7-16 * * 1-5 cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:" >/dev/null || tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
+@reboot sleep 90; cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:" >/dev/null || tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
+40 16 * * 1-5 cd ~/git/hft && taskset -c 4,5 nice -n 19 scripts/record_paper_day.sh portfolio-shadow >> tmp/record.log 2>&1
+```
+
+Only after the owner approves the real start, prefix `SHADOW=0 PORTFOLIO_ACCOUNT=2` to
+`tmp/start-portfolio.sh` in both watchdog lines and record `portfolio` instead of
+`portfolio-shadow` (the real run's name). The watchdog's `pgrep` pattern matches a
+shadow and a real run alike, so a running shadow process suppresses a real start and the
+reverse; switch by stopping the shadow run first.
+
+Resetting a halted sleeve's multi-day guard is a load-edit-save of the saved state through
+`AccountStateStore` (never a hand edit: the file's checksum would fail closed with "corrupt
+account state"); the exact command is in the trading spec under "Multi-day sleeves". With no sleeve funded, the first weeks hold
+the fallback basket plus the momentum sleeve at the 5% probation weight; that is the allocator
+working as designed, not a fault.
+
+**Dry start (2026-12-21, 22:45 ET, market closed).** An off-hours shadow-only start from a
+clean worktree, to prove the runner starts, writes its files, sends nothing and stops on
+SIGTERM. The full-session shadow run follows after the merge (next step below).
+
+```bash
+timeout 120 taskset -c 0-3,6-9 .venv/bin/python -m hft trade --paper \
+    --strategy portfolio:configs/portfolio-paper.toml --name portfolio-shadow-check --shadow-only
+```
+
+The order counts came from inline GET calls through `hft.broker.AlpacaClient` to
+`/v2/orders` (open and all, limit 500) and `/v2/positions`, run before and after.
+
+| Observed | Result |
+| --- | --- |
+| Banner | `sleeves fallback, momentum on 68 symbols, $5000 sized by the allocator; SHADOW ONLY: no orders are sent` |
+| Exit | `timeout` ended it after 120 s (exit 124); the SIGTERM handler printed `"stopped": true` and the 136 books (68 per sleeve), all flat |
+| Journals | 136 files, one per (sleeve, symbol), each a `start` row and a `finish` row; no order rows |
+| `allocator.jsonl` | one row for session 2026-12-22: fallback 0.95, momentum 0.05, reason `probation`, 1,489 validation days, 271 trials, no PBO, 0 paper sessions |
+| State | one file keyed by account hash with the saved weights; no decisions yet |
+| Orders | before: 0 open, 498 total, 0 positions; after: 0 open, 498 total, 0 positions |
+
+Off hours the runner idles: bars are rebuilt and decisions made only after the 08:55
+refresh of a session, so this check did not cover them. `load_live_bars` was run separately
+against `data/ml` (69 symbols, last bar 2026-12-18). The temporary journals and state were
+deleted afterwards. **Next step:** after the merge, a detached full-session shadow run from
+the main checkout (`tmp/start-portfolio.sh`, shadow on), checked with `paper_report.py
+--run portfolio` and the dashboard panel before the owner removes `--shadow-only`.
 
 ## Live activation and operations
 

@@ -1,0 +1,351 @@
+"""Configuration of a portfolio paper run: one TOML file names the budget, sleeves and schedule.
+
+`--strategy portfolio:<config.toml>` reads this file. Example (`configs/portfolio-paper.toml`):
+
+    total_budget = 5000            # dollars the whole portfolio sizes against
+    k = 2.0                        # edge gate: claimed edge >= k x round-trip cost
+    universe = "ml"                # or: symbols = ["AAPL", "MSFT", ...]
+    refresh_time = "08:55"         # New York time of the daily bar refresh
+    trade_window = ["09:31", "10:30"]
+    allocate_weekday = 0           # Monday: the weekly allocator step, before the open
+
+    [allocator]                    # any `AllocatorConfig` field
+    probation = 0.05
+
+    [multiday_drawdown]            # rolling 60-session limit, required for every traded sleeve
+    momentum = 0.08
+    fallback = 0.10
+
+    [[sleeves]]
+    name = "fallback"
+    kind = "fallback"              # momentum | fallback | series
+    fraction = 1.0
+    names = 5
+    trend_window = 200
+
+    [[sleeves]]
+    name = "momentum"
+    kind = "momentum"
+    fraction = 0.40
+    top = 10
+    validation_series = "artifacts/portfolio/momentum-oos"
+
+Semantics:
+
+- `fraction` is the largest share of `total_budget` a sleeve may hold; its allocator weight
+  is clipped to it. The non-fallback fractions must sum to at most 1. The single fallback
+  sleeve receives the allocator's remainder, clipped to its own fraction.
+- Every traded sleeve (momentum, fallback) gets one book per symbol. A book's budget is
+  its sleeve's whole capital, `fraction x total_budget`, as a soft cap (see
+  `book_budgets`): the books of one sleeve share that capital, so their budgets overlap.
+  The broker's start check needs only `total_budget` in free cash (the non-fallback
+  fractions sum to at most 1 and the fallback gets only the remainder). In a portfolio run
+  the operative limits are the account-wide `AccountGuard` (daily loss on `total_budget`
+  plus profit; its 5% drawdown latch is off while every traded sleeve is multi-day), the
+  broker's own cash check on every buy and the per-sleeve multi-day drawdown guard. The
+  per-book budget gateway limits (fractions of a book's budget) are not operative.
+- The run identity hashes this file's bytes. Things it only points to are not part of
+  the identity: the membership of `universe = "ml"` (`hft.ml.universe`) and the contents
+  of `validation_series` directories (the evidence is expected to change).
+- `validation_series` is a directory with `oos-daily.npy`, `oos-dates.npy` and
+  `config.json` (the `scripts/portfolio_backtest.py --series` layout), relative to the
+  repository root. It may be absent: the runner then treats the validation evidence as
+  empty (the sleeve cannot be funded through the deflated Sharpe; the paper route works).
+- `pbo` (optional, per sleeve) is the sleeve's estimated probability of backtest
+  overfitting. Without it the deflated Sharpe cannot fund the sleeve.
+- `series` sleeves are validation series only: they have no live trader and no books.
+- `multiday_drawdown` is parsed and validated here and REQUIRED for every traded sleeve
+  (momentum, fallback), because the account's 5% latch is off for multi-day sleeves and
+  this limit is their only drawdown bound. `hft/trading/multiday_guard.py` enforces it (a
+  rolling 60-session limit that blocks the sleeve's entries, never its exits). `series`
+  sleeves hold nothing and take no limit.
+"""
+
+import math
+import re
+import tomllib
+from dataclasses import dataclass, field, fields
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
+from pathlib import Path
+from typing import Literal
+
+from ..portfolio.allocator import AllocatorConfig
+from .broker import SLEEVE_NAME, BookKey
+from .multiday_guard import MULTIDAY_KINDS
+
+ROOT = Path(__file__).resolve().parents[2]
+SleeveKind = Literal["momentum", "fallback", "series"]
+KINDS: tuple[str, ...] = ("momentum", "fallback", "series")
+TRADED_KINDS = frozenset({"momentum", "fallback"})
+# Per-kind parameters and their defaults; `fraction` and `pbo` are accepted for every kind.
+KIND_PARAMS: dict[str, dict[str, int]] = {
+    "momentum": {"top": 10},
+    "fallback": {"names": 5, "trend_window": 200},
+    "series": {},
+}
+SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}")
+CLOCK_TIME = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
+TOP_LEVEL = frozenset(
+    {
+        "total_budget",
+        "k",
+        "universe",
+        "symbols",
+        "refresh_time",
+        "trade_window",
+        "allocate_weekday",
+        "allocator",
+        "multiday_drawdown",
+        "sleeves",
+    }
+)
+SLEEVE_KEYS = frozenset({"name", "kind", "validation_series", "shadow_when_unfunded"})
+FRACTION_TOLERANCE = 1e-9
+CENT = Decimal("0.01")
+
+
+def _positive_int(name: str, value: object) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError(f"{name} must be a positive whole number")
+    return value
+
+
+def _fraction(name: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number")
+    value = float(value)
+    if not (math.isfinite(value) and 0 < value <= 1):
+        raise ValueError(f"{name} must be in (0, 1]")
+    return value
+
+
+@dataclass(frozen=True)
+class SleeveConfig:
+    """One sleeve: `params` holds `fraction`, the optional `pbo` and the kind's parameters
+    (`top` for momentum, `names` and `trend_window` for the fallback), defaults filled in."""
+
+    name: str
+    kind: SleeveKind
+    params: dict
+    validation_series: Path | None
+    shadow_when_unfunded: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not SLEEVE_NAME.fullmatch(self.name):
+            raise ValueError(f"invalid sleeve name: {self.name!r}")
+        if self.kind not in KINDS:
+            raise ValueError(f"sleeve {self.name}: unknown kind {self.kind!r}; use {KINDS}")
+        allowed = {"fraction", "pbo", *KIND_PARAMS[self.kind]}
+        unknown = set(self.params) - allowed
+        if unknown:
+            raise ValueError(f"sleeve {self.name}: unknown settings {sorted(unknown)}")
+        params = {**KIND_PARAMS[self.kind], "fraction": 1.0, **self.params}
+        params["fraction"] = _fraction(f"sleeve {self.name}: fraction", params["fraction"])
+        for key in KIND_PARAMS[self.kind]:
+            params[key] = _positive_int(f"sleeve {self.name}: {key}", params[key])
+        if params.get("pbo") is not None:
+            pbo = params["pbo"]
+            if isinstance(pbo, bool) or not isinstance(pbo, (int, float)) or not 0 <= pbo <= 1:
+                raise ValueError(f"sleeve {self.name}: pbo must be in [0, 1]")
+            params["pbo"] = float(pbo)
+        if self.kind == "series" and self.validation_series is None:
+            raise ValueError(f"sleeve {self.name}: a series sleeve needs validation_series")
+        if not isinstance(self.shadow_when_unfunded, bool):
+            raise TypeError(f"sleeve {self.name}: shadow_when_unfunded must be true or false")
+        object.__setattr__(self, "params", params)
+
+    @property
+    def fraction(self) -> float:
+        """Largest share of the total budget this sleeve may hold."""
+        return self.params["fraction"]
+
+    @property
+    def pbo(self) -> float | None:
+        """Estimated probability of backtest overfitting, or None when unknown."""
+        return self.params.get("pbo")
+
+    @property
+    def traded(self) -> bool:
+        """True for sleeves with a live trader and books (momentum, fallback)."""
+        return self.kind in TRADED_KINDS
+
+    @property
+    def slots(self) -> int:
+        """Most names the sleeve holds at once (0 for series sleeves, which hold none)."""
+        if self.kind == "momentum":
+            return self.params["top"]
+        if self.kind == "fallback":
+            return self.params["names"]
+        return 0
+
+
+@dataclass(frozen=True)
+class PortfolioConfig:
+    """A validated portfolio run configuration (see the module docstring)."""
+
+    total_budget: Decimal
+    k: float
+    sleeves: tuple[SleeveConfig, ...]
+    allocator: AllocatorConfig
+    refresh_time: str = "08:55"
+    trade_window: tuple[str, str] = ("09:31", "10:30")
+    allocate_weekday: int = 0
+    multiday_drawdown: dict[str, float] = field(default_factory=dict)
+    symbols: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        budget = self.total_budget
+        if not isinstance(budget, Decimal) or not budget.is_finite() or budget <= 0:
+            raise ValueError("total_budget must be a positive dollar amount")
+        if isinstance(self.k, bool) or not isinstance(self.k, (int, float)):
+            raise TypeError("k must be a number")
+        if not (math.isfinite(self.k) and self.k >= 0):
+            raise ValueError("k must be finite and not negative")
+        names = [s.name for s in self.sleeves]
+        if len(set(names)) != len(names):
+            raise ValueError("sleeve names must be unique")
+        if [s.kind for s in self.sleeves].count("fallback") != 1:
+            raise ValueError(
+                "a portfolio needs exactly one fallback sleeve (it gets the remainder)"
+            )
+        others = sum(s.fraction for s in self.sleeves if s.kind != "fallback")
+        if others > 1 + FRACTION_TOLERANCE:
+            raise ValueError(f"sleeve fractions other than the fallback sum to {others:g} > 1")
+        for value in (self.refresh_time, *self.trade_window):
+            if not isinstance(value, str) or not CLOCK_TIME.fullmatch(value):
+                raise ValueError(f"times are HH:MM (New York), got {value!r}")
+        if len(self.trade_window) != 2 or self.trade_window[0] >= self.trade_window[1]:
+            raise ValueError("trade_window must be [start, end] with start before end")
+        if self.refresh_time >= self.trade_window[0]:
+            raise ValueError("refresh_time must come before the trade window")
+        weekday = self.allocate_weekday
+        if isinstance(weekday, bool) or not isinstance(weekday, int) or not 0 <= weekday <= 4:
+            raise ValueError("allocate_weekday must be 0 (Monday) to 4 (Friday)")
+        traded = {s.name for s in self.sleeves if s.traded}
+        for sleeve in self.sleeves:
+            multiday = sleeve.traded and sleeve.kind in MULTIDAY_KINDS
+            if multiday and sleeve.name not in self.multiday_drawdown:
+                raise ValueError(
+                    f"multiday_drawdown needs a limit for the traded sleeve {sleeve.name!r}: "
+                    "the account's 5% latch is off for multi-day sleeves, so this limit is "
+                    "their only drawdown bound"
+                )
+        for sleeve, limit in self.multiday_drawdown.items():
+            if sleeve not in traded:
+                raise ValueError(f"multiday_drawdown names an unknown traded sleeve: {sleeve!r}")
+            _fraction(f"multiday_drawdown.{sleeve}", limit)
+            if limit >= 1:
+                raise ValueError(f"multiday_drawdown.{sleeve} must be below 1")
+        if not self.symbols or len(set(self.symbols)) != len(self.symbols):
+            raise ValueError("the portfolio needs at least one symbol, each listed once")
+        for symbol in self.symbols:
+            if not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol):
+                raise ValueError(f"invalid symbol: {symbol!r}")
+
+    @property
+    def fallback(self) -> SleeveConfig:
+        """The fallback sleeve, which receives the allocator's remainder."""
+        return next(s for s in self.sleeves if s.kind == "fallback")
+
+
+def book_budgets(config: PortfolioConfig) -> dict[BookKey, Decimal]:
+    """Dollar budget per `(sleeve, symbol)` book: the sleeve's capital, `fraction x total`.
+
+    Every traded sleeve gets a book for every symbol, because any symbol may be chosen, and
+    each book may hold up to the sleeve's whole capital (a soft cap; the books of a sleeve
+    share it). The sum over books is therefore not the cash the run needs: the broker is
+    started with `total_budget` for that, and the runner sizes positions against
+    `total_budget`, never against book cash. Cents are rounded down.
+    """
+    budgets: dict[BookKey, Decimal] = {}
+    for sleeve in config.sleeves:
+        if not sleeve.traded:
+            continue
+        per_book = config.total_budget * Decimal(str(sleeve.fraction))
+        per_book = per_book.quantize(CENT, ROUND_DOWN)
+        if per_book <= 0:
+            raise ValueError(f"sleeve {sleeve.name}: book budget rounds to zero")
+        for symbol in config.symbols:
+            budgets[(sleeve.name, symbol)] = per_book
+    return budgets
+
+
+def _symbols(data: dict) -> tuple[str, ...]:
+    """The explicit `symbols` list, or `universe = "ml"` for the ML universe's tickers."""
+    if ("universe" in data) == ("symbols" in data):
+        raise ValueError('name the symbols with either symbols = [...] or universe = "ml"')
+    if "universe" in data:
+        if data["universe"] != "ml":
+            raise ValueError(f'unknown universe {data["universe"]!r}; use "ml"')
+        from ..ml.universe import UNIVERSE
+
+        return tuple(s.ticker for s in UNIVERSE if not s.trade_only)
+    symbols = data["symbols"]
+    if not isinstance(symbols, list):
+        raise TypeError("symbols must be a list of tickers")
+    return tuple(str(s).strip().upper() for s in symbols)
+
+
+def _sleeve(table: object, root: Path) -> SleeveConfig:
+    if not isinstance(table, dict):
+        raise TypeError("each [[sleeves]] entry must be a table")
+    if "name" not in table or "kind" not in table:
+        raise ValueError("each sleeve needs a name and a kind")
+    series = table.get("validation_series")
+    if series is not None and not isinstance(series, str):
+        raise ValueError(f"sleeve {table['name']}: validation_series must be a path string")
+    path = None if series is None else Path(series)
+    if path is not None and not path.is_absolute():
+        path = root / path
+    params = {k: v for k, v in table.items() if k not in SLEEVE_KEYS}
+    return SleeveConfig(
+        name=table["name"],
+        kind=table["kind"],
+        params=params,
+        validation_series=path,
+        shadow_when_unfunded=table.get("shadow_when_unfunded", True),
+    )
+
+
+def load_config(path: Path, *, root: Path | None = None) -> PortfolioConfig:
+    """Read and validate a portfolio TOML file; relative paths resolve against `root`
+    (default: the repository root). Raises `ValueError` naming the first problem
+    (`TypeError` for a value of the wrong type)."""
+    root = ROOT if root is None else Path(root)
+    try:
+        data = tomllib.loads(Path(path).read_text())
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f"{path}: invalid TOML: {error}") from None
+    unknown = set(data) - TOP_LEVEL
+    if unknown:
+        raise ValueError(f"unknown portfolio settings: {sorted(unknown)}")
+    try:
+        total_budget = Decimal(str(data["total_budget"]))
+    except KeyError:
+        raise ValueError("total_budget is required") from None
+    except InvalidOperation:
+        raise ValueError("total_budget must be a dollar amount") from None
+    allocator_table = data.get("allocator", {})
+    known = {f.name for f in fields(AllocatorConfig)}
+    if not isinstance(allocator_table, dict) or set(allocator_table) - known:
+        raise ValueError(f"[allocator] accepts only {sorted(known)}")
+    sleeves = data.get("sleeves")
+    if not isinstance(sleeves, list) or not sleeves:
+        raise ValueError("at least one [[sleeves]] entry is required")
+    window = data.get("trade_window", ["09:31", "10:30"])
+    if not isinstance(window, list) or len(window) != 2:
+        raise ValueError("trade_window must be [start, end]")
+    drawdown = data.get("multiday_drawdown", {})
+    if not isinstance(drawdown, dict):
+        raise TypeError("[multiday_drawdown] must be a table of sleeve = limit")
+    return PortfolioConfig(
+        total_budget=total_budget,
+        k=data.get("k", 2.0),
+        sleeves=tuple(_sleeve(table, root) for table in sleeves),
+        allocator=AllocatorConfig(**allocator_table),
+        refresh_time=data.get("refresh_time", "08:55"),
+        trade_window=(window[0], window[1]),
+        allocate_weekday=data.get("allocate_weekday", 0),
+        multiday_drawdown=dict(drawdown),
+        symbols=_symbols(data),
+    )

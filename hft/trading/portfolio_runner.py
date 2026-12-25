@@ -1,0 +1,1290 @@
+"""Portfolio paper runner: several strategy sleeves on one paper account, sized by evidence.
+
+`--strategy portfolio:<config.toml>` (`hft/trading/portfolio_config.py`) runs every sleeve of
+the config in one process on one Alpaca paper account. Each `(sleeve, symbol)` pair has its
+own book (`PortfolioBroker` in sleeve mode), so two sleeves may hold the same stock and the
+broker's position is reconciled against their sum.
+
+Schedule of a session (New York times from the config):
+
+- `refresh_time` (08:55), once per session: `refresh` downloads the daily bars through
+  yesterday (`hft.portfolio.live_bars.refresh_daily`), then the bars are rebuilt from disk
+  (`load_live_bars`). After a restart in the same session only the rebuild runs. Without
+  this session's bars nothing trades.
+- Weekly allocator step: on the first session of an ISO week on or after
+  `allocate_weekday` (and whenever no weights are saved yet), `_allocate` builds each
+  sleeve's evidence (validation series plus this run's paper record) and calls
+  `hft.portfolio.allocator.allocate`. The decision and its inputs go to
+  `<log dir>/allocator.jsonl`; the applied weights are saved in `extra["portfolio"]`.
+  Each weight is clipped to the sleeve's `fraction` (a clipped excess stays in cash) and
+  the fallback gets the allocator's remainder. A `series` sleeve takes part in the
+  allocation but has no live trader, so its weight also stays in cash.
+- `trade_window` (09:31-10:30): once per session the account guard is checked, today's
+  open (the latest trade) is appended to the bars (`with_today_open`), each sleeve decides
+  and the books are marked; then orders move each trading sleeve's books toward their
+  targets. After the window, unfilled entry limits are cancelled.
+
+Decisions follow the backtester's hold rule (`hft.portfolio.backtest`): a non-empty target
+list replaces the sleeve's holdings, `[]` keeps them, except on a month's first row where it
+means cash. The runner evaluates the rows after the sleeve's last saved decision, up to
+`hold + 3` rows back, so a decision missed while the machine was off is made up from the
+row it was due on (closes of past rows are known, so this stays causal). Today's row holds
+only the open. New names must clear the edge gate (`k` times the round-trip cost on traded,
+unadjusted prices); names already held are kept, and exempt sleeves (the fallback) skip it.
+
+Sizing: a target of weight `w` in a sleeve with allocator weight `a` is worth
+`w x a x total_budget` dollars. Exits come first and depend on no data step: on every tick
+in the window, names missing from the sleeve's saved decision (or all of a sleeve whose
+weight is 0) are sold with day market orders, retried each minute, even when the morning
+refresh, the bars or today's quotes failed. In a session with a new decision or a new
+allocation, a holding worth more than `1 + TRIM_BAND` times its target is sold down once;
+between them weights drift, as in the backtester. New names are bought with marketable
+day limits 1% above the latest trade (`DAY_LIMIT`), each attempted once per decision: in
+the deciding session, or in a later one if that session never reached the buy (a crash,
+the 2% halt, no quotes all window, a multi-day halt released later in the month, or a
+weekly allocation that funds a previously unfunded sleeve; the decision's `entered` and
+`entries_session` record this). Like the backtester, which drops an unfilled buy and
+keeps its weight in cash, a buy cancelled at the end of the window is not retried until
+the next decision. A buy larger than the book's cash is capped and logged. A held name is not topped up when its weight
+rises; it only shrinks via trims and grows again after a full exit. This diverges from the
+backtester, which resizes exactly (issue #32). A held name with no known trade price is
+never marked or trimmed at its entry price: the session's mark waits and is retried.
+
+Timing versus the backtester: live decides on the month's first session with closes
+through the prior session and fills that morning; the backtester decides after that
+session's close and fills at the next open, one session later. Momentum picks are
+identical; the fallback trend check sees one more close in the backtest.
+
+Budgets: every `(sleeve, symbol)` book has its sleeve's whole capital as a soft cap
+(`portfolio_config.book_budgets`), and the account needs only `total_budget` in free cash.
+The operative limits are the account-wide `AccountGuard`, the broker's cash check on every
+buy and the per-sleeve multi-day guard; the per-book gateway limits are not.
+
+Shadow tracking: a sleeve at weight 0 (with `shadow_when_unfunded`) places no orders. Each
+session it journals `shadow` rows (`sleeve`, `symbol`, `target_weight`, `open`, `session`)
+for its targets and for names it dropped since the last row. `paper_daily` turns them into
+open-to-open returns, minus one side of the cost per unit of weight changed. Trading
+sleeves journal `equity` rows with `session` and `sleeve_capital` at each session's mark,
+and `paper_daily` returns the change of the sleeve's summed book equity divided by the
+capital it had. Only COMPLETED sessions count (session id before the current one). Shadow
+returns are paper evidence for the defund and recovery check only, never for funding
+(`SleeveEvidence.tracked_daily`).
+
+Restarts: every order step is recorded in `attempted` as `(sleeve, symbol, session, step)`
+and the current session's keys are saved, so a restart in the same session never re-sends
+an entry. Decisions, weights, the refresh and the mark are saved too.
+
+`--shadow-only` (`ShadowBroker`): every sleeve is shadow, no order can be sent (a book's
+`submit_order` raises), positions and cash are never reconciled (the run holds none) and the
+paper account's state lock is never taken, so it can run beside another bot on the same
+account. It reads only the broker's trading calendar (and clock) and the latest quotes,
+and still writes journals, shadow rows and `allocator.jsonl`.
+
+The account-wide `AccountGuard` is measured on `total_budget + profit` of all books, not on
+the books' idle cash. Its 2% daily loss halt applies to the whole account. Its 5% peak
+drawdown latch is built for runs that flatten daily and is OFF here whenever every traded
+sleeve is multi-day (`MULTIDAY_KINDS`: momentum and fallback), because it would override
+the per-sleeve guards with a permanent halt; it would stay on if a traded intraday sleeve
+existed. Instead, each traded multi-day sleeve named in the config's `multiday_drawdown`
+gets a `MultiDayGuard` (`hft/trading/multiday_guard.py`, pre-registered in
+`docs/specs/2026-12-22-multiday-guard-preregistration.md`). At each session's mark the
+runner feeds it the sleeve's return index: the index is multiplied by `1 + (profit now -
+profit at the last mark) / capital at the last mark` (profit is the sum of the sleeve's
+books' marked equity minus initial cash, so weekly resizing never reads as a loss). A halt
+blocks only that sleeve's NEW ENTRIES (`_rebalance`); `_exits`, trims and every other
+sleeve are unaffected. Each guard and its index are saved in `extra["portfolio"]["multiday"]`
+with the mark, so a restart neither forgets a halt nor counts a session twice. The config
+requires a limit for every traded multi-day sleeve, since this guard is their only drawdown
+bound. A halt is released only by a strict new high above the peak it began at; the index
+is divided by `max(allocator capital, marked held value)` of the previous mark. Paper only.
+"""
+
+import asyncio
+import json
+import time
+from datetime import date, datetime, timedelta
+from datetime import time as clock_time
+from decimal import ROUND_DOWN, Decimal
+from itertools import pairwise
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+from ..account import Account
+from ..broker import BrokerIntegrityError
+from ..ideas.signals import Bars
+from ..logs import EventLog
+from ..portfolio.allocator import AllocatorLog, SleeveEvidence, allocate
+from ..portfolio.live_bars import load_live_bars, refresh_daily, with_today_open
+from ..portfolio.sleeve import (
+    Horizon,
+    SeriesSleeve,
+    SleeveView,
+    Target,
+    edge_gate,
+    round_trip_cost_bps,
+)
+from ..portfolio.sleeves.fallback import FallbackSleeve
+from ..portfolio.sleeves.momentum import MomentumSleeve
+from ..state import AccountStateStore
+from .broker import BookKey, PortfolioBroker
+from .budget import AccountGuard
+from .multiday_guard import MULTIDAY_KINDS, MultiDayGuard
+from .overnight import (
+    CASH_USE,
+    DAY_LIMIT,
+    MINIMUM_NOTIONAL,
+    MINUTE,
+    NS,
+    QUANTITY_STEP,
+    STUCK_ORDER_NS,
+    OvernightRunner,
+    last_trade_prices,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+IDEA_LEDGER = ROOT / "docs" / "research" / "idea-ledger.md"
+NEW_YORK = ZoneInfo("America/New_York")
+TRIM_BAND = Decimal("0.25")  # on a resizing session, sell down a holding above 125% of target
+LOOKBACK_EXTRA = 3  # rows beyond `hold` searched for a missed decision (months of 23 rows)
+RETRY_NS = 10 * MINUTE  # after a failed refresh or bars rebuild
+PRICE_RETRY_NS = 10 * NS  # after a failed quote fetch (the data rate limit)
+WEIGHT_TOLERANCE = 1e-9
+
+
+class ShadowOrderError(BrokerIntegrityError):
+    """An order reached a shadow-only book: a bug, so the run stops."""
+
+
+def at_new_york(session_id: str, hhmm: str) -> int:
+    """UTC nanoseconds of `hhmm` (New York time) on the session's date."""
+    hours, minutes = (int(part) for part in hhmm.split(":"))
+    moment = datetime.combine(
+        date.fromisoformat(session_id), clock_time(hours, minutes), tzinfo=NEW_YORK
+    )
+    return int(moment.timestamp()) * NS
+
+
+def load_validation(folder: Path) -> tuple[np.ndarray, float | None]:
+    """Daily validation returns and the optional `pbo` from a series directory.
+
+    The layout is `scripts/portfolio_backtest.py`'s `--series` one: `oos-daily.npy`,
+    `oos-dates.npy` and `config.json`. The series is checked by `SeriesSleeve` (finite,
+    dates strictly increasing). Raises `FileNotFoundError` naming the first missing file.
+    """
+    folder = Path(folder)
+    paths = {name: folder / name for name in ("oos-daily.npy", "oos-dates.npy", "config.json")}
+    for name, path in paths.items():
+        if not path.is_file():
+            raise FileNotFoundError(f"{name} not found in {folder}")
+    config = json.loads(paths["config.json"].read_text())
+    series = SeriesSleeve(
+        str(config.get("variant", folder.name)),
+        Horizon(config.get("horizon", "weeks")),
+        np.load(paths["oos-dates.npy"]),
+        np.load(paths["oos-daily.npy"]),
+    )
+    daily = np.array([series.daily_return(d) for d in series.dates], float)
+    pbo = config.get("pbo")
+    return daily, None if pbo is None else float(pbo)
+
+
+def traded_closes(bars: Bars, row: int) -> dict[str, float]:
+    """Each symbol's last known close at or before `row`, as a traded (unadjusted) price.
+
+    The close is multiplied by that session's adjustment factor when the bars carry
+    factors (`hft.ml.prices.traded_price`), so the edge gate's half-cent floor uses the
+    price actually traded. Today's live row has no closes, so yesterday's is used.
+    """
+    closes = bars.closes[: row + 1]
+    finite = np.isfinite(closes)
+    prices: dict[str, float] = {}
+    for column, symbol in enumerate(bars.symbols):
+        rows = np.flatnonzero(finite[:, column])
+        if not len(rows):
+            continue
+        last = rows[-1]
+        price = float(closes[last, column])
+        if bars.factors is not None and np.isfinite(bars.factors[last, column]):
+            price *= float(bars.factors[last, column])
+        if price > 0:
+            prices[symbol] = price
+    return prices
+
+
+class _ShadowRisk:
+    """Risk flags of a shadow book; nothing ever halts because nothing trades."""
+
+    halted = None
+    permanent_halt = False
+
+    def to_state(self) -> dict:
+        return {"halted": None, "permanent_halt": False}
+
+
+class ShadowBook:
+    """A book that keeps its budget as cash and refuses every order."""
+
+    def __init__(self, sleeve: str, symbol: str, account: Account) -> None:
+        self.sleeve, self.symbol, self.account = sleeve, symbol, account
+        self.risk = _ShadowRisk()
+        self.pending = None
+
+    def submit_order(self, *args, **kwargs):
+        raise ShadowOrderError(f"{self.sleeve}/{self.symbol}: a shadow-only run sends no orders")
+
+    def poll(self):
+        return ()
+
+    def cancel(self):
+        return None
+
+
+class ShadowBroker:
+    """Stands in for `PortfolioBroker` in a `--shadow-only` run.
+
+    It never sends orders, never reads or reconciles positions, orders or cash, and never
+    takes the paper account's state lock, so another bot may own the account. Its state
+    (runner decisions in `extra`) is saved under the run directory with a lock keyed by
+    that directory, so two processes cannot share one shadow run. `refresh` reads the
+    broker clock only; the command reads the trading calendar.
+    """
+
+    account_id = "shadow"
+    sleeved = True
+
+    def __init__(self, client, budgets, costs, *, run_dir, identity, clock) -> None:
+        if not budgets or not all(isinstance(key, tuple) for key in budgets):
+            raise ValueError("a shadow-only run needs (sleeve, symbol) budgets")
+        PortfolioBroker._sleeved(budgets)  # same sleeve-name checks as the real broker
+        self.client, self.clock, self.identity = client, clock, identity
+        self.books: dict[BookKey, ShadowBook] = {
+            key: ShadowBook(key[0], key[1], Account(budget, costs))
+            for key, budget in budgets.items()
+        }
+        self.recovered_fills = ()
+        self.market_clock = None
+        self.refreshed_ns = clock()
+        run_dir = Path(run_dir)
+        self.store = AccountStateStore(f"shadow:{run_dir.resolve()}", "shadow", root=run_dir)
+        self.store.__enter__()
+        try:
+            state = self.store.load()
+            if state and state["identity"] != identity:
+                raise ValueError("run identity changed; start a new run name")
+            self.extra = dict(state.get("extra", {})) if state else {}
+            self.save()
+        except BaseException:
+            self.close()
+            raise
+
+    def book(self, sleeve_or_symbol, symbol=None) -> ShadowBook:
+        if symbol is None:
+            raise KeyError("shadow books are keyed (sleeve, symbol)")
+        return self.books[(sleeve_or_symbol, symbol)]
+
+    def journal_path(self, log_dir, book, started_ns) -> Path:
+        return Path(log_dir) / book.sleeve / f"{book.symbol}-{started_ns}.jsonl"
+
+    def journal_metadata(self, book) -> dict:
+        return {"sleeve": book.sleeve, "shadow_only": True}
+
+    def refresh(self):
+        self.market_clock = self.client.request("GET", "/v2/clock")
+        self.refreshed_ns = self.clock()
+
+    def reconcile(self):
+        return True  # holds nothing, so there is nothing to compare
+
+    def poll(self):
+        return []
+
+    def start_session(self):
+        return None
+
+    def cancel_all(self):
+        return None
+
+    def save(self):
+        self.store.save(
+            {
+                "account_id": self.account_id,
+                "mode": "shadow",
+                "identity": self.identity,
+                "extra": getattr(self, "extra", {}),
+                "books": {
+                    f"{sleeve}/{symbol}": {
+                        "account": b.account.to_state(),
+                        "risk": b.risk.to_state(),
+                        "pending": None,
+                    }
+                    for (sleeve, symbol), b in self.books.items()
+                },
+            }
+        )
+
+    def close(self):
+        if getattr(self, "store", None):
+            self.store.__exit__()
+
+
+def _journal_rows(folder: Path):
+    """Rows of every journal in `folder`, oldest run first; partial lines are skipped."""
+
+    def started(path):  # journals are named <SYMBOL>-<run start ns>.jsonl
+        suffix = path.stem.rpartition("-")[2]
+        return (int(suffix) if suffix.isdigit() else 0, path.name)
+
+    for path in sorted(folder.glob("*.jsonl"), key=started):
+        with path.open() as handle:
+            for line in handle:
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    continue
+
+
+class PortfolioRunner(OvernightRunner):
+    """Runs the sleeves of a `PortfolioConfig` on sleeve-keyed books (module docstring)."""
+
+    def __init__(
+        self,
+        config,
+        broker,
+        windows,
+        *,
+        portfolio,
+        data_root,
+        log_dir=None,
+        clock=time.time_ns,
+        sleep=asyncio.sleep,
+        prices=None,
+        calendar_source=None,
+        refresh=None,
+        load_bars=None,
+        half_spreads=None,
+        shadow_only=False,
+        trials=None,
+    ):
+        if config.strategy.name != "portfolio":
+            raise ValueError("the portfolio runner trades a portfolio:<config.toml> strategy")
+        self.config, self.broker, self.windows = config, broker, windows
+        self.prices = prices if prices is not None else last_trade_prices
+        self.clock, self.sleep, self.calendar_source = clock, sleep, calendar_source
+        self.portfolio, self.data_root = portfolio, Path(data_root)
+        self.log_dir = Path(log_dir if log_dir is not None else config.log_dir)
+        self.refresh = refresh if refresh is not None else refresh_daily
+        self.load_bars = load_bars if load_bars is not None else load_live_bars
+        self.shadow_only = shadow_only
+        self.started_ns = clock()
+        if half_spreads is None:
+            from ..ml.universe import UNIVERSE
+
+            half_spreads = {s.ticker: s.half_spread_bps for s in UNIVERSE}
+        self.half_spreads = {
+            s: float(half_spreads[s]) for s in portfolio.symbols if s in half_spreads
+        }
+        self.sleeve_configs = {s.name: s for s in portfolio.sleeves}
+        self.traders = {s.name: self._make_sleeve(s) for s in portfolio.sleeves if s.traded}
+        self.keys: list[BookKey] = sorted(broker.books)
+        expected = {(s, symbol) for s in self.traders for symbol in portfolio.symbols}
+        if set(self.keys) != expected:
+            raise ValueError("the broker's books do not match the portfolio's sleeves and symbols")
+        if trials is None:
+            from ..ideas.harness import ledger_trials
+
+            trials = ledger_trials(IDEA_LEDGER) + len(portfolio.sleeves) - 1
+        self.trials = trials
+        # Measured on the sized budget, not on the books' idle cash (module docstring).
+        # The peak-drawdown latch stays only for a traded sleeve that is not multi-day.
+        intraday = any(s.traded and s.kind not in MULTIDAY_KINDS for s in portfolio.sleeves)
+        self.guard = AccountGuard(
+            portfolio.total_budget,
+            config.daily_loss,
+            config.max_drawdown,
+            latch_drawdown=intraday,
+        )
+        if "guard" in broker.extra:
+            self.guard.restore(broker.extra["guard"])
+        self.state = broker.extra.setdefault("portfolio", {})
+        for name in ("weights", "decisions", "shadow", "multiday"):
+            self.state.setdefault(name, {})
+        # One rolling guard per traded multi-day sleeve with a configured limit.
+        self.multiday: dict[str, MultiDayGuard] = {}
+        for sleeve in portfolio.sleeves:
+            limit = portfolio.multiday_drawdown.get(sleeve.name)
+            if sleeve.traded and sleeve.kind in MULTIDAY_KINDS and limit is not None:
+                self.multiday[sleeve.name] = MultiDayGuard(limit)
+                saved = self.state["multiday"].get(sleeve.name)
+                if saved:
+                    self.multiday[sleeve.name].restore(saved["guard"])
+        # (sleeve, symbol, session_id, step); run-level steps use (None, None, ...).
+        self.attempted = set()
+        saved = self.state.get("attempted")
+        if saved:
+            for sleeve, symbol, step in saved["keys"]:
+                self.attempted.add((sleeve, symbol, saved["session"], step))
+        self.retry_after = {}
+        self.session_id = None
+        self.last_prices = {}
+        self.bars = self.today = None
+        self.bars_session = self.today_session = None
+        self.today_opens: dict[str, Decimal] = {}
+        self.decided: dict[str, str] = {}  # sleeve -> session decided in this process
+        self.validation_noted: set[str] = set()
+        self.logs = {}
+        for key in self.keys:
+            book = broker.books[key]
+            log = EventLog(broker.journal_path(self.log_dir, book, self.started_ns), clock=clock)
+            log.write(
+                "start",
+                event_ns=self.started_ns,
+                symbol=book.symbol,
+                source="trade-paper",
+                synthetic=False,
+                initial_cash=book.account.initial_cash,
+                position=book.account.position,
+                metadata={
+                    "run": config.name,
+                    "strategy": config.strategy.name,
+                    "strategy_version": config.strategy.version,
+                    "account_id": broker.account_id,
+                    "shadow_only": shadow_only,
+                    **broker.journal_metadata(book),
+                },
+            )
+            self.logs[key] = log
+        self.trades_seen = {key: len(broker.books[key].account.trades) for key in self.keys}
+
+    def _make_sleeve(self, sleeve_config):
+        params = sleeve_config.params
+        if sleeve_config.kind == "momentum":
+            sleeve = MomentumSleeve(top=params["top"])
+        else:
+            sleeve = FallbackSleeve(
+                self.half_spreads, names=params["names"], trend_window=params["trend_window"]
+            )
+        sleeve.name = sleeve_config.name
+        return sleeve
+
+    # Helpers --------------------------------------------------------------
+    def _at(self, window, hhmm):
+        return at_new_york(window.session_id, hhmm)
+
+    @staticmethod
+    def _near(window, now):
+        """One-second ticks from 90 minutes before the open until just after the close.
+
+        Static like the base method it overrides, so it cannot read the config's times; the
+        span covers the default 08:55 refresh and any trade window inside the session (an
+        earlier refresh just runs on the ten-second cadence).
+        """
+        return window.open_ns - 90 * MINUTE <= now < window.close_ns + 5 * MINUTE
+
+    def _book(self, key):
+        return self.broker.books[key]
+
+    def _sleeve_keys(self, sleeve):
+        return [key for key in self.keys if key[0] == sleeve]
+
+    def _quality(self, reason, symbols=None):
+        """Base-compatible: a quality row on every book of `symbols` (all books if none)."""
+        wanted = set(symbols or ())
+        self._note(reason, [k for k in self.keys if k[1] in wanted])
+
+    def _note(self, reason, keys=None):
+        """A quality row on the books `keys` (every book when none of them is known)."""
+        known = [k for k in keys or () if k in self.logs] or list(self.logs)
+        for key in known:
+            self.logs[key].write("quality", event_ns=self.clock(), reason=reason)
+
+    def _fetch(self, symbols):
+        try:
+            self.last_prices.update(self.prices(list(symbols)))
+            return True
+        except (RuntimeError, OSError, KeyError, TypeError, ValueError) as error:
+            self._quality(f"price: {error}", symbols)
+            return False
+
+    def _weight(self, sleeve) -> float:
+        """The sleeve's applied allocator weight (0 in a shadow-only run)."""
+        if self.shadow_only:
+            return 0.0
+        return float(self.state["weights"].get(sleeve, 0.0))
+
+    def _capital(self, sleeve) -> Decimal:
+        return (Decimal(str(self._weight(sleeve))) * self.portfolio.total_budget).quantize(
+            Decimal("0.01"), ROUND_DOWN
+        )
+
+    def _is_shadow(self, sleeve) -> bool:
+        if self.shadow_only:
+            return True
+        return self._weight(sleeve) <= 0 and self.sleeve_configs[sleeve].shadow_when_unfunded
+
+    def _holds(self, sleeve) -> set[str]:
+        return {k[1] for k in self._sleeve_keys(sleeve) if self._book(k).account.position > 0}
+
+    def _save_attempted(self, session_id):
+        keys = sorted(
+            [k[0], k[1], k[3]] for k in self.attempted if k[2] == session_id and k[0] is not None
+        )
+        self.state["attempted"] = {"session": session_id, "keys": keys}
+        self.broker.save()
+
+    def _record(self, symbol, execution):
+        """Base-compatible: in sleeve runs the broker labels each fill with its BookKey."""
+        self._record_fill(symbol, execution)
+
+    def _record_fill(self, key, execution):
+        book, log = self._book(key), self.logs[key]
+        log.write("fill", event_ns=execution.timestamp, execution=execution)
+        trades = book.account.trades
+        for trade in trades[self.trades_seen[key] :]:
+            log.write(
+                "trade",
+                event_ns=trade.closed,
+                entry_ns=trade.opened,
+                exit_ns=trade.closed,
+                pnl=trade.pnl,
+                opening_notional=trade.opening_notional,
+            )
+        self.trades_seen[key] = len(trades)
+        if book.account.cash < 0:
+            self._note("fill cost more than the book's cash; entries wait", [key])
+        log.write(
+            "equity",
+            event_ns=execution.timestamp,
+            equity=book.account.mark(execution.price),
+            cash=book.account.cash,
+            position=book.account.position,
+        )
+
+    def _poll(self):
+        """Poll each book separately so one failure cannot hide another book's fills."""
+        for key in self.keys:
+            try:
+                fills = self._book(key).poll()
+            except ValueError as error:  # the ledger refused a confirmed fill: stop for review
+                raise BrokerIntegrityError(f"{key[0]}/{key[1]} fill mismatch: {error}") from error
+            except BrokerIntegrityError:
+                raise
+            except (RuntimeError, OSError) as error:
+                self._note(f"poll: {error}", [key])
+                continue
+            for execution in fills:
+                self._record_fill(key, execution)
+
+    def _reconcile(self):
+        if any(self._book(k).pending for k in self.keys):
+            return
+        try:
+            self.broker.reconcile()
+        except RuntimeError as first:
+            self._note(f"reconcile retry: {first}")
+            self._poll()
+            self.broker.refresh()
+            self.broker.reconcile()  # a second mismatch stops the run
+        self.broker.save()
+
+    def _send(
+        self, sleeve, symbol, side, quantity, tif, price, now, step, window, limit=None, cap=None
+    ):
+        """Send one order from the `(sleeve, symbol)` book; the attempt key carries the sleeve."""
+        if self.shadow_only:
+            raise ShadowOrderError("a shadow-only run sends no orders")
+        key = (sleeve, symbol, window.session_id, step)
+        if self.clock() < self.retry_after.get(key, 0):
+            return None
+        if self.clock() - self.broker.refreshed_ns > 4 * NS:
+            self.broker.refresh()
+        book = self.broker.book(sleeve, symbol)
+        decision = book.submit_order(side, quantity, tif, price, self.clock(), limit=limit, cap=cap)
+        sent = decision.allowed or (decision.reason or "").startswith("broker_rejected")
+        if sent:
+            self.attempted.add(key)
+            self._save_attempted(window.session_id)
+        else:
+            self.retry_after[key] = self.clock() + MINUTE  # local refusal: retry next minute
+        self.logs[(sleeve, symbol)].write(
+            "order",
+            event_ns=now,
+            side=side,
+            quantity=quantity,
+            time_in_force=tif,
+            reference_price=price,
+            limit_price=limit,
+            allowed=decision.allowed,
+            reason=decision.reason,
+            step=step,
+            sleeve=sleeve,
+        )
+        return decision
+
+    def _cancel_late_entries(self, window, now):
+        """A day limit the price ran away from would stay open all day."""
+        for key in self.keys:
+            book = self._book(key)
+            order = book.pending
+            if order and order.intent.side == "buy" and not order.cancel_requested:
+                self._note("entry not filled in the trade window; cancelled", [key])
+                book.cancel()
+
+    # Account guard ----------------------------------------------------------
+    def _check_guard(self, window, now):
+        """Once per session before entries, on `total_budget` plus every book's profit."""
+        key = (None, None, window.session_id, "guard")
+        if key in self.attempted:
+            return True
+        saved = self.broker.extra.get("guard_session")
+        if saved and saved["session"] == window.session_id:
+            # Keep this session's decision across a restart (a re-check would lift a halt).
+            self.attempted.add(key)
+            self._apply_guard(saved["reason"], now, log=False)
+            return True
+        if self.clock() < self.retry_after.get(key, 0):
+            return False
+        if not self._fetch(self.portfolio.symbols):
+            self.retry_after[key] = self.clock() + PRICE_RETRY_NS
+            return False
+        profit = Decimal(0)
+        for book_key in self.keys:
+            account = self._book(book_key).account
+            price = self._fresh_price(book_key[1], now)
+            if account.position > 0 and price is None:
+                self._note("guard: no recent price for a held stock", [book_key])
+                self.retry_after[key] = self.clock() + PRICE_RETRY_NS
+                return False  # never mark a holding at zero; retry shortly
+            equity = account.mark(price) if price is not None else account.cash
+            profit += equity - account.initial_cash
+        equity = self.portfolio.total_budget + profit
+        self.attempted.add(key)
+        reason = self.guard.observe(equity)
+        self.guard.start_session(equity)
+        self.broker.extra["guard"] = self.guard.to_state()
+        self.broker.extra["guard_session"] = {"session": window.session_id, "reason": reason}
+        self._apply_guard(reason, now, log=True)
+        self.broker.save()
+        return True
+
+    def _apply_guard(self, reason, now, *, log):
+        """Entries stop on a halt; exits are never blocked."""
+        for key in self.keys:
+            book = self._book(key)
+            book.risk.halted = reason or self.guard.latched
+            book.risk.permanent_halt = book.risk.permanent_halt or self.guard.latched is not None
+            if reason and log:
+                self.logs[key].write("halt", event_ns=now, reason=reason)
+
+    # Bars, allocation and decisions ----------------------------------------
+    def _refresh_step(self, window, now):
+        """Refresh the daily bars once per session at `refresh_time`, then rebuild them."""
+        sid = window.session_id
+        if self.bars_session == sid or not (
+            self._at(window, self.portfolio.refresh_time) <= now < window.close_ns
+        ):
+            return
+        key = (None, None, sid, "refresh")
+        if self.clock() < self.retry_after.get(key, 0):
+            return
+        yesterday = date.fromisoformat(sid) - timedelta(days=1)
+        symbols = list(self.portfolio.symbols)
+        if self.state.get("refreshed") != sid:
+            try:
+                self.refresh(self.data_root, symbols, end=yesterday)
+            except (OSError, RuntimeError, ValueError, KeyError) as error:
+                self._note(f"refresh: {error}; retrying in 10 minutes")
+                self.retry_after[key] = self.clock() + RETRY_NS
+                return
+            self.state["refreshed"] = sid
+            self.broker.save()
+        try:
+            self.bars = self.load_bars(self.data_root, symbols, through=yesterday.isoformat())
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            self._note(f"bars: {error}; retrying in 10 minutes")
+            self.retry_after[key] = self.clock() + RETRY_NS
+            return
+        self.bars_session, self.today, self.today_session = sid, None, None
+
+    def _allocation_due(self, window) -> bool:
+        saved = self.state.get("allocation")
+        if not saved or not self.state["weights"]:
+            return True
+        day = date.fromisoformat(window.session_id)
+        week = "{}-W{:02d}".format(*day.isocalendar()[:2])
+        return saved["week"] != week and day.weekday() >= self.portfolio.allocate_weekday
+
+    def _allocate_step(self, window, now):
+        if now < window.close_ns and self._allocation_due(window):
+            self._allocate(window.session_id)
+
+    def _validation(self, sleeve_config) -> tuple[np.ndarray, float | None, str | None]:
+        """Validation returns, the series' PBO and why it is empty (None when loaded)."""
+        folder = sleeve_config.validation_series
+        if folder is None:
+            return np.empty(0), None, "no validation_series configured"
+        try:
+            daily, pbo = load_validation(folder)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return np.empty(0), None, f"validation series unreadable: {error}"
+        return daily, pbo, None
+
+    def _allocate(self, session_id):
+        """Weekly allocator step: evidence per sleeve, `allocate`, log and save the weights."""
+        evidence, summary = {}, {}
+        for sleeve in self.portfolio.sleeves:
+            if sleeve.kind == "fallback":
+                continue
+            validation, series_pbo, missing = self._validation(sleeve)
+            if missing and sleeve.name not in self.validation_noted:
+                self.validation_noted.add(sleeve.name)  # logged once per process
+                self._note(
+                    f"{sleeve.name}: {missing}; validation evidence is empty",
+                    self._sleeve_keys(sleeve.name),
+                )
+            pbo = sleeve.pbo if sleeve.pbo is not None else series_pbo
+            paper = self.paper_daily(sleeve.name, before=session_id)
+            tracked = self.paper_daily(sleeve.name, before=session_id, shadow=True)
+            evidence[sleeve.name] = SleeveEvidence(validation, paper, self.trials, pbo, tracked)
+            summary[sleeve.name] = {
+                "validation_days": len(validation),
+                "validation_mean": float(validation.mean()) if len(validation) else None,
+                "validation_missing": missing,
+                "paper_sessions": len(paper),
+                "paper_sum": float(paper.sum()),
+                "tracked_sessions": len(tracked),
+                "pbo": pbo,
+                "trials": self.trials,
+                "traded": sleeve.traded,  # False: a series sleeve's weight stays in cash
+            }
+        allocation = allocate(evidence, self.portfolio.allocator)
+        weights = {
+            name: min(allocation.weights[name], self.sleeve_configs[name].fraction)
+            for name in allocation.weights
+        }
+        fallback = self.portfolio.fallback
+        weights[fallback.name] = min(allocation.fallback, fallback.fraction)
+        day = date.fromisoformat(session_id)
+        self.state["weights"] = weights
+        self.state["allocation"] = {
+            "session": session_id,
+            "week": "{}-W{:02d}".format(*day.isocalendar()[:2]),
+            "fallback": allocation.fallback,
+            "reasons": allocation.reasons,
+        }
+        AllocatorLog(self.log_dir / "allocator.jsonl").append(
+            session_id,
+            allocation,
+            {"sleeves": summary, "applied_weights": weights, "shadow_only": self.shadow_only},
+        )
+        self.broker.save()
+
+    def _today_bars(self, window, now):
+        """This session's bars plus today's open (the latest trade), once per session."""
+        sid = window.session_id
+        if self.today_session == sid:
+            return self.today
+        if self.bars_session != sid or self.bars is None:
+            return None
+        key = (None, None, sid, "opens")
+        if self.clock() < self.retry_after.get(key, 0):
+            return None
+        symbols = self.portfolio.symbols
+        if not any(self._fresh_price(s, now) for s in symbols) and not self._fetch(symbols):
+            self.retry_after[key] = self.clock() + PRICE_RETRY_NS
+            return None
+        opens = {s: p for s in symbols if (p := self._fresh_price(s, now)) is not None}
+        try:
+            today = with_today_open(self.bars, {s: float(p) for s, p in opens.items()}, sid)
+        except ValueError as error:
+            self._note(f"bars: {error}")
+            self.retry_after[key] = self.clock() + RETRY_NS
+            return None
+        self.today, self.today_session, self.today_opens = today, sid, opens
+        return today
+
+    def _decide(self, name, window, now):
+        """Once per session: the sleeve's latest decision since its last saved one."""
+        sid = window.session_id
+        if self.decided.get(name) == sid:
+            return
+        sleeve, bars = self.traders[name], self.today
+        if bars is None:
+            raise RuntimeError("decisions need this session's bars")
+        dates = np.asarray(bars.dates).astype(str)
+        last = len(dates) - 1
+        saved = self.state["decisions"].get(name)
+        start = max(0, last - (sleeve.hold + LOOKBACK_EXTRA))
+        if saved:
+            start = max(start, int(np.searchsorted(dates, saved["date"], side="right")))
+        found = None
+        for row in range(start, last + 1):
+            view = SleeveView(bars, row)
+            targets = sleeve.targets(view)
+            if targets or view.is_month_start:
+                found = (row, targets)
+        if found is None:
+            self.decided[name] = sid  # nothing new: the saved decision stands
+            return
+        row, targets = found
+        problem = self._invalid(targets, bars.symbols)
+        if problem:
+            # Not marked decided: this sleeve neither buys nor trims this session (exits of
+            # names outside its saved decision still run). Logged once per session.
+            if (name, None, sid, "invalid") not in self.attempted:
+                self.attempted.add((name, None, sid, "invalid"))
+                self._note(f"{name}: invalid targets ({problem}); decision skipped")
+            return
+        held = self._holds(name)
+        if self._is_shadow(name):
+            held |= set(self.state["shadow"].get(name, {}).get("targets", {}))
+        proposed = [t.symbol for t in targets]
+        if not getattr(sleeve, "exempt_from_edge_gate", False):
+            # Entries only: a held name is kept even if its claimed edge fell below the gate.
+            kept = [t for t in targets if t.symbol in held]
+            entries = [t for t in targets if t.symbol not in held]
+            prices = traded_closes(bars, row)
+            targets = kept + edge_gate(entries, prices, self.half_spreads, self.portfolio.k)
+        chosen = {t.symbol: float(t.weight) for t in targets}
+        self.state["decisions"][name] = {
+            "date": str(dates[row]),
+            "session": sid,
+            "targets": chosen,
+            # Entries stay eligible until every target was attempted once (`_rebalance`).
+            "entered": [],
+            "entries_session": None,
+        }
+        gated = [s for s in proposed if s not in chosen]
+        for key in self._sleeve_keys(name):
+            self.logs[key].write(
+                "picks",
+                event_ns=now,
+                session=sid,
+                decision_date=str(dates[row]),
+                picks=sorted(chosen),
+                picked=key[1] in chosen,
+                target_weight=chosen.get(key[1], 0.0),
+                gated=gated,
+            )
+        self.broker.save()
+        self.decided[name] = sid  # only after the decision is saved and journaled
+
+    @staticmethod
+    def _invalid(targets: list[Target], symbols) -> str | None:
+        seen = set()
+        for target in targets:
+            if target.symbol not in symbols or target.symbol in seen:
+                return f"unknown or repeated symbol {target.symbol!r}"
+            if not (np.isfinite(target.weight) and target.weight >= 0):
+                return f"weight of {target.symbol!r}"
+            seen.add(target.symbol)
+        if sum(t.weight for t in targets) > 1 + WEIGHT_TOLERANCE:
+            return "weights sum above 1"
+        return None
+
+    def _sleeve_marks(self, sleeve) -> tuple[Decimal, Decimal]:
+        """`(profit, held value)` over the sleeve's books: marked equity minus initial cash
+        (fees included), and the marked value of what it holds."""
+        profit = held = Decimal(0)
+        for key in self._sleeve_keys(sleeve):
+            account = self._book(key).account
+            equity = account.cash
+            if account.position > 0:
+                # `_mark` runs only when every held name has a known trade (`_unpriced`).
+                price = self.last_prices[key[1]][0]
+                equity = account.mark(price)
+                held += account.position * price
+            profit += equity - account.initial_cash
+        return profit, held
+
+    def _observe_multiday(self, sleeve, session_id, rows) -> None:
+        """Advance the sleeve's return index and rolling guard once; queue halt rows.
+
+        The index changes by the profit since the last mark over the denominator saved then,
+        `max(allocator capital, marked held value)`: a sleeve whose trims failed holds more
+        than its capital, and its losses are measured against what it really held. The index
+        does not move while the sleeve had neither. A non-positive index halts (the guard
+        never raises) with a quality row.
+        """
+        guard = self.multiday.get(sleeve)
+        if guard is None or self.shadow_only:
+            return
+        saved = self.state["multiday"].get(sleeve)
+        index = Decimal(saved["index"]) if saved else Decimal(1)
+        profit, held = self._sleeve_marks(sleeve)
+        if saved and Decimal(saved["capital"]) > 0:
+            index *= 1 + (profit - Decimal(saved["profit"])) / Decimal(saved["capital"])
+        before = guard.halted
+        reason = guard.observe(session_id, index)
+        self.state["multiday"][sleeve] = {
+            "guard": guard.to_state(),
+            "index": str(index),
+            "profit": str(profit),
+            "capital": str(max(self._capital(sleeve), held)),
+        }
+        if index <= 0:
+            self._note(
+                f"multi-day index of {sleeve} is {index}: entries halted", self._sleeve_keys(sleeve)
+            )
+        keys = self._sleeve_keys(sleeve)
+        if reason and not before:
+            rows.extend((key, "halt", {"reason": reason}) for key in keys)
+        elif before and not reason:
+            rows.extend((key, "release", {"reason": before, "index": index}) for key in keys)
+
+    def _unpriced(self) -> list[str]:
+        """Held symbols of trading sleeves with no known trade price, sorted."""
+        return sorted(
+            {
+                key[1]
+                for name in self.traders
+                for key in self._sleeve_keys(name)
+                if self._book(key).account.position > 0 and key[1] not in self.last_prices
+            }
+        )
+
+    def _mark(self, window, now):
+        """Once per session: equity rows of trading sleeves and shadow rows of the others."""
+        sid = window.session_id
+        if self.state.get("marked") == sid:
+            return
+        missing = self._unpriced()
+        if missing and self._fetch(missing):
+            missing = self._unpriced()
+        if missing:
+            # Never marked at the entry price, which would hide a loss from the guards: the
+            # mark waits for a trade and is retried on the next tick (one note a session).
+            if (None, None, sid, "unpriced") not in self.attempted:
+                self.attempted.add((None, None, sid, "unpriced"))
+                self._note(f"no trade price for held {', '.join(missing)}: mark retried")
+            return
+        rows = []
+        for name in self.traders:
+            self._observe_multiday(name, sid, rows)
+            capital = self._capital(name)
+            keys = self._sleeve_keys(name)
+            if capital > 0 or self._holds(name):
+                for key in keys:
+                    account = self._book(key).account
+                    equity = account.cash
+                    if account.position > 0:
+                        # The latest trade, however old (`_unpriced` checked one exists).
+                        equity = account.mark(self.last_prices[key[1]][0])
+                    rows.append(
+                        (
+                            key,
+                            "equity",
+                            {
+                                "symbol": key[1],
+                                "equity": equity,
+                                "cash": account.cash,
+                                "position": account.position,
+                                "session": sid,
+                                "sleeve_capital": capital,
+                            },
+                        )
+                    )
+            if self._is_shadow(name):
+                previous = self.state["shadow"].get(name, {}).get("targets", {})
+                decision = self.state["decisions"].get(name)
+                current = decision["targets"] if decision else {}
+                for symbol in sorted(set(previous) | set(current)):
+                    price = self.today_opens.get(symbol)
+                    if price is None:
+                        continue  # no open today: the symbol is not marked this session
+                    row = {
+                        "sleeve": name,
+                        "symbol": symbol,
+                        "target_weight": current.get(symbol, 0.0),
+                        "open": price,
+                        "session": sid,
+                    }
+                    rows.append(((name, symbol), "shadow", row))
+                self.state["shadow"][name] = {"session": sid, "targets": current}
+        for key, event, values in rows:
+            self.logs[key].write(event, event_ns=now, **values)
+        self.state["marked"] = sid
+        self.broker.save()
+
+    # Orders -------------------------------------------------------------------
+    def _exits(self, window, now):
+        """Every in-window tick, before any data step: sell what no saved decision holds.
+
+        A held book is sold when its sleeve's capital is 0 or its symbol is missing from the
+        sleeve's saved decision. Nothing here needs the refresh, the bars or today's quotes
+        (the reference price is the latest known trade, else the entry price), so a failed
+        morning download never keeps a defunded sleeve's holdings.
+        """
+        sid = window.session_id
+        for name in self.traders:
+            capital = self._capital(name)
+            decision = self.state["decisions"].get(name)
+            if capital > 0 and decision is None:
+                continue  # nothing decided yet: no target to compare holdings with
+            targets = decision["targets"] if capital > 0 and decision else {}
+            for key in self._sleeve_keys(name):
+                book = self._book(key)
+                position = book.account.position
+                if position <= 0 or book.pending or key[1] in targets:
+                    continue
+                step = f"exit-{(now - window.open_ns) // MINUTE}"  # retry each minute
+                if (name, key[1], sid, step) in self.attempted:
+                    continue
+                price = self.last_prices.get(key[1], (book.account.entry_price, 0))[0]
+                self._send(name, key[1], "sell", position, "day", price, now, step, window)
+
+    def _rebalance(self, name, window, now, *, entries):
+        """Trims and entries toward `target weight x sleeve capital` (exits: `_exits`)."""
+        sid = window.session_id
+        if self.decided.get(name) != sid:
+            return
+        capital = self._capital(name)
+        decision = self.state["decisions"].get(name)
+        targets = decision["targets"] if decision and capital > 0 else {}
+        decided_today = (decision or {}).get("session") == sid
+        # Like the backtester, weights drift between decisions: a holding is sold down only
+        # in a session that made a new decision or a new allocation, never for price drift.
+        resized = decided_today or self.state.get("allocation", {}).get("session") == sid
+        for key in self._sleeve_keys(name):
+            book = self._book(key)
+            position = book.account.position
+            weight = targets.get(key[1])
+            if position <= 0 or book.pending or weight is None or key[1] not in self.last_prices:
+                continue  # no known trade: no trim sized on the entry price
+            price = self.last_prices[key[1]][0]
+            want = Decimal(str(weight)) * capital
+            held = position * price
+            if resized and held > want * (1 + TRIM_BAND) and held - want >= MINIMUM_NOTIONAL:
+                quantity = ((held - want) / price).quantize(QUANTITY_STEP, ROUND_DOWN)
+                if 0 < quantity <= position and (name, key[1], sid, "trim") not in self.attempted:
+                    self._send(name, key[1], "sell", quantity, "day", price, now, "trim", window)
+        # A decision's buys are attempted once each: in the deciding session, or in a later
+        # one if that session never reached them (a crash, the 2% halt, no quotes all
+        # window). An attempted buy left unfilled is not chased later. Decisions saved
+        # before `entries_session` existed count as done after their own session.
+        if not entries or decision is None or capital <= 0:
+            return
+        if decision.get("entries_session", decision["session"] if not decided_today else None):
+            return
+        entered = decision.setdefault("entered", [])
+        for symbol, weight in targets.items():
+            book = self.broker.book(name, symbol)
+            key = (name, symbol, sid, "entry")
+            if symbol in entered or book.account.position > 0 or book.pending:
+                continue
+            if book.risk.halted:
+                continue
+            if key in self.attempted:
+                entered.append(symbol)
+                self.broker.save()
+                continue
+            if self.clock() < self.retry_after.get(key, 0):
+                continue
+            price = self._fresh_price(symbol, now)
+            if price is None and self._fetch([symbol]):
+                price = self._fresh_price(symbol, now)
+            if price is None:
+                self.retry_after[key] = self.clock() + PRICE_RETRY_NS
+                continue
+            notional = Decimal(str(weight)) * capital
+            if notional > book.account.cash * CASH_USE:
+                notional = book.account.cash * CASH_USE
+                if (name, symbol, sid, "capped") not in self.attempted:
+                    self.attempted.add((name, symbol, sid, "capped"))
+                    self._note(
+                        f"{name}: target ${weight * float(capital):.2f} capped by the book's "
+                        f"cash ${notional:.2f}",
+                        [(name, symbol)],
+                    )
+            limit = (price * DAY_LIMIT).quantize(Decimal("0.01"), ROUND_DOWN)
+            quantity = (notional / limit).quantize(QUANTITY_STEP, ROUND_DOWN)
+            if quantity * limit < MINIMUM_NOTIONAL:
+                self.attempted.add(key)  # too small to trade: counts as attempted
+                entered.append(symbol)
+                self.broker.save()
+                continue
+            # Listed BEFORE the send: `_send` saves the state with its attempt marker, so a
+            # crash right after it can never re-send this buy in a later session. A send
+            # refused locally saves nothing and is unlisted again.
+            entered.append(symbol)
+            self._send(name, symbol, "buy", quantity, "day", price, now, "entry", window, limit)
+            if key not in self.attempted:
+                entered.remove(symbol)
+        # Done once every target was attempted or is held; until then later ticks (and
+        # later sessions) keep trying the rest.
+        if all(
+            symbol in entered or self.broker.book(name, symbol).account.position > 0
+            for symbol in targets
+        ):
+            decision["entries_session"] = sid
+            self.broker.save()
+
+    def _trade_step(self, window, now):
+        start = self._at(window, self.portfolio.trade_window[0])
+        end = self._at(window, self.portfolio.trade_window[1])
+        if end <= now < window.close_ns:
+            if not self.shadow_only:
+                self._cancel_late_entries(window, now)
+            return
+        if not start <= now < end:
+            return
+        if not self.shadow_only:
+            self._exits(window, now)  # never waits on the refresh, the bars or the quotes
+        if self.bars_session != window.session_id:
+            return
+        guard_ok = True if self.shadow_only else self._check_guard(window, now)
+        if self._today_bars(window, now) is None:
+            return
+        for name in self.traders:
+            self._decide(name, window, now)
+        self._mark(window, now)
+        if self.shadow_only:
+            return
+        for name in self.traders:
+            if not self._is_shadow(name) or self._holds(name):
+                halted = name in self.multiday and self.multiday[name].halted is not None
+                self._rebalance(name, window, self.clock(), entries=guard_ok and not halted)
+
+    # Paper evidence -------------------------------------------------------------
+    def paper_daily(self, sleeve, *, before=None, shadow=False) -> np.ndarray:
+        """The sleeve's daily paper returns from its journals, COMPLETED sessions only.
+
+        Only rows of sessions before `before` (default: the current session) count, so the
+        session in progress never enters the allocator. Without `shadow`, the returns are
+        those of sessions the sleeve traded: the change in its summed book equity between
+        consecutive session marks, divided by the capital it had at the first of them.
+        With `shadow`, sessions without capital are filled in from shadow rows (open-to-open
+        return of the previous targets, less one side of the cost per unit of weight
+        changed), in session order: the record for the defund and recovery check.
+        """
+        before = before or self.session_id
+        if before is None:
+            raise ValueError("paper_daily needs the current session")
+        marks: dict[str, dict[str, float]] = {}  # session -> symbol -> book equity
+        capital: dict[str, float] = {}  # session -> sleeve capital at its mark
+        shadows: dict[str, dict[str, tuple[float, float]]] = {}  # session -> (weight, open)
+        folder = self.log_dir / sleeve
+        for row in _journal_rows(folder) if folder.is_dir() else ():
+            session = row.get("session")
+            if not isinstance(session, str) or session >= before:
+                continue  # the session in progress (or a later one) is not evidence yet
+            if row.get("event") == "equity" and "sleeve_capital" in row and "symbol" in row:
+                marks.setdefault(session, {})[row["symbol"]] = float(row["equity"])
+                capital[session] = float(row["sleeve_capital"])
+            elif row.get("event") == "shadow" and row.get("sleeve") == sleeve:
+                weight, price = float(row["target_weight"]), float(row["open"])
+                shadows.setdefault(session, {})[row["symbol"]] = (weight, price)
+        paper = self._paper_returns(marks, capital)
+        if not shadow:
+            return np.array([paper[s] for s in sorted(paper)], float)
+        imagined = self._shadow_returns(shadows)
+        merged = []
+        sessions = sorted(set(marks) | set(shadows))
+        for previous, session in zip([None, *sessions], sessions, strict=False):
+            if session in paper:
+                merged.append(paper[session])
+            elif session in imagined and imagined[session][0] == previous:
+                merged.append(imagined[session][1])  # only across adjacent shadow sessions
+        return np.array(merged, float)
+
+    @staticmethod
+    def _paper_returns(marks, capital) -> dict[str, float]:
+        """Session -> return between consecutive marks with capital at the first of them."""
+        returns, equity = {}, {}
+        sessions = sorted(marks)
+        for previous, session in zip([None, *sessions], sessions, strict=False):
+            before = sum(equity.values())
+            equity.update(marks[session])  # a book without a row keeps its last equity
+            if previous is not None and capital[previous] > 0:
+                returns[session] = (sum(equity.values()) - before) / capital[previous]
+        return returns
+
+    def _shadow_returns(self, shadows) -> dict[str, tuple[str, float]]:
+        """Session -> (previous shadow session, open-to-open return of its targets less costs)."""
+        returns = {}
+        sessions = sorted(shadows)
+        for previous, session in pairwise(sessions):
+            old, new = shadows[previous], shadows[session]
+            value = 0.0
+            for symbol, (weight, price) in old.items():
+                if symbol in new and weight > 0 and price > 0:
+                    value += weight * (new[symbol][1] / price - 1)
+            for symbol, (weight, price) in new.items():
+                change = abs(weight - old.get(symbol, (0.0, price))[0])
+                spread = self.half_spreads.get(symbol)
+                if change > 0 and spread is not None and price > 0:
+                    value -= change * round_trip_cost_bps(spread, price) / 2 / 1e4
+            returns[session] = (previous, value)
+        return returns
+
+    # Main loop --------------------------------------------------------------
+    def _tick(self, state):
+        now = self.clock()
+        for key in self.keys:
+            order = self._book(key).pending
+            if order and now - order.intent.created_ns > STUCK_ORDER_NS:
+                raise BrokerIntegrityError(f"{key[0]}/{key[1]} order unresolved for 3 hours")
+        if not self.shadow_only:  # a shadow run holds nothing: no polls, no reconciliation
+            busy = any(self._book(k).pending for k in self.keys)
+            if now - state["poll"] >= (5 if busy else 60) * NS:
+                self._poll()
+                state["poll"] = now
+            if now - state["reconcile"] >= MINUTE:
+                self.broker.refresh()
+                self._reconcile()
+                state["reconcile"] = now
+        window = self._window(now)
+        if window and window.session_id != self.session_id:
+            self.session_id = window.session_id
+            self.broker.start_session()
+        if window:
+            self._refresh_step(window, self.clock())
+            self._allocate_step(window, self.clock())
+            self._trade_step(window, self.clock())
+        if (
+            self.calendar_source
+            and (window is None or now < self._at(window, self.portfolio.refresh_time) - MINUTE)
+            and now >= state["calendar"]
+        ):
+            try:
+                self.windows = self.calendar_source()
+                state["calendar"] = now + 6 * 3600 * NS
+            except (RuntimeError, OSError, KeyError, ValueError) as error:
+                self._note(f"calendar: {error}")
+                state["calendar"] = now + MINUTE  # keep the old calendar; retry soon
+        return window
+
+    async def shutdown(self):
+        """Cancel open orders; positions stay and are managed again after a restart."""
+        try:
+            for key in self.keys:
+                try:
+                    self._book(key).cancel()
+                except (RuntimeError, OSError) as error:
+                    self._note(f"cancel: {error}", [key])
+            for _ in range(10):
+                if self.shadow_only:
+                    break
+                self._poll()
+                if not any(self._book(k).pending for k in self.keys):
+                    break
+                await self.sleep(0.5)
+        finally:
+            self.broker.save()
+            for key, log in self.logs.items():
+                log.write(
+                    "finish", event_ns=self.clock(), position=self._book(key).account.position
+                )
+                log.close()
+
+    def summary(self):
+        return {
+            f"{sleeve}/{symbol}": {
+                "position": str(self._book((sleeve, symbol)).account.position),
+                "cash": str(self._book((sleeve, symbol)).account.cash),
+                "trades": len(self._book((sleeve, symbol)).account.trades),
+                "halted": self._book((sleeve, symbol)).risk.halted,
+            }
+            for sleeve, symbol in self.keys
+        }

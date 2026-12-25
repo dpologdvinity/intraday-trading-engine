@@ -301,6 +301,41 @@ gap between minute and daily closes over 2016 to 2022 is at most 0.042% for ever
 (PDBC 0.037%, COST 0.007%, PFE 0%), far below the 0.5% tolerance. **Decision.** Wait for
 the kernel; any verdict is a cost-handling result, not grounds to spend the test years.
 
+## 2026-12-22: multi-day drawdown guard for portfolio sleeves (portfolio runner, task 4)
+
+**Idea.** The portfolio runner holds momentum and fallback sleeves for weeks, but its only
+loss bounds were the account's 2% daily halt and the 5% peak-drawdown latch, which suits
+runs that flatten daily and would permanently halt the account after an ordinary dip.
+**Method.** Pre-registered first ([spec](specs/2026-12-22-multiday-guard-preregistration.md),
+commit 51618e9): a per-sleeve guard on a return index of the last 60 session marks, halting
+that sleeve's entries at 8% (momentum) or 10% (fallback) below the window peak and releasing
+on a strict new high above the peak the halt began at (amended before any session: the first
+draft released on a window high, which let a flat halt expire by ageing), with the limits from
+the recovery study. The fallback gets 10%, not
+the spread proxy's 16%, because its basket is closer to the diversified universe curve.
+The account latch is off when every traded sleeve is multi-day; the 2% daily halt stays.
+**Result.** Implemented in `hft/trading/multiday_guard.py` and the runner; synthetic tests
+cover the limit, exits, release, restart and per-sleeve isolation. No performance claim:
+no portfolio paper session has run. **Decision.** Keep the limits fixed until paper sessions
+exist; revise only through a new pre-registration.
+
+## 2026-12-22: portfolio paper runner built, shadow dry start (plan 5, task 6)
+
+**Idea.** Run the plan-1 portfolio (fallback basket plus momentum sleeve, weekly allocator)
+as a forward paper test, so that evidence accrues while the research tracks continue.
+**Method.** Plan 5 ([plan](plans/2026-12-22-portfolio-paper-runner.md)) built the live bars,
+config, runner, sleeve-keyed broker books, multi-day guard and report in tasks 1-5. Task 6 is an
+off-hours `--shadow-only` start on 2026-12-21 at 22:45 ET (`timeout 120`, run
+`portfolio-shadow-check`): 136 books started and finished, one allocator row (fallback 0.95,
+momentum 0.05, probation), a saved state, and the account's open orders (0), total orders
+(498) and positions (0) unchanged before and after. **Result.** The runner starts, writes its
+files, sends nothing and stops on SIGTERM; bars and decisions were not exercised off hours.
+No performance claim: no sleeve is funded, so the first weeks are fallback-heavy. **Decision.**
+After the merge, run one full detached shadow session, then the owner decides on removing
+`--shadow-only`, the account (recommendation: account 2 once the standalone momentum bot has
+liquidated at its next monthly rebalance) and the cron lines
+([operations](operations.md#portfolio-paper-run)).
+
 ## 2026-12-25: bounded RL re-run under traded-price costs, result
 
 **Idea.** Does the best RL configuration change its verdict when the half-cent tick floor

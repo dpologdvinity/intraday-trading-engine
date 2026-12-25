@@ -1235,3 +1235,17 @@ tbody th {
     stroke: LinkText;
   }
 }
+.sleeves-table {
+  min-width: 460px;
+}
+.sleeves-allocation {
+  margin: 8px 0 20px;
+  color: var(--color-muted);
+}
+.sleeves-allocation p {
+  margin: 0 0 4px;
+}
+.sleeves-allocation ul {
+  margin: 0;
+  padding-left: 20px;
+}

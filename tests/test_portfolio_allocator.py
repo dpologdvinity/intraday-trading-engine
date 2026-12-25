@@ -22,8 +22,14 @@ def series(mean: float, std: float, days: int, seed: int) -> np.ndarray:
     return np.random.default_rng(seed).normal(mean, std, days)
 
 
-def evidence(validation, paper=EMPTY, trials: int = 1, pbo=None) -> SleeveEvidence:
-    return SleeveEvidence(np.asarray(validation), np.asarray(paper), trials, pbo)
+def evidence(validation, paper=EMPTY, trials: int = 1, pbo=None, tracked=None) -> SleeveEvidence:
+    return SleeveEvidence(
+        np.asarray(validation),
+        np.asarray(paper),
+        trials,
+        pbo,
+        None if tracked is None else np.asarray(tracked),
+    )
 
 
 STRONG = series(0.004, 0.01, 250, 1)  # annual Sharpe ~6: clears DSR even at 124 trials
@@ -59,7 +65,7 @@ def test_positive_but_weak_validation_gets_probation():
 
 
 def test_strong_validation_is_funded_and_capped_at_040():
-    allocation = allocate({"a": evidence(STRONG, trials=1)})
+    allocation = allocate({"a": evidence(STRONG, trials=1, pbo=0.2)})
     assert allocation.reasons == {"a": "funded"}
     assert allocation.weights["a"] == pytest.approx(0.40)  # Kelly is far above the cap
     assert allocation.fallback == pytest.approx(0.60)
@@ -102,6 +108,32 @@ def test_high_pbo_blocks_full_funding():
     assert allocation.reasons == {"a": "funded"}
 
 
+def test_missing_pbo_is_not_funded():
+    """A deflated Sharpe alone never funds: without a PBO estimate the sleeve waits on
+    probation; the paper route does not need a PBO."""
+    allocation = allocate({"a": evidence(STRONG)})
+    assert allocation.reasons == {"a": "probation"}
+    assert allocation.weights["a"] == AllocatorConfig().probation
+    assert allocate({"a": evidence(STRONG, pbo=0.2)}).reasons == {"a": "funded"}
+    paper = series(0.002, 0.005, 20, 4)
+    assert allocate({"a": evidence(WEAK, paper)}).reasons == {"a": "funded"}
+
+
+def test_shadow_record_counts_for_defund_and_recovery_but_never_for_funding():
+    losing = np.full(40, -0.001) + series(0.0, 0.0001, 40, 12)
+    winning = np.full(40, 0.002) + series(0.0, 0.0001, 40, 13)
+    # A negative 40-session record that includes shadow sessions defunds...
+    assert allocate({"a": evidence(WEAK, tracked=losing)}).reasons == {"a": "defunded"}
+    # ...and a sleeve whose shadow record turned positive recovers.
+    recovered = np.concatenate([losing, winning])
+    assert allocate({"a": evidence(WEAK, tracked=recovered)}).reasons == {"a": "probation"}
+    # Shadow sessions never fund: only the real paper record takes the paper route.
+    allocation = allocate({"a": evidence(NEGATIVE, tracked=winning)})
+    assert allocation.reasons == {"a": "unfunded"}
+    # Without a tracked record the defund check reads the paper record, as before.
+    assert allocate({"a": evidence(WEAK, losing)}).reasons == {"a": "defunded"}
+
+
 def test_short_validation_cannot_be_funded_by_dsr():
     allocation = allocate({"a": evidence(series(0.01, 0.005, 19, 9))})
     assert allocation.reasons == {"a": "probation"}
@@ -109,7 +141,7 @@ def test_short_validation_cannot_be_funded_by_dsr():
 
 def test_funded_weights_scale_down_when_over_one():
     config = AllocatorConfig()
-    items = {f"s{i}": evidence(STRONG) for i in range(4)}  # 4 x 0.40 = 1.6 before scaling
+    items = {f"s{i}": evidence(STRONG, pbo=0.2) for i in range(4)}  # 4 x 0.40 = 1.6 before scaling
     items["p"] = evidence(WEAK)
     allocation = allocate(items, config)
     funded = [allocation.weights[f"s{i}"] for i in range(4)]
@@ -123,7 +155,7 @@ def test_funded_weights_scale_down_when_over_one():
 def test_probation_alone_over_one_scales_and_funded_get_zero():
     config = AllocatorConfig(probation=0.2)
     items = {f"p{i}": evidence(WEAK) for i in range(6)}  # 6 x 0.2 = 1.2
-    items["f"] = evidence(STRONG)
+    items["f"] = evidence(STRONG, pbo=0.2)
     allocation = allocate(items, config)
     assert allocation.weights["f"] == 0.0
     assert allocation.weights["p0"] == pytest.approx(1 / 6)

@@ -230,8 +230,8 @@ class OvernightRunner:
         self.last_prices = {}  # symbol -> (price, trade ns)
         self.logs = {}
         for symbol in config.symbols:
-            log = EventLog(config.log_dir / f"{symbol}-{self.started_ns}.jsonl", clock=clock)
             book = broker.book(symbol)
+            log = EventLog(broker.journal_path(config.log_dir, book, self.started_ns), clock=clock)
             log.write(
                 "start",
                 event_ns=self.started_ns,
@@ -245,6 +245,7 @@ class OvernightRunner:
                     "strategy": config.strategy.name,
                     "strategy_version": config.strategy.version,
                     "account_id": broker.account_id,
+                    **broker.journal_metadata(book),
                 },
             )
             self.logs[symbol] = log

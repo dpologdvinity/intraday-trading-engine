@@ -1,42 +1,68 @@
-"""`hft trade --status`: per-stock state of paper runs from local files only."""
+"""`hft trade --status`: per-stock state of paper runs from local files only.
+
+Saved state keys are plain symbols (legacy runs, sleeve `"default"`) or `"sleeve/symbol"`
+(sleeve runs, journals in `<run>/<sleeve>/`); every row carries its `sleeve`.
+
+`run_summary` adds what the dashboard shows for a portfolio run: one row per sleeve (the
+applied allocator weight, the sleeve's capital, its chain-linked return on that capital and
+its open positions) and the latest allocation from `allocator.jsonl`. Everything is read from
+saved state and journals; an unknown value is `None`, never zero.
+"""
 
 import json
+import math
+import re
 from decimal import Decimal
 from pathlib import Path
 
-
-def _journals(log_dir: Path, symbol: str):
-    """The stock's journals, newest first (each restart of a run starts a new one)."""
-    return sorted(log_dir.glob(f"{symbol}-*.jsonl"), key=lambda p: p.stat().st_mtime)[::-1]
+# A sleeve folder is a plain name (same rule as `hft.trading.broker.SLEEVE_NAME`).
+SLEEVE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
-def _last_equity(journals, tail):
+def _journals(log_dir: Path, symbol: str, sleeve: str | None = None):
+    """The stock's journals, newest first (each restart of a run starts a new one).
+
+    `sleeve` is None for the legacy layout (journals directly in the run directory).
+    """
+    folder = log_dir if sleeve is None else log_dir / sleeve
+    return sorted(folder.glob(f"{symbol}-*.jsonl"), key=lambda p: p.stat().st_mtime)[::-1]
+
+
+def _last_equity_row(journals, tail):
+    """The newest equity row of the stock's journals, or None."""
     from .command import tail_rows
 
     for rows in [tail] + [tail_rows(p) for p in journals[1:]]:
         for row in reversed(rows):
             if row.get("event") == "equity":
-                return Decimal(str(row["equity"]))
+                return row
     return None
 
 
-def stock_rows(root: Path, name: str):
-    """Rows of per-stock status for one run, built from state and journal tails."""
+def _scan(root: Path, name: str):
+    """(rows, weights, multiday): per-stock rows, the saved sleeve weights and the saved
+    multi-day guards (`extra["portfolio"]["multiday"]`) of one run."""
     from .command import tail_rows
 
     state_dir, log_dir = root / ".state" / "trade" / name, root / "logs" / "trade" / name
     states = sorted(state_dir.glob("*.json"))
     if not states:
-        return []
-    books = json.loads(states[0].read_text())["state"]["books"]
+        return [], {}, {}
+    state = json.loads(states[0].read_text())["state"]
+    books = state["books"]
+    portfolio = (state.get("extra") or {}).get("portfolio") or {}
+    weights = portfolio.get("weights") or {}
+    multiday = portfolio.get("multiday") or {}
     rows = []
-    for symbol, book in books.items():
+    for key, book in books.items():
+        sleeve, separator, symbol = key.rpartition("/")
         account, risk = book["account"], book["risk"]
         position, cash = Decimal(account["position"]), Decimal(account["cash"])
         budget = Decimal(account["initial_cash"])
-        journals = _journals(log_dir, symbol)
+        journals = _journals(log_dir, symbol, sleeve if separator else None)
         tail = tail_rows(journals[0]) if journals else []
-        equity = _last_equity(journals, tail)
+        mark = _last_equity_row(journals, tail)
+        equity = None if mark is None else Decimal(str(mark["equity"]))
         if equity is None:
             equity = cash if position == 0 else None  # a holding is never shown at zero
         status = "trading"
@@ -48,6 +74,7 @@ def stock_rows(root: Path, name: str):
             status = f"gap ({tail[-1].get('reason')})"
         rows.append(
             {
+                "sleeve": sleeve if separator else "default",
                 "symbol": symbol,
                 "status": status,
                 "budget": str(budget),
@@ -61,7 +88,159 @@ def stock_rows(root: Path, name: str):
                 "updated_ns": tail[-1].get("wall_ns") if tail else None,
             }
         )
+    return rows, weights, multiday if isinstance(multiday, dict) else {}
+
+
+def multiday_status(saved) -> dict[str, dict]:
+    """Per sleeve: `halted` (the guard's reason, else None), `index` (the sleeve's return
+    index), `halt_peak` (the peak the halt began at, else None) and `below_peak_pct` (the
+    index versus that peak in percent points, else None), from the saved multi-day guards.
+
+    A halt blocks only the sleeve's new entries (`hft.trading.multiday_guard`); it never
+    sets a book's own `risk.halted`, so it is shown here. Unreadable entries are skipped.
+    """
+    result = {}
+    for sleeve, entry in (saved or {}).items():
+        try:
+            guard = entry["guard"]
+            index = Decimal(str(entry["index"]))
+            peak = guard.get("halt_peak")
+            peak = None if peak is None else Decimal(str(peak))
+            halted = guard.get("halted")
+        except (KeyError, TypeError, AttributeError, ArithmeticError, ValueError):
+            continue
+        below = None
+        if halted and peak is not None and peak > 0:
+            below = round(float((index / peak - 1) * 100), 2)
+        result[sleeve] = {
+            "halted": str(halted) if halted else None,
+            "index": float(index),
+            "halt_peak": None if peak is None else float(peak),
+            "below_peak_pct": below,
+        }
+    return result
+
+
+def load_multiday(root: Path, name: str) -> dict[str, dict]:
+    """`multiday_status` of a run's saved state (empty without one)."""
+    try:
+        return multiday_status(_scan(root, name)[2])
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def stock_rows(root: Path, name: str):
+    """Rows of per-stock status for one run, built from state and journal tails."""
+    return _scan(root, name)[0]
+
+
+def _weight(value):
+    """A saved weight as a finite float, else None."""
+    ok = type(value) in (int, float) and math.isfinite(value)
+    return float(value) if ok else None
+
+
+def _mark_rows(log_dir: Path, sleeve: str):
+    """Every session-mark equity row of the sleeve's journals, oldest file first.
+
+    The rows are the ones carrying `sleeve_capital` (written once per book at each session
+    mark). A cheap text filter avoids parsing every journal line; the hash chain is not
+    verified here (this view is read-only and the paper report verifies it), and a line cut
+    short by a write in progress is skipped.
+    """
+    rows = []
+    for path in sorted((log_dir / sleeve).glob("*.jsonl")):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if '"sleeve_capital"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("event") == "equity" and {"session", "symbol", "equity"} <= row.keys():
+                rows.append(row)
     return rows
+
+
+def sleeve_rows(root: Path, name: str, rows, weights, multiday=None):
+    """One row per sleeve: `name`, `weight`, `budget`, `equity_pct`, `positions`, `halted`,
+    `below_peak_pct`.
+
+    `weight` is the applied allocator weight (None before any allocation). `budget` is the
+    sleeve's capital at its newest session mark (the equity rows' `sleeve_capital`, the
+    weight at that mark times the total budget), as dollars with cents; None until a mark
+    exists. `equity_pct` is the sleeve's chain-linked return in percent points over its own
+    capital, as defined in `hft.trading.sleeve_return` (the same number as the paper report;
+    the construction of the multi-day guard's return index): None, never 0, when fewer than
+    two marks exist or the return is otherwise unavailable. A book's own budget is the
+    sleeve's whole capital, so a percent per book would overstate. `positions` counts the
+    sleeve's books that hold shares in the saved state. `halted` is the multi-day guard's
+    halt reason (None when not halted or without a guard) and `below_peak_pct` the return
+    index versus the peak the halt began at (`multiday_status` of the saved `multiday`).
+    Legacy runs (only sleeve `default`) have no sleeve rows.
+    """
+    from .sleeve_return import chained_return, sleeve_marks
+
+    log_dir = root / "logs" / "trade" / name
+    names = {r["sleeve"] for r in rows if r["sleeve"] != "default"}
+    names |= {n for n in weights if isinstance(n, str)}
+    guards = multiday_status(multiday)
+    result = []
+    for sleeve in sorted(names):
+        own = [r for r in rows if r["sleeve"] == sleeve]
+        marks = sleeve_marks(_mark_rows(log_dir, sleeve)) if SLEEVE_NAME.fullmatch(sleeve) else []
+        change = chained_return(marks)
+        result.append(
+            {
+                "name": sleeve,
+                "weight": _weight(weights.get(sleeve)),
+                "budget": str(marks[-1].capital.quantize(Decimal("0.01"))) if marks else None,
+                "equity_pct": None if change is None else round(float(change * 100), 2),
+                "positions": sum(Decimal(r["position"]) != 0 for r in own),
+                "halted": guards.get(sleeve, {}).get("halted"),
+                "below_peak_pct": guards.get(sleeve, {}).get("below_peak_pct"),
+            }
+        )
+    return result
+
+
+def allocator_summary(root: Path, name: str):
+    """`{last_session, reasons}` of the newest allocation, or None without a readable one."""
+    path = root / "logs" / "trade" / name / "allocator.jsonl"
+    last = None
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # a write cut short by a crash
+        if isinstance(row, dict) and isinstance(row.get("session"), str):
+            last = row
+    if last is None:
+        return None
+    reasons = last.get("reasons")
+    return {
+        "last_session": last["session"],
+        "reasons": reasons if isinstance(reasons, dict) else {},
+    }
+
+
+def run_summary(root: Path, name: str):
+    """What the dashboard shows for one run: stocks, sleeves and the latest allocation."""
+    rows, weights, multiday = _scan(root, name)
+    return {
+        "name": name,
+        "stocks": rows,
+        "sleeves": sleeve_rows(root, name, rows, weights, multiday),
+        "allocator": allocator_summary(root, name),
+    }
 
 
 def format_status(root: Path, name=None):
@@ -75,10 +254,16 @@ def format_status(root: Path, name=None):
         if not rows:
             lines.append("  (no saved state)")
             continue
-        lines.append("  symbol  status            budget    position      equity     profit  order")
+        sleeved = any(r["sleeve"] != "default" for r in rows)
+        label = f"  {'sleeve':<10}" if sleeved else ""
+        lines.append(
+            f"{label}  symbol  status            budget    position      equity     profit  order"
+        )
         for r in rows:
+            prefix = f"  {r['sleeve']:<10}" if sleeved else ""
             lines.append(
-                f"  {r['symbol']:<7} {r['status']:<16} {r['budget']:>8} {r['position']:>11} "
+                f"{prefix}  {r['symbol']:<7} {r['status']:<16} {r['budget']:>8} "
+                f"{r['position']:>11} "
                 f"{r['equity'] or 'n/a':>11} {r['profit'] or 'n/a':>10}  "
                 f"{'open' if r['pending'] else '-'}"
             )
