@@ -38,13 +38,21 @@ in the window, names missing from the sleeve's saved decision (or all of a sleev
 weight is 0) are sold with day market orders, retried each minute, even when the morning
 refresh, the bars or today's quotes failed. In a session with a new decision or a new
 allocation, a holding worth more than `1 + TRIM_BAND` times its target is sold down once;
-between them weights drift, as in the backtester. New names are bought only in the session
-that made the decision, with marketable day limits 1% above the latest trade
-(`DAY_LIMIT`): like the backtester, which drops an unfilled buy and keeps its weight in
-cash, a buy cancelled at the end of the window is not retried until the next decision. A
-buy larger than the book's cash is capped and logged. A book never adds to a holding
-(`OvernightBook` refuses buys while long), so a weight increase reaches held names only at
-the next decision.
+between them weights drift, as in the backtester. New names are bought with marketable
+day limits 1% above the latest trade (`DAY_LIMIT`), each attempted once per decision: in
+the deciding session, or in a later one if that session never reached the buy (a crash,
+the 2% halt, no quotes all window; the decision's `entered` and `entries_session` record
+this). Like the backtester, which drops an unfilled buy and keeps its weight in cash, a buy
+cancelled at the end of the window is not retried until the next decision. A buy larger
+than the book's cash is capped and logged. A held name is not topped up when its weight
+rises; it only shrinks via trims and grows again after a full exit. This diverges from the
+backtester, which resizes exactly (issue #32). A held name with no known trade price is
+never marked or trimmed at its entry price: the session's mark waits and is retried.
+
+Timing versus the backtester: live decides on the month's first session with closes
+through the prior session and fills that morning; the backtester decides after that
+session's close and fills at the next open, one session later. Momentum picks are
+identical; the fallback trend check sees one more close in the backtest.
 
 Budgets: every `(sleeve, symbol)` book has its sleeve's whole capital as a soft cap
 (`portfolio_config.book_budgets`), and the account needs only `total_budget` in free cash.
@@ -842,6 +850,9 @@ class PortfolioRunner(OvernightRunner):
             "date": str(dates[row]),
             "session": sid,
             "targets": chosen,
+            # Entries stay eligible until every target was attempted once (`_rebalance`).
+            "entered": [],
+            "entries_session": None,
         }
         gated = [s for s in proposed if s not in chosen]
         for key in self._sleeve_keys(name):
@@ -879,7 +890,8 @@ class PortfolioRunner(OvernightRunner):
             account = self._book(key).account
             equity = account.cash
             if account.position > 0:
-                price = self.last_prices.get(key[1], (account.entry_price, 0))[0]
+                # `_mark` runs only when every held name has a known trade (`_unpriced`).
+                price = self.last_prices[key[1]][0]
                 equity = account.mark(price)
                 held += account.position * price
             profit += equity - account.initial_cash
@@ -920,10 +932,31 @@ class PortfolioRunner(OvernightRunner):
         elif before and not reason:
             rows.extend((key, "release", {"reason": before, "index": index}) for key in keys)
 
+    def _unpriced(self) -> list[str]:
+        """Held symbols of trading sleeves with no known trade price, sorted."""
+        return sorted(
+            {
+                key[1]
+                for name in self.traders
+                for key in self._sleeve_keys(name)
+                if self._book(key).account.position > 0 and key[1] not in self.last_prices
+            }
+        )
+
     def _mark(self, window, now):
         """Once per session: equity rows of trading sleeves and shadow rows of the others."""
         sid = window.session_id
         if self.state.get("marked") == sid:
+            return
+        missing = self._unpriced()
+        if missing and self._fetch(missing):
+            missing = self._unpriced()
+        if missing:
+            # Never marked at the entry price, which would hide a loss from the guards: the
+            # mark waits for a trade and is retried on the next tick (one note a session).
+            if (None, None, sid, "unpriced") not in self.attempted:
+                self.attempted.add((None, None, sid, "unpriced"))
+                self._note(f"no trade price for held {', '.join(missing)}: mark retried")
             return
         rows = []
         for name in self.traders:
@@ -935,9 +968,8 @@ class PortfolioRunner(OvernightRunner):
                     account = self._book(key).account
                     equity = account.cash
                     if account.position > 0:
-                        # The latest trade, however old, else the entry price: never zero.
-                        price = self.last_prices.get(key[1], (account.entry_price, 0))[0]
-                        equity = account.mark(price)
+                        # The latest trade, however old (`_unpriced` checked one exists).
+                        equity = account.mark(self.last_prices[key[1]][0])
                     rows.append(
                         (
                             key,
@@ -1017,24 +1049,35 @@ class PortfolioRunner(OvernightRunner):
             book = self._book(key)
             position = book.account.position
             weight = targets.get(key[1])
-            if position <= 0 or book.pending or weight is None:
-                continue
-            price = self.last_prices.get(key[1], (book.account.entry_price, 0))[0]
+            if position <= 0 or book.pending or weight is None or key[1] not in self.last_prices:
+                continue  # no known trade: no trim sized on the entry price
+            price = self.last_prices[key[1]][0]
             want = Decimal(str(weight)) * capital
             held = position * price
             if resized and held > want * (1 + TRIM_BAND) and held - want >= MINIMUM_NOTIONAL:
                 quantity = ((held - want) / price).quantize(QUANTITY_STEP, ROUND_DOWN)
                 if 0 < quantity <= position and (name, key[1], sid, "trim") not in self.attempted:
                     self._send(name, key[1], "sell", quantity, "day", price, now, "trim", window)
-        # Buys only in the session that decided: an unfilled buy is not chased later.
-        if not entries or not decided_today:
+        # A decision's buys are attempted once each: in the deciding session, or in a later
+        # one if that session never reached them (a crash, the 2% halt, no quotes all
+        # window). An attempted buy left unfilled is not chased later. Decisions saved
+        # before `entries_session` existed count as done after their own session.
+        if not entries or decision is None or capital <= 0:
             return
+        if decision.get("entries_session", decision["session"] if not decided_today else None):
+            return
+        entered = decision.setdefault("entered", [])
         for symbol, weight in targets.items():
             book = self.broker.book(name, symbol)
             key = (name, symbol, sid, "entry")
-            if book.account.position > 0 or book.pending or book.risk.halted:
+            if symbol in entered or book.account.position > 0 or book.pending:
                 continue
-            if key in self.attempted or self.clock() < self.retry_after.get(key, 0):
+            if book.risk.halted:
+                continue
+            if key in self.attempted:
+                entered.append(symbol)
+                continue
+            if self.clock() < self.retry_after.get(key, 0):
                 continue
             price = self._fresh_price(symbol, now)
             if price is None and self._fetch([symbol]):
@@ -1055,9 +1098,20 @@ class PortfolioRunner(OvernightRunner):
             limit = (price * DAY_LIMIT).quantize(Decimal("0.01"), ROUND_DOWN)
             quantity = (notional / limit).quantize(QUANTITY_STEP, ROUND_DOWN)
             if quantity * limit < MINIMUM_NOTIONAL:
-                self.attempted.add(key)  # too small to trade this session
+                self.attempted.add(key)  # too small to trade: counts as attempted
+                entered.append(symbol)
                 continue
             self._send(name, symbol, "buy", quantity, "day", price, now, "entry", window, limit)
+            if key in self.attempted:
+                entered.append(symbol)
+        # Done once every target was attempted or is held; until then later ticks (and
+        # later sessions) keep trying the rest.
+        if all(
+            symbol in entered or self.broker.book(name, symbol).account.position > 0
+            for symbol in targets
+        ):
+            decision["entries_session"] = sid
+            self.broker.save()
 
     def _trade_step(self, window, now):
         start = self._at(window, self.portfolio.trade_window[0])

@@ -613,3 +613,59 @@ def test_run_kind_check_keeps_shadow_and_real_runs_apart(tmp_path):
     with pytest.raises(ValueError, match="holds a shadow-only run"):
         check_run_kind(tmp_path / "none", logs, shadow_only=False)
     check_run_kind(tmp_path / "none", logs, shadow_only=True)
+
+
+def test_entries_missed_in_the_deciding_session_are_sent_in_the_next(tmp_path):
+    """No AAPL quote all window on day one: the decision stands and AAPL is bought on day
+    two (attempted once), instead of idling the sleeve until the next monthly decision."""
+    write_series(tmp_path, PROBATION_SERIES)
+    clock = Clock(PRE_OPEN)
+    exchange = Exchange(clock, quotes)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+
+    def no_aapl_on_day_one(symbols):
+        now = clock()
+        return {s: (quotes(s, now), now) for s in symbols if s != "AAPL" or now >= DAY2.open_ns - 1}
+
+    runner.prices = no_aapl_on_day_one
+    run(broker, runner, DAY1.close_ns + 10 * MINUTE)
+    assert exchange.posts == []
+    decision = broker.extra["portfolio"]["decisions"]["momentum"]
+    assert decision["session"] == "2025-01-06" and "AAPL" in decision["targets"]
+    assert decision["entries_session"] is None
+    clock.now = DAY2.open_ns - 90 * MINUTE
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("AAPL", "buy")]
+    assert DAY2.open_ns <= exchange.posts[0][3] < DAY2.open_ns + 60 * MINUTE
+    decision = broker.extra["portfolio"]["decisions"]["momentum"]
+    assert decision["entries_session"] == "2025-01-07" and decision["entered"] == ["AAPL"]
+
+
+def test_a_held_name_without_a_trade_price_is_never_marked_at_its_entry_price(tmp_path):
+    clock, exchange = _bought_on_day_one(tmp_path)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.state["weights"]["momentum"] = 0.05
+    runner.state["marked"] = None
+    runner.today_session = runner.bars_session = "2025-01-07"
+    runner.today = history("2025-01-06")
+    runner.last_prices = {}
+    runner.prices = lambda symbols: {}  # no trade for AAPL: the mark must wait
+    guard = json.dumps(runner.state["multiday"]["momentum"])
+    runner._mark(DAY2, DAY2.open_ns + MINUTE)
+    assert runner.state.get("marked") is None
+    assert json.dumps(runner.state["multiday"]["momentum"]) == guard  # the index did not move
+    runner._mark(DAY2, DAY2.open_ns + 2 * MINUTE)  # retried, noted once
+    quality = [r["reason"] for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "quality"]
+    assert sum("no trade price for held AAPL" in r for r in quality) == 1
+    runner.last_prices = {"AAPL": (Decimal(60), clock())}  # a trade arrives: marked at it
+    runner._mark(DAY2, DAY2.open_ns + 3 * MINUTE)
+    broker.close()
+    assert runner.state["marked"] == "2025-01-07"
+    (mark,) = [
+        r
+        for r in rows(tmp_path, "momentum", "AAPL")
+        if r["event"] == "equity" and r.get("session") == "2025-01-07"
+    ]
+    account = broker.book("momentum", "AAPL").account
+    assert Decimal(mark["equity"]) == account.mark(Decimal(60))
