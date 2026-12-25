@@ -79,14 +79,19 @@ and PBO < 0.5, or paper evidence) still applies.
 ## Controls reported alongside
 
 Holding (above); a random-entry baseline matched on trade count per fold (as `rl_train`'s
-`random_matched`); the earlier best intraday tree (-0.54 bp/day) for context.
+`random_matched`); the earlier best intraday tree (-0.54 bp/day) for context. Disclosed with the results (added
+after pre-registration, no rule changed): the per-fold share of entries skipped because the entry
+or exit open is missing (a skip that conditions on a future fact and favours the strategy), and
+that holding ends at the open of the last tradeable minute with simple returns while the strategy
+sums log returns.
 
 ## Artifacts
 
 `artifacts/seq-search/<variant>/{config.json, fold-<year>-metrics.json, oos-daily.npy,
 oos-dates.npy, summary.json}` and `artifacts/seq-search/summary.json`; one ledger row per
 variant; results in `docs/minute-sequence-results.md`; a project-history entry. Nothing is
-frozen or deployed by this spec; live integration of an intraday sleeve is its own plan.
+frozen or deployed by this spec; live integration of an intraday sleeve is its own plan. Each variant's `config.json` also
+records `factor_fallback_sessions`, the traded sessions without a `1DayRaw` cost factor.
 
 ## Cost and risk
 

@@ -2,8 +2,9 @@
 
 **Status: pre-registered, not yet run.** The design and every rule below are fixed in
 [the specification](specs/2026-12-25-minute-sequence-sleeve-design.md) before any result exists.
-The kernel has not been pushed; this page is a skeleton until the output is collected with
-`scripts/collect_kaggle.sh --summarizer hft.ml.seq_train --trials 300 --expected 8 kaitlynbassford/hft-seq-search artifacts/seq-search`.
+The kernel has not been pushed; this page is a skeleton until the output is collected (the
+trial count is at least 300 and follows the idea ledger automatically) with
+`scripts/collect_kaggle.sh --summarizer hft.ml.seq_train --expected 8 kaitlynbassford/hft-seq-search artifacts/seq-search`.
 
 ## Method
 
@@ -45,6 +46,30 @@ model and horizon share one trained model (16 fits for 8 variants).
 
 Holding the same names before costs; a random-entry baseline matched on trade count per fold;
 the earlier best intraday tree (-0.54 bp/day) for context.
+
+## Disclosures
+
+These were added after pre-registration from a code review. They change no rule or constant.
+
+- **Skipped entries favour the strategy.** The spec skips an entry whose entry or exit open is
+  missing. That conditions on a future fact and avoids illiquid exits. Each fold reports
+  `skipped_no_exit / (trades + skipped_no_exit)`. The share reaches about 19.5% for thin ETFs
+  (VLUE, PDBC) in 2016-18 and is about 0.01% for the median symbol. A non-binding sensitivity run
+  that exits at the next finite open is a follow-up.
+- **Holding is measured differently.** Holding ends at the open of the last tradeable minute, 5
+  minutes before the close, with simple returns. The strategy sums log returns.
+- **The gate is on the net prediction.** The model predicts the return net of cost, so k = 1
+  means a predicted gross return of at least twice the round-trip cost.
+- **Implementation choices.** `PATIENCE = 2` (early stopping) and `RANDOM_DRAWS = 20` (random
+  baseline) were chosen in the implementation, not in the spec.
+- **One test statistic.** Only the pooled deflated Sharpe at the final trial count is the test
+  statistic. Fold-level deflated Sharpe values are run-time values.
+- **Effective universe.** The universe has 65 symbols with data through 2022. NBIS, SNDK and CRWV
+  have none; DELL and PLTR are partial.
+- **Survivorship and static costs.** The universe was chosen in 2026 and the 2026 half-spread
+  estimates are applied back to 2016. Holding shares both biases.
+- **Cost-factor fallbacks.** The count of traded sessions without a `1DayRaw` factor
+  (`factor_fallback_sessions` in each `config.json`) will be reported here.
 
 ## Limitations
 
