@@ -375,9 +375,16 @@ sleeves for days or weeks, so the intraday limits above are adapted
   Every traded multi-day sleeve must have a limit in the config. Limits come from the
   recovery study: momentum 8%, fallback 10%.
 - Exits, trims and every other sleeve are never blocked by this guard.
-- Manual reset: after reviewing the halt, stop the run, delete the sleeve's entry from
-  `extra["portfolio"]["multiday"]` in the run's saved state (the account-keyed state file
-  of `AccountStateStore`), and restart; the guard then starts a fresh window. There is no CLI.
+- Manual reset: after reviewing the halt, stop the run, remove the sleeve's entry from
+  `extra["portfolio"]["multiday"]` in the run's saved state, and restart; the guard then
+  starts a fresh window. There is no CLI. Never edit the state file by hand: it carries a
+  sha256 checksum, so a hand edit fails closed with "corrupt account state". Load, edit and
+  save it through `AccountStateStore` instead, from the repository root with the run
+  stopped (here run `portfolio`, sleeve `momentum`):
+
+  ```bash
+  .venv/bin/python -c 'import sys; from pathlib import Path; from hft.state import AccountStateStore; run, sleeve = sys.argv[1:]; (path,) = Path(".state/trade", run).glob("*.json"); store = AccountStateStore("manual-reset", root=path.parent); store.path = path; state = store.load(); del state["extra"]["portfolio"]["multiday"][sleeve]; store.save(state); print("reset", sleeve, "in", path)' portfolio momentum
+  ```
 - The 5% peak-drawdown latch is not applied to multi-day sleeves, since it would turn an
   ordinary dip into a permanent halt of the account. The account-wide daily loss halt
   still applies. Intraday fraction-based limits are unchanged.

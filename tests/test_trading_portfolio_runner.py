@@ -669,3 +669,23 @@ def test_a_held_name_without_a_trade_price_is_never_marked_at_its_entry_price(tm
     ]
     account = broker.book("momentum", "AAPL").account
     assert Decimal(mark["equity"]) == account.mark(Decimal(60))
+
+
+def test_documented_guard_reset_command_edits_a_saved_state(tmp_path):
+    """The trading spec's load-edit-save command works on a checksummed state file."""
+    import subprocess
+    import sys
+
+    from hft.trading.command import ROOT
+
+    spec = (ROOT / "docs" / "trading-spec.md").read_text()
+    (line,) = [x.strip() for x in spec.splitlines() if "manual-reset" in x]
+    assert line.startswith(".venv/bin/python -c ")
+    run_dir = tmp_path / ".state" / "trade" / "portfolio"
+    store = AccountStateStore("paper-1", "broker-paper", root=run_dir)
+    multiday = {"momentum": {"index": "0.9"}, "fallback": {"index": "1"}}
+    store.save({"identity": "x", "extra": {"portfolio": {"multiday": multiday}}, "books": {}})
+    command = line.replace(".venv/bin/python", sys.executable, 1)
+    subprocess.run(command, shell=True, cwd=tmp_path, check=True, capture_output=True)
+    state = AccountStateStore("paper-1", "broker-paper", root=run_dir).load()  # checksum ok
+    assert state["extra"]["portfolio"]["multiday"] == {"fallback": {"index": "1"}}

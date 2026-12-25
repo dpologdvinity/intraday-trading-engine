@@ -317,16 +317,18 @@ script's default), which is safe to copy as is:
 ```bash
 */10 7-16 * * 1-5 cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:" >/dev/null || tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
 @reboot sleep 90; cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:" >/dev/null || tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
-40 16 * * 1-5 cd ~/git/hft && taskset -c 4,5 nice -n 19 scripts/record_paper_day.sh portfolio >> tmp/record.log 2>&1
+40 16 * * 1-5 cd ~/git/hft && taskset -c 4,5 nice -n 19 scripts/record_paper_day.sh portfolio-shadow >> tmp/record.log 2>&1
 ```
 
 Only after the owner approves the real start, prefix `SHADOW=0 PORTFOLIO_ACCOUNT=2` to
-`tmp/start-portfolio.sh` in both watchdog lines. The watchdog's `pgrep` pattern matches a
+`tmp/start-portfolio.sh` in both watchdog lines and record `portfolio` instead of
+`portfolio-shadow` (the real run's name). The watchdog's `pgrep` pattern matches a
 shadow and a real run alike, so a running shadow process suppresses a real start and the
 reverse; switch by stopping the shadow run first.
 
-Resetting a halted sleeve's multi-day guard is a manual edit of the saved state; the steps are
-in the trading spec under "Multi-day sleeves". With no sleeve funded, the first weeks hold
+Resetting a halted sleeve's multi-day guard is a load-edit-save of the saved state through
+`AccountStateStore` (never a hand edit: the file's checksum would fail closed with "corrupt
+account state"); the exact command is in the trading spec under "Multi-day sleeves". With no sleeve funded, the first weeks hold
 the fallback basket plus the momentum sleeve at the 5% probation weight; that is the allocator
 working as designed, not a fault.
 
