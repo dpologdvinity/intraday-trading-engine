@@ -16,8 +16,19 @@ const finite = (value) => typeof value === 'number' && Number.isFinite(value);
  * missing weight, capital or percent stays unavailable instead of becoming zero.
  *
  * `equity_pct` is the sleeve's chain-linked return on its own capital in percent points
- * (see hft/trading/sleeve_return.py); `weight` is a fraction.
+ * (see hft/trading/sleeve_return.py); `weight` is a fraction. `halted` is the multi-day
+ * guard's halt reason (null when entries are open) and `below_peak_pct` the sleeve's
+ * return index versus the peak the halt began at, in percent points. A halt blocks only
+ * the sleeve's new entries; exits and trims still run.
  */
+function guardText(sleeve) {
+  if (!sleeve.halted) return 'No halt';
+  const below = finite(sleeve.below_peak_pct)
+    ? `, index ${signed.format(sleeve.below_peak_pct / 100)} versus its peak`
+    : '';
+  return `Entries halted (${sleeve.halted})${below}`;
+}
+
 export function sleeveTable(run) {
   const sleeves = run && Array.isArray(run.sleeves) ? run.sleeves : [];
   if (sleeves.length === 0) return null;
@@ -30,6 +41,7 @@ export function sleeveTable(run) {
         : UNAVAILABLE,
     equity: finite(sleeve.equity_pct) ? signed.format(sleeve.equity_pct / 100) : UNAVAILABLE,
     positions: finite(sleeve.positions) ? String(sleeve.positions) : UNAVAILABLE,
+    guard: guardText(sleeve),
   }));
   const allocator = run.allocator;
   const allocation = allocator

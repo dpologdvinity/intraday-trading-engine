@@ -27,6 +27,7 @@ test('sleeve rows show weight, capital, percent on capital and positions', () =>
     budget: '$3,000.00',
     equity: '+0.67%',
     positions: '5',
+    guard: 'No halt',
   });
   assert.equal(table.rows[1].equity, '-1.5%');
   assert.deepEqual(table.allocation, {
@@ -48,6 +49,7 @@ test('unknown values are unavailable, never zero', () => {
     budget: '—',
     equity: '—',
     positions: '1',
+    guard: 'No halt',
   });
   assert.equal(table.allocation, null);
   assert.match(table.note, /^No allocation yet/);
@@ -60,4 +62,27 @@ test('a flat percent is shown as 0%, distinct from unavailable', () => {
   });
   assert.equal(table.rows[0].equity, '0%');
   assert.equal(table.rows[0].weight, '0%');
+});
+
+test('a multi-day halt shows its reason and the index versus its peak', () => {
+  const table = sleeveTable({
+    sleeves: [
+      {
+        name: 'momentum',
+        weight: 0.4,
+        budget: '2000.00',
+        equity_pct: -9,
+        positions: 3,
+        halted: 'multiday_drawdown',
+        below_peak_pct: -10,
+      },
+      { name: 'fallback', weight: 0.6, budget: '3000.00', halted: 'multiday_drawdown' },
+    ],
+    allocator,
+  });
+  assert.equal(
+    table.rows[0].guard,
+    'Entries halted (multiday_drawdown), index -10% versus its peak',
+  );
+  assert.equal(table.rows[1].guard, 'Entries halted (multiday_drawdown)');
 });

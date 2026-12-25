@@ -40,16 +40,19 @@ def _last_equity_row(journals, tail):
 
 
 def _scan(root: Path, name: str):
-    """(rows, weights): per-stock rows and the saved sleeve weights of one run."""
+    """(rows, weights, multiday): per-stock rows, the saved sleeve weights and the saved
+    multi-day guards (`extra["portfolio"]["multiday"]`) of one run."""
     from .command import tail_rows
 
     state_dir, log_dir = root / ".state" / "trade" / name, root / "logs" / "trade" / name
     states = sorted(state_dir.glob("*.json"))
     if not states:
-        return [], {}
+        return [], {}, {}
     state = json.loads(states[0].read_text())["state"]
     books = state["books"]
-    weights = ((state.get("extra") or {}).get("portfolio") or {}).get("weights") or {}
+    portfolio = (state.get("extra") or {}).get("portfolio") or {}
+    weights = portfolio.get("weights") or {}
+    multiday = portfolio.get("multiday") or {}
     rows = []
     for key, book in books.items():
         sleeve, separator, symbol = key.rpartition("/")
@@ -85,7 +88,45 @@ def _scan(root: Path, name: str):
                 "updated_ns": tail[-1].get("wall_ns") if tail else None,
             }
         )
-    return rows, weights
+    return rows, weights, multiday if isinstance(multiday, dict) else {}
+
+
+def multiday_status(saved) -> dict[str, dict]:
+    """Per sleeve: `halted` (the guard's reason, else None), `index` (the sleeve's return
+    index), `halt_peak` (the peak the halt began at, else None) and `below_peak_pct` (the
+    index versus that peak in percent points, else None), from the saved multi-day guards.
+
+    A halt blocks only the sleeve's new entries (`hft.trading.multiday_guard`); it never
+    sets a book's own `risk.halted`, so it is shown here. Unreadable entries are skipped.
+    """
+    result = {}
+    for sleeve, entry in (saved or {}).items():
+        try:
+            guard = entry["guard"]
+            index = Decimal(str(entry["index"]))
+            peak = guard.get("halt_peak")
+            peak = None if peak is None else Decimal(str(peak))
+            halted = guard.get("halted")
+        except (KeyError, TypeError, AttributeError, ArithmeticError, ValueError):
+            continue
+        below = None
+        if halted and peak is not None and peak > 0:
+            below = round(float((index / peak - 1) * 100), 2)
+        result[sleeve] = {
+            "halted": str(halted) if halted else None,
+            "index": float(index),
+            "halt_peak": None if peak is None else float(peak),
+            "below_peak_pct": below,
+        }
+    return result
+
+
+def load_multiday(root: Path, name: str) -> dict[str, dict]:
+    """`multiday_status` of a run's saved state (empty without one)."""
+    try:
+        return multiday_status(_scan(root, name)[2])
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
 
 
 def stock_rows(root: Path, name: str):
@@ -125,8 +166,9 @@ def _mark_rows(log_dir: Path, sleeve: str):
     return rows
 
 
-def sleeve_rows(root: Path, name: str, rows, weights):
-    """One row per sleeve: `name`, `weight`, `budget`, `equity_pct`, `positions`.
+def sleeve_rows(root: Path, name: str, rows, weights, multiday=None):
+    """One row per sleeve: `name`, `weight`, `budget`, `equity_pct`, `positions`, `halted`,
+    `below_peak_pct`.
 
     `weight` is the applied allocator weight (None before any allocation). `budget` is the
     sleeve's capital at its newest session mark (the equity rows' `sleeve_capital`, the
@@ -136,14 +178,17 @@ def sleeve_rows(root: Path, name: str, rows, weights):
     the construction of the multi-day guard's return index): None, never 0, when fewer than
     two marks exist or the return is otherwise unavailable. A book's own budget is the
     sleeve's whole capital, so a percent per book would overstate. `positions` counts the
-    sleeve's books that hold shares in the saved state. Legacy runs (only sleeve `default`)
-    have no sleeve rows.
+    sleeve's books that hold shares in the saved state. `halted` is the multi-day guard's
+    halt reason (None when not halted or without a guard) and `below_peak_pct` the return
+    index versus the peak the halt began at (`multiday_status` of the saved `multiday`).
+    Legacy runs (only sleeve `default`) have no sleeve rows.
     """
     from .sleeve_return import chained_return, sleeve_marks
 
     log_dir = root / "logs" / "trade" / name
     names = {r["sleeve"] for r in rows if r["sleeve"] != "default"}
     names |= {n for n in weights if isinstance(n, str)}
+    guards = multiday_status(multiday)
     result = []
     for sleeve in sorted(names):
         own = [r for r in rows if r["sleeve"] == sleeve]
@@ -156,6 +201,8 @@ def sleeve_rows(root: Path, name: str, rows, weights):
                 "budget": str(marks[-1].capital.quantize(Decimal("0.01"))) if marks else None,
                 "equity_pct": None if change is None else round(float(change * 100), 2),
                 "positions": sum(Decimal(r["position"]) != 0 for r in own),
+                "halted": guards.get(sleeve, {}).get("halted"),
+                "below_peak_pct": guards.get(sleeve, {}).get("below_peak_pct"),
             }
         )
     return result
@@ -187,11 +234,11 @@ def allocator_summary(root: Path, name: str):
 
 def run_summary(root: Path, name: str):
     """What the dashboard shows for one run: stocks, sleeves and the latest allocation."""
-    rows, weights = _scan(root, name)
+    rows, weights, multiday = _scan(root, name)
     return {
         "name": name,
         "stocks": rows,
-        "sleeves": sleeve_rows(root, name, rows, weights),
+        "sleeves": sleeve_rows(root, name, rows, weights, multiday),
         "allocator": allocator_summary(root, name),
     }
 

@@ -281,7 +281,7 @@ def test_trading_endpoint_reports_runs_read_only(tmp_path):
         thread.join(timeout=2)
 
 
-def _portfolio_demo(root, *, allocation=True, marks=2, weights=None):
+def _portfolio_demo(root, *, allocation=True, marks=2, weights=None, multiday=None):
     """A saved portfolio run: two traded sleeves (two books each) and a series sleeve."""
     from hft.logs import EventLog
 
@@ -304,7 +304,7 @@ def _portfolio_demo(root, *, allocation=True, marks=2, weights=None):
     }
     if weights is None:
         weights = {"fallback": 0.6, "momentum": 0.3, "oos": 0.0}
-    extra = {"portfolio": {"weights": weights}}
+    extra = {"portfolio": {"weights": weights, "multiday": multiday or {}}}
     (state_dir / "x.json").write_text(json.dumps({"state": {"books": books, "extra": extra}}))
     # (session, sleeve, symbol, equity, cash, capital). Fallback: +20 on capital 3000 (held
     # 1500). Momentum: the weight falls (capital 2000 -> 1500) between the marks; profit
@@ -360,6 +360,8 @@ def test_trading_reports_sleeves_with_the_chain_linked_return_on_sleeve_capital(
             "budget": "3000.00",
             "equity_pct": 0.67,
             "positions": 0,
+            "halted": None,
+            "below_peak_pct": None,
         },
         {
             "name": "momentum",
@@ -367,8 +369,18 @@ def test_trading_reports_sleeves_with_the_chain_linked_return_on_sleeve_capital(
             "budget": "1500.00",
             "equity_pct": -0.25,
             "positions": 1,
+            "halted": None,
+            "below_peak_pct": None,
         },
-        {"name": "oos", "weight": 0.0, "budget": None, "equity_pct": None, "positions": 0},
+        {
+            "name": "oos",
+            "weight": 0.0,
+            "budget": None,
+            "equity_pct": None,
+            "positions": 0,
+            "halted": None,
+            "below_peak_pct": None,
+        },
     ]
     assert run["allocator"] == {
         "last_session": "2025-10-13",
@@ -376,6 +388,34 @@ def test_trading_reports_sleeves_with_the_chain_linked_return_on_sleeve_capital(
     }
     assert {s["sleeve"] for s in run["stocks"]} == {"fallback", "momentum"}
     json.dumps(run, allow_nan=False)
+
+
+def test_trading_sleeves_show_a_multi_day_halt_and_the_index_below_its_peak(tmp_path):
+    guard = {"equities": ["1", "0.9"], "last_session": "2025-10-13"}
+    _portfolio_demo(
+        tmp_path,
+        multiday={
+            "momentum": {
+                "guard": {**guard, "halted": "multiday_drawdown", "halt_peak": "1.0"},
+                "index": "0.9",
+                "profit": "-200",
+                "capital": "2000",
+            },
+            "fallback": {
+                "guard": {**guard, "halted": None, "halt_peak": None},
+                "index": "1.01",
+                "profit": "20",
+                "capital": "3000",
+            },
+        },
+    )
+    payload = json.loads(json.dumps(Dashboard(tmp_path).trading(), allow_nan=False))
+    by_name = {s["name"]: s for s in payload["runs"][0]["sleeves"]}
+    # The halt never sets a book's risk.halted, so only the sleeve row can show it.
+    assert by_name["momentum"]["halted"] == "multiday_drawdown"
+    assert by_name["momentum"]["below_peak_pct"] == -10.0
+    assert by_name["fallback"]["halted"] is None and by_name["fallback"]["below_peak_pct"] is None
+    assert by_name["oos"]["halted"] is None
 
 
 def test_trading_sleeve_percent_is_unknown_without_two_marks_not_zero(tmp_path):

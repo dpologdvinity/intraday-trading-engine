@@ -33,6 +33,7 @@ sys.path.insert(0, str(ROOT))
 from hft.calendar import calendar_from_records, session_at
 from hft.logs import iter_log
 from hft.trading.sleeve_return import chained_return, sleeve_marks
+from hft.trading.status import load_multiday
 
 NEW_YORK = ZoneInfo("America/New_York")
 DEFAULT_SLEEVE = "default"
@@ -248,7 +249,16 @@ def _average(fills, sign):
     return sum((abs(q) * p for q, p in rows), Decimal(0)) / quantity if quantity else None
 
 
-def markdown(run, trades, sessions, market_days=(), open_lots=(), allocations=(), marks=None):
+def markdown(
+    run,
+    trades,
+    sessions,
+    market_days=(),
+    open_lots=(),
+    allocations=(),
+    marks=None,
+    multiday=None,
+):
     """Daily forward record: picks, average fill prices and results per session.
 
     Market days (session dates, YYYY-MM-DD) from the run's first journal day through
@@ -259,7 +269,8 @@ def markdown(run, trades, sessions, market_days=(), open_lots=(), allocations=()
 
     With `allocations` (`load_allocations`) or `marks` (`load_marks`), the run is a
     portfolio run: the sleeve table reports percent on each sleeve's allocator capital and
-    is followed by the allocator weight history and a monthly table. Without them the
+    is followed by the allocator weight history and a monthly table. `multiday`
+    (`hft.trading.status.load_multiday`) fills its multi-day guard column. Without them the
     output is unchanged.
     """
     by_day = defaultdict(list)
@@ -350,7 +361,7 @@ def markdown(run, trades, sessions, market_days=(), open_lots=(), allocations=()
         lines.append(f"| {day} | {net:+.2f} | {net / notional * 100:+.2f}% | {running:+.2f} |")
     lines += ["", f"Total {total:+.2f} over {len(trades)} trades on {len(days)} sessions.", ""]
     if portfolio_run:
-        lines += _portfolio_section(trades, sorted(sleeves), marks)
+        lines += _portfolio_section(trades, sorted(sleeves), marks, multiday or {})
         lines += _allocator_section(allocations)
         lines += _monthly_section(trades, marks)
     elif by_sleeve:
@@ -445,8 +456,17 @@ def _percent(change):
     return f"{change * 100:+.2f}%" if change is not None else "-"
 
 
-def _portfolio_row(label, trades, capital, change):
-    """Trades, net $, capital, return, win days and their share of exit days."""
+def _guard_cell(guard):
+    """The multi-day guard of one sleeve: "no halt", or the halt with the index vs its peak."""
+    if not guard or not guard.get("halted"):
+        return "no halt"
+    below = guard.get("below_peak_pct")
+    versus = f", index {below:+.2f}% vs peak" if below is not None else ""
+    return f"entries halted ({guard['halted']}){versus}"
+
+
+def _portfolio_row(label, trades, capital, change, guard="-"):
+    """Trades, net $, capital, return, win days, their share of exit days and the guard."""
     net = sum((t["pnl"] for t in trades), Decimal(0))
     by_day = defaultdict(Decimal)
     for t in trades:
@@ -455,11 +475,12 @@ def _portfolio_row(label, trades, capital, change):
     share = f"{wins / len(by_day) * 100:.0f}%" if by_day else "-"
     cap = f"{capital:.2f}" if capital else "-"
     return (
-        f"| {label} | {len(trades)} | {net:+.2f} | {cap} | {_percent(change)} | {wins} | {share} |"
+        f"| {label} | {len(trades)} | {net:+.2f} | {cap} | {_percent(change)} | {wins} "
+        f"| {share} | {guard} |"
     )
 
 
-def _portfolio_section(trades, sleeves, marks):
+def _portfolio_section(trades, sleeves, marks, multiday):
     """Per-sleeve results with the return on each sleeve's own capital, then the portfolio.
 
     A book's own cash is the sleeve's whole capital, so a percent on the book would
@@ -471,8 +492,11 @@ def _portfolio_section(trades, sleeves, marks):
     lines = [
         "## Sleeves",
         "",
-        "| Sleeve | Trades | Net $ | Capital | Return on capital | Win days | Win-day share |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        (
+            "| Sleeve | Trades | Net $ | Capital | Return on capital | Win days | Win-day share "
+            "| Multi-day guard |"
+        ),
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     latest = []
     for sleeve in sleeves:
@@ -480,7 +504,8 @@ def _portfolio_section(trades, sleeves, marks):
         capital = found[-1].capital if found and found[-1].capital > 0 else None
         latest.append(capital or Decimal(0))
         own = [t for t in trades if t.get("sleeve", DEFAULT_SLEEVE) == sleeve]
-        lines.append(_portfolio_row(sleeve, own, capital, chained_return(found)))
+        guard = _guard_cell(multiday.get(sleeve))
+        lines.append(_portfolio_row(sleeve, own, capital, chained_return(found), guard))
     portfolio = chained_return(*marks.values())
     lines += [
         _portfolio_row("Portfolio", trades, sum(latest, Decimal(0)) or None, portfolio),
@@ -490,7 +515,9 @@ def _portfolio_section(trades, sleeves, marks):
         "marks: each link is the change in the sleeve's marked profit over the larger of the",
         "previous mark's capital and held value, as in the multi-day guard's return index.",
         "The portfolio row chains all sleeves' links by the session they end in. A win day is",
-        "an exit day with a positive net; the share is of that sleeve's exit days.",
+        "an exit day with a positive net; the share is of that sleeve's exit days. The",
+        "multi-day guard column is the saved state's halt of new entries (exits still run),",
+        "with the sleeve's return index versus the peak the halt began at.",
         "",
     ]
     return lines
@@ -621,6 +648,8 @@ def main():
             open_lots,
             load_allocations(args.logs / args.run),
             load_marks(args.logs / args.run),
+            # The run's saved state lives beside its logs: <root>/.state/trade/<run>.
+            load_multiday(args.logs.parent.parent, args.run),
         )
         args.markdown.write_text(text)
 

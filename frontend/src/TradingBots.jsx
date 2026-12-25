@@ -72,6 +72,7 @@ function SleevesTable({ run, table }) {
               <th scope="col" className="numeric">
                 Positions
               </th>
+              <th scope="col">Multi-day guard</th>
             </tr>
           </thead>
           <tbody>
@@ -82,6 +83,7 @@ function SleevesTable({ run, table }) {
                 <td className="numeric">{row.budget}</td>
                 <td className="numeric">{row.equity}</td>
                 <td className="numeric">{row.positions}</td>
+                <td>{row.guard}</td>
               </tr>
             ))}
           </tbody>

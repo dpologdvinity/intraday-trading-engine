@@ -460,12 +460,15 @@ def test_portfolio_markdown_reports_chain_linked_returns_weights_and_months(tmp_
         allocations=module.load_allocations(tmp_path),
         marks=module.load_marks(tmp_path),
     )
-    head = "| Sleeve | Trades | Net $ | Capital | Return on capital | Win days | Win-day share |"
+    head = (
+        "| Sleeve | Trades | Net $ | Capital | Return on capital | Win days | Win-day share "
+        "| Multi-day guard |"
+    )
     assert head in text
-    assert "| fallback | 2 | +6.00 | 3000.00 | +0.20% | 2 | 100% |" in text
-    assert "| momentum | 1 | -1.00 | 2000.00 | -0.05% | 0 | 0% |" in text
+    assert "| fallback | 2 | +6.00 | 3000.00 | +0.20% | 2 | 100% | no halt |" in text
+    assert "| momentum | 1 | -1.00 | 2000.00 | -0.05% | 0 | 0% | no halt |" in text
     # Portfolio link: (+6 - 1) over 3000 + 2000.
-    assert "| Portfolio | 3 | +5.00 | 5000.00 | +0.10% | 2 | 100% |" in text
+    assert "| Portfolio | 3 | +5.00 | 5000.00 | +0.10% | 2 | 100% | - |" in text
     assert "## Allocator weights" in text
     assert "| Session | fallback | momentum |" in text
     assert "| 2025-10-06 | 100.0% | 0.0% |" in text
@@ -496,7 +499,7 @@ def test_portfolio_return_after_a_weight_change_matches_the_dashboard_definition
         marks=module.load_marks(tmp_path),
     )
     # (1 + 30/1000) x (1 - 40/2000) - 1 = +0.94%; not -10/2000 = -0.50%.
-    assert "| alpha | 1 | -10.00 | 2000.00 | +0.94% | 0 | 0% |" in text
+    assert "| alpha | 1 | -10.00 | 2000.00 | +0.94% | 0 | 0% | no halt |" in text
     assert "| 2025-10 | -10.00 | +0.94% |" in text
 
 
@@ -515,6 +518,48 @@ def test_portfolio_markdown_without_marks_shows_dashes_not_zero(tmp_path):
         allocations=ALLOCATIONS,
         marks={},
     )
-    assert "| alpha | 1 | +4.00 | - | - | 1 | 100% |" in text
+    assert "| alpha | 1 | +4.00 | - | - | 1 | 100% | no halt |" in text
     assert "| 2025-10 | +4.00 | - |" in text
-    assert "| momentum | 0 | +0.00 | - | - | 0 | - |" in text  # allocated but never traded
+    assert (
+        "| momentum | 0 | +0.00 | - | - | 0 | - | no halt |" in text
+    )  # allocated but never traded
+
+
+def test_portfolio_markdown_shows_a_multi_day_halt_from_the_saved_state(tmp_path):
+    """The halt blocks only new entries and never sets a book's halt: the table shows it."""
+    import json
+
+    from hft.trading.status import load_multiday
+
+    _write_trade(
+        tmp_path / "alpha" / "KO-1.jsonl", "KO", 1_759_948_500 * NS, 1_759_952_100 * NS, "4"
+    )
+    state_dir = tmp_path / "root" / ".state" / "trade" / "portfolio"
+    state_dir.mkdir(parents=True)
+    guard = {"equities": ["1", "0.9"], "last_session": "2025-10-08"}
+    multiday = {
+        "alpha": {
+            "guard": {**guard, "halted": "multiday_drawdown", "halt_peak": "1.0"},
+            "index": "0.9",
+            "profit": "-10",
+            "capital": "100",
+        }
+    }
+    state = {"books": {}, "extra": {"portfolio": {"multiday": multiday}}}
+    (state_dir / "x.json").write_text(json.dumps({"state": state}))
+    module = _module()
+    text = module.markdown(
+        "portfolio",
+        module.load_trades(tmp_path),
+        module.load_sessions(tmp_path),
+        (),
+        (),
+        allocations=ALLOCATIONS,
+        marks={},
+        multiday=load_multiday(tmp_path / "root", "portfolio"),
+    )
+    assert (
+        "| alpha | 1 | +4.00 | - | - | 1 | 100% | entries halted (multiday_drawdown), "
+        "index -10.00% vs peak |"
+    ) in text
+    assert "| momentum | 0 | +0.00 | - | - | 0 | - | no halt |" in text
