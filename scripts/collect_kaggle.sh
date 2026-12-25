@@ -2,12 +2,13 @@
 # Collect a finished Kaggle RL kernel into artifacts/ and summarise it.
 #
 #   scripts/collect_kaggle.sh [--force] [--dry-run] [--trials N] [--expected N] \
-#       <kernel-slug> [dest-dir]
+#       [--summarizer MODULE] <kernel-slug> [dest-dir]
 #
 # Downloads the kernel output (`kaggle kernels output`), unpacks the results zip it holds
-# (`rl-rawfloor-results.zip`, whose single top-level directory holds one folder per
+# (the single `*-results.zip`, e.g. `rl-rawfloor-results.zip`, whose single top-level directory holds one folder per
 # configuration) into <dest-dir> (default artifacts/rl-search-rawfloor), then runs
-#   python -m hft.ml.rl_train --out <dest-dir> --summarize [--trials N] [--expected N]
+#   python -m MODULE --out <dest-dir> --summarize [--trials N] [--expected N]
+# (MODULE is --summarizer, default hft.ml.rl_train; the sequence grid uses hft.ml.seq_train)
 # and tees the printed summary to <dest-dir>/summary.json (rl_train also writes that file
 # itself; the tee keeps the guard live whatever PYTHON runs). If the summary step fails, an
 # empty summary.json is removed so it cannot block a retry. Refuses when
@@ -22,6 +23,7 @@ force=0
 dry=0
 trials=""
 expected=""
+summarizer="hft.ml.rl_train"
 positional=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -29,14 +31,15 @@ while [ $# -gt 0 ]; do
     --dry-run) dry=1 ;;
     --trials) trials="${2:?--trials needs a number}"; shift ;;
     --expected) expected="${2:?--expected needs a number}"; shift ;;
-    -h | --help) sed -n '2,18p' "$0"; exit 0 ;;
+    --summarizer) summarizer="${2:?--summarizer needs a module}"; shift ;;
+    -h | --help) sed -n '2,20p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *) positional+=("$1") ;;
   esac
   shift
 done
 if [ "${#positional[@]}" -lt 1 ] || [ "${#positional[@]}" -gt 2 ]; then
-  echo "usage: $0 [--force] [--dry-run] [--trials N] [--expected N] <kernel-slug> [dest-dir]" >&2
+  echo "usage: $0 [--force] [--dry-run] [--trials N] [--expected N] [--summarizer MODULE] <kernel-slug> [dest-dir]" >&2
   exit 2
 fi
 kernel="${positional[0]}"
@@ -45,7 +48,7 @@ dest="${positional[1]:-artifacts/rl-search-rawfloor}"
 cd "$(dirname "$0")/.."
 kaggle="${KAGGLE:-kaggle}"
 python="${PYTHON:-.venv/bin/python}"
-summarize=("$python" -m hft.ml.rl_train --out "$dest" --summarize)
+summarize=("$python" -m "$summarizer" --out "$dest" --summarize)
 [ -n "$trials" ] && summarize+=(--trials "$trials")
 [ -n "$expected" ] && summarize+=(--expected "$expected")
 
@@ -66,9 +69,13 @@ fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 "$kaggle" kernels output "$kernel" -p "$work/output" > /dev/null
-zips=("$work"/output/*.zip)
+zips=("$work"/output/*-results.zip)
 if [ ! -e "${zips[0]}" ]; then
   echo "no results zip in the kernel output (did the kernel finish?)" >&2
+  exit 1
+fi
+if [ "${#zips[@]}" -ne 1 ]; then
+  echo "expected one *-results.zip in the kernel output, found ${#zips[@]}" >&2
   exit 1
 fi
 mkdir -p "$work/unpacked" "$dest"
