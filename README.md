@@ -283,7 +283,9 @@ its own [results document](docs/portfolio-backtest-series-results.md) and also f
 (+1.4% total at 1x costs over 2021-2022).
 
 A pre-registered grid of GRU and CNN nets on 120-minute bar windows (8 variants, Kaggle T4)
-is specified but not yet run ([results page](docs/minute-sequence-results.md)).
+was run on 2026-12-25 and fails the pre-registered rule: six variants barely trade, the best CNN
+(60-minute horizon) has a deflated Sharpe of 0.42 and a negative 3x fold, and nothing is frozen
+([results page](docs/minute-sequence-results.md)).
 
 ```bash
 .venv/bin/python scripts/sleeve_search.py --root data/ml --out artifacts/sleeves --threads 4

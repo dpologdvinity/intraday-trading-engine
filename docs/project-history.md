@@ -387,3 +387,18 @@ uploaded; kernel `kaitlynbassford/hft-seq-search` (T4, private datasets `hft-ml-
 `scripts/collect_kaggle.sh --summarizer hft.ml.seq_train --expected 8 kaitlynbassford/hft-seq-search
 artifacts/seq-search`. **Result.** Pending. **Decision.** Nothing is frozen before the summary,
 a PBO below 0.5 and a seed re-run; the disclosures in docs/minute-sequence-results.md apply.
+
+## 2026-12-25: minute-bar sequence grid result
+
+**Idea.** GRU and CNN nets on the last 120 one-minute bars predict the return of holding for 15 or
+60 minutes net of the round-trip cost; enter when the prediction is at least k times the cost.
+**Method.** Pre-registered 8-variant grid (docs/specs/2026-12-25-minute-sequence-sleeve-design.md),
+walk-forward 2019 to 2022 on a Kaggle T4, 300 trials, PBO over 16 blocks. **Result.** All 8 fail.
+Six variants made 0 to 62 trades in 1008 days. The best, seq-cnn-h60-k1.0 (ef874fe81d71), made 2798
+trades, +2.17 bp/day versus holding, mean fold Sharpe 1.35, DSR 0.42 (< 0.5); only 2021 was positive at
+3x (2019 and 2020 had 15 and 12 trades, 2022 was -17.5% at 3x). Its entries beat random-matched
+entries (-50.5% and -47.7% total in 2021 and 2022) but not holding in 2019 and 2020 or at 3x costs. PBO 0.16 (low because most
+variants are flat). Factor fallbacks 0; skipped entries 0 to 5 per variant. **Decision.** Fails the
+rule; nothing frozen; no seed re-run; holdout and test years unopened. The intraday sequence branch
+is closed under these costs unless a new idea is pre-registered. Details:
+docs/minute-sequence-results.md.
