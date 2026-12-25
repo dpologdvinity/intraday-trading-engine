@@ -45,9 +45,16 @@ the 2% halt, no quotes all window, a multi-day halt released later in the month,
 weekly allocation that funds a previously unfunded sleeve; the decision's `entered` and
 `entries_session` record this). Like the backtester, which drops an unfilled buy and
 keeps its weight in cash, a buy cancelled at the end of the window is not retried until
-the next decision. A buy larger than the book's cash is capped and logged. A held name is not topped up when its weight
-rises; it only shrinks via trims and grows again after a full exit. This diverges from the
-backtester, which resizes exactly (issue #32). A held name with no known trade price is
+the next decision. A buy larger than the book's cash is capped and logged. In the same resizing sessions, a held name worth less than
+`1 - TRIM_BAND` times its target gets one top-up buy for the shortfall (step `"topup"`,
+priced and capped like an entry, attempted once per session, never after a trim of that
+name in the session). A top-up missed in its resizing session (crash, halt, no fresh quote)
+is not carried into later sessions like entries are; it waits for the next resizing session,
+which recurs weekly, so the failure mode is idle cash. Top-ups are entries: the 2% halt and a multi-day halt block them, and
+shadow sleeves send none. The edge gate is not applied to them, since it filters new names
+and the decision already keeps the held one. Only top-ups may buy into a long book
+(`OvernightBook.submit_order(add=True)`); the legacy bots never pass it. The backtester
+resizes exactly; live leaves a 25% band each way (issue #32). A held name with no known trade price is
 never marked or trimmed at its entry price: the session's mark waits and is retried.
 
 Timing versus the backtester: live decides on the month's first session with closes
@@ -589,9 +596,24 @@ class PortfolioRunner(OvernightRunner):
         self.broker.save()
 
     def _send(
-        self, sleeve, symbol, side, quantity, tif, price, now, step, window, limit=None, cap=None
+        self,
+        sleeve,
+        symbol,
+        side,
+        quantity,
+        tif,
+        price,
+        now,
+        step,
+        window,
+        limit=None,
+        cap=None,
+        add=False,
     ):
-        """Send one order from the `(sleeve, symbol)` book; the attempt key carries the sleeve."""
+        """Send one order from the `(sleeve, symbol)` book; the attempt key carries the sleeve.
+
+        `add` lets a buy grow an existing long (top-ups); every other buy needs a flat book.
+        """
         if self.shadow_only:
             raise ShadowOrderError("a shadow-only run sends no orders")
         key = (sleeve, symbol, window.session_id, step)
@@ -600,7 +622,10 @@ class PortfolioRunner(OvernightRunner):
         if self.clock() - self.broker.refreshed_ns > 4 * NS:
             self.broker.refresh()
         book = self.broker.book(sleeve, symbol)
-        decision = book.submit_order(side, quantity, tif, price, self.clock(), limit=limit, cap=cap)
+        extra = {"add": True} if add else {}  # legacy books never see the keyword
+        decision = book.submit_order(
+            side, quantity, tif, price, self.clock(), limit=limit, cap=cap, **extra
+        )
         sent = decision.allowed or (decision.reason or "").startswith("broker_rejected")
         if sent:
             self.attempted.add(key)
@@ -628,7 +653,8 @@ class PortfolioRunner(OvernightRunner):
             book = self._book(key)
             order = book.pending
             if order and order.intent.side == "buy" and not order.cancel_requested:
-                self._note("entry not filled in the trade window; cancelled", [key])
+                step = "top-up" if book.account.position > 0 else "entry"  # long: a top-up
+                self._note(f"{step} not filled in the trade window; cancelled", [key])
                 book.cancel()
 
     # Account guard ----------------------------------------------------------
@@ -1059,6 +1085,13 @@ class PortfolioRunner(OvernightRunner):
                 quantity = ((held - want) / price).quantize(QUANTITY_STEP, ROUND_DOWN)
                 if 0 < quantity <= position and (name, key[1], sid, "trim") not in self.attempted:
                     self._send(name, key[1], "sell", quantity, "day", price, now, "trim", window)
+            elif (
+                resized
+                and entries
+                and held < want * (1 - TRIM_BAND)
+                and want - held >= MINIMUM_NOTIONAL
+            ):
+                self._top_up(name, key, want - held, now, window)
         # A decision's buys are attempted once each: in the deciding session, or in a later
         # one if that session never reached them (a crash, the 2% halt, no quotes all
         # window). An attempted buy left unfilled is not chased later. Decisions saved
@@ -1119,6 +1152,42 @@ class PortfolioRunner(OvernightRunner):
         ):
             decision["entries_session"] = sid
             self.broker.save()
+
+    def _top_up(self, name, key, shortfall, now, window):
+        """Buy a held name's shortfall below its target (one attempt per resizing session).
+
+        Called only with `entries` allowed (no 2% halt, no multi-day halt): a top-up spends
+        cash like an entry. The edge gate is not applied again: it filters NEW names, and a
+        held name is already kept by the decision. Sized and priced like an entry. A top-up
+        missed in its resizing session (crash, halt, no fresh quote) is not carried into later
+        sessions like entries are: it waits for the next resizing session, which recurs
+        weekly, so the failure mode is idle cash.
+        """
+        sid = window.session_id
+        symbol = key[1]
+        step_key = (name, symbol, sid, "topup")
+        book = self._book(key)
+        if step_key in self.attempted or book.risk.halted:
+            return
+        if any(k[:3] == (name, symbol, sid) and k[3] == "trim" for k in self.attempted):
+            return  # never buy back what this session sold
+        if self.clock() < self.retry_after.get(step_key, 0):
+            return
+        price = self._fresh_price(symbol, now)
+        if price is None and self._fetch([symbol]):
+            price = self._fresh_price(symbol, now)
+        if price is None:
+            self.retry_after[step_key] = self.clock() + PRICE_RETRY_NS
+            return
+        notional = min(shortfall, book.account.cash * CASH_USE)
+        limit = (price * DAY_LIMIT).quantize(Decimal("0.01"), ROUND_DOWN)
+        quantity = (notional / limit).quantize(QUANTITY_STEP, ROUND_DOWN)
+        if quantity * limit < MINIMUM_NOTIONAL:
+            self.attempted.add(step_key)  # too small to trade: counts as attempted
+            return
+        self._send(
+            name, symbol, "buy", quantity, "day", price, now, "topup", window, limit, add=True
+        )
 
     def _trade_step(self, window, now):
         start = self._at(window, self.portfolio.trade_window[0])
