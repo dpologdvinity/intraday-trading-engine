@@ -351,3 +351,16 @@ adjusted-floor result was +51.9%, Sharpe 1.93. `A-conv-rich-dsr` still loses (-1
 Details in [ML day trader results](ml-daytrader-results.md). **Decision.** Fails
 the pass rule; the cost-floor change did not matter. Nothing frozen; test years unused.
 
+
+## 2026-12-25: owner delegates the portfolio start decisions
+
+**Idea.** The owner approved the plan-5 owner items wholesale ("approve everything, make all
+the decisions"). **Decision.** The real portfolio paper run goes on paper account 1 and replaces
+the news-picks bot (a failed ML variant that is flat overnight, so nothing has to be liquidated);
+the standalone momentum bot stays on account 2 as independent forward evidence of the same
+signal at a meaningful size. Sequence: the shadow-only run `portfolio-shadow` (started
+2026-12-25 01:52 ET) runs its first session on Monday 2026-12-28; if it is clean, news-picks is
+stopped after its 15:55 flat and the real run starts Tuesday 2026-12-29 before the open. The
+top-up gap from the final review (#32) is built first as its own PR so the live runner resizes
+held names the way the backtester does. The allocation will be fallback-heavy with momentum at
+5% probation because no sleeve has met the funding bar.
