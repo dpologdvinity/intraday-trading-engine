@@ -376,3 +376,14 @@ net of traded-price costs, walk-forward 2019 to 2022, 8 variants (16 fits). **Me
 `hft/ml/seq_train.py`; Kaggle notebook `notebooks/kaggle_seq.ipynb`. **Result.** None yet;
 pre-registered, kernel to be pushed. **Decision.** Results page `docs/minute-sequence-results.md`
 is a skeleton until collection; nothing is frozen without PBO < 0.5 and a seed re-run.
+
+## 2026-12-25: minute-bar sequence sleeve grid pushed to Kaggle
+
+**Idea.** The pre-registered 8-variant minute-bar sequence grid (spec 2026-12-25, PR #36:
+cost-inclusive target on traded prices, yearly walk-forward with a 21-session embargo, five-minute
+decisions, two round trips per symbol-session). **Method.** Code dataset `hft-ml-code` v6
+uploaded; kernel `kaitlynbassford/hft-seq-search` (T4, private datasets `hft-ml-data` v4 and
+`hft-ml-code` v6) pushed at 11:18 ET with a 6 h cap; expected about 3.4 h. Collect with
+`scripts/collect_kaggle.sh --summarizer hft.ml.seq_train --expected 8 kaitlynbassford/hft-seq-search
+artifacts/seq-search`. **Result.** Pending. **Decision.** Nothing is frozen before the summary,
+a PBO below 0.5 and a seed re-run; the disclosures in docs/minute-sequence-results.md apply.
