@@ -309,6 +309,11 @@ def test_smoke_cli_runs_on_cpu(tmp_path, monkeypatch):
     )
     ledger = (tmp_path / "ledger.md").read_text()
     assert ledger.count("seq-gru-h15") == 2
+    from hft.ideas.proposer import parse_ledger
+
+    parsed = parse_ledger(tmp_path / "ledger.md")
+    assert parsed and all(r.signal == "sleeve" and r.params == {} for r in parsed)
+    assert all(r.idea.startswith("seq ") for r in parsed)
     seq_train.main(
         [
             "--out",

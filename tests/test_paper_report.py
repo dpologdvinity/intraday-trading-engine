@@ -227,6 +227,25 @@ GOLDEN_LEGACY_MARKDOWN = (
 )
 
 
+def test_markdown_lists_market_days_only_up_to_the_given_today(tmp_path):
+    """The same journals render the same text for any `today` that adds no market day, and
+    a later `today` adds only the missed market day (weekend dates add nothing)."""
+    _write_hold_the_month_journals(tmp_path)
+    module = _module()
+    sessions, lots = module.load_sessions(tmp_path), module.load_open_lots(tmp_path)
+    days = ["2025-10-08", "2025-10-09", "2025-10-10", "2025-10-13"]
+
+    def render(today):
+        return module.markdown("demo", [], sessions, days, lots, today=today)
+
+    friday, saturday, sunday, monday = (
+        render(d) for d in ("2025-10-10", "2025-10-11", "2025-10-12", "2025-10-13")
+    )
+    assert friday == saturday == sunday
+    assert "2025-10-13 | bot not running" not in sunday
+    assert "| 2025-10-13 | bot not running" in monday
+
+
 def _write_trade(path, symbol, entry, exit_, pnl, notional="244"):
     log = EventLog(path)
     log.write("start", event_ns=1)
@@ -240,7 +259,9 @@ def test_legacy_single_sleeve_markdown_is_unchanged(tmp_path):
     """A pre-sleeve run's forward record must stay byte-identical (golden text)."""
     _write_hold_the_month_journals(tmp_path)
     entry, exit_ = 1_759_930_260 * NS, 1_759_952_100 * NS
-    log = EventLog(tmp_path / "BAC-1.jsonl")
+    # Pinned journal clock (the 9th): a real-clock row would mark today's date as a session
+    # and change the open-position session count with the day the test runs.
+    log = EventLog(tmp_path / "BAC-1.jsonl", clock=lambda: 1_760_038_500 * NS)
     log.write("start", event_ns=1)
     log.write("picks", event_ns=entry, session="2025-10-08", picks=["KO", "BAC"], picked=True)
     log.write(

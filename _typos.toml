@@ -4,6 +4,8 @@ extend-exclude = [
   "*.{gif,png,jpg,jpeg,webp,ico,svg,pdf,woff,woff2,ttf}",
   # Generated benchmark results containing content hashes.
   "benchmarks/results/**/*.json",
+  # Ticker lists are symbols, not words.
+  "configs/sp500-*.txt",
 ]
 
 [default.extend-words]
