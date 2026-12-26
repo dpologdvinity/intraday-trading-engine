@@ -219,3 +219,95 @@ def test_holdout_rows_carry_a_split_marker_in_the_idea_name(tmp_path, monkeypatc
     rows = parse_ledger(ledger)
     assert [r.idea for r in rows] == ["my idea [holdout]", "always holdout [holdout]", "dev idea"]
     assert [r.split for r in rows] == ["holdout", "holdout", "development"]
+
+
+def _write_parquet_symbol(root: Path, symbol: str, seed: int) -> None:
+    """Synthetic daily bars (2019-2020) in the layout `hft.ml.download` writes."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from hft.ml.download import SCHEMA
+
+    days = np.arange(np.datetime64("2019-01-02"), np.datetime64("2021-01-01"))
+    days = days[np.is_busday(days)]
+    stamps = (days.astype("datetime64[s]").astype("int64") + 5 * 3600) * 1_000_000_000
+    rng = np.random.default_rng(seed)
+    price = 100.0 * np.cumprod(1.0 + rng.normal(0.0005, 0.01, len(days)))
+    table = pa.table(
+        {
+            "t": stamps,
+            "o": price,
+            "h": price + 1,
+            "l": price - 1,
+            "c": price,
+            "v": np.full(len(days), 1e6),
+            "vw": price,
+            "n": np.full(len(days), 10, dtype="int64"),
+        },
+        schema=SCHEMA,
+    )
+    years = days.astype("datetime64[Y]").astype(int) + 1970
+    folder = root / "1Day" / symbol
+    folder.mkdir(parents=True)
+    for year in np.unique(years):
+        pq.write_table(table.filter(pa.array(years == year)), folder / f"{year}.parquet")
+
+
+def _broad_setup(tmp_path: Path, names: str):
+    root = tmp_path / "broad"
+    for seed, symbol in enumerate(["AAPL", "NEWA", "NEWB"]):
+        _write_parquet_symbol(root, symbol, seed)
+    symbols = tmp_path / "mini-list.txt"
+    symbols.write_text(names)
+    argv = [
+        "--root",
+        str(root),
+        "--symbols-file",
+        str(symbols),
+        "--signal",
+        "momentum",
+        "--param",
+        "lookback=60",
+        "--param",
+        "skip=5",
+        "--param",
+        "top=1",
+        "--hold",
+        "5",
+        "--ledger",
+        str(_ledger(tmp_path, 0)),
+    ]
+    return argv
+
+
+def test_broad_run_needs_a_default_spread_for_outside_symbols(tmp_path, capsys):
+    module = _module()
+    argv = _broad_setup(tmp_path, "AAPL\nNEWA\nNEWB\n")
+    with pytest.raises(SystemExit) as exit_info:
+        module.main(argv)
+    assert exit_info.value.code != 0
+    assert "--half-spread-default" in capsys.readouterr().err
+
+
+def test_broad_run_records_a_marked_row_using_the_default_spread(tmp_path):
+    module = _module()
+    argv = _broad_setup(tmp_path, "# mini\nAAPL\nNEWA\nNEWB\n") + ["--half-spread-default", "5"]
+    assert module.main(argv + ["--record"]) == 0
+    ledger = Path(argv[argv.index("--ledger") + 1])
+    last = ledger.read_text().rstrip("\n").splitlines()[-1]
+    assert "momentum development [broad:mini-list]" in last
+
+
+def test_default_spread_is_refused_without_a_symbols_file(tmp_path, capsys):
+    module = _module()
+    argv = [
+        "--signal",
+        "always",
+        "--half-spread-default",
+        "5",
+        "--ledger",
+        str(_ledger(tmp_path, 0)),
+    ]
+    with pytest.raises(SystemExit):
+        module.main(argv)
+    assert "--symbols-file" in capsys.readouterr().err
