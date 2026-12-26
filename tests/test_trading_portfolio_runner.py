@@ -325,13 +325,14 @@ def test_allocator_sees_only_completed_sessions(tmp_path, monkeypatch):
     broker, runner, _ = make(tmp_path, clock, Exchange(clock, quotes))
     run(broker, runner, clock.now + 2 * MINUTE)
     (evidence,) = seen
-    assert evidence["momentum"].paper_daily == pytest.approx([0.1])  # (210 - 200) / 100
-    assert evidence["momentum"].tracked_daily == pytest.approx([0.1])
+    # Denominator max(capital, held value) at the first mark: (210 - 200) / max(100, 200).
+    assert evidence["momentum"].paper_daily == pytest.approx([0.05])
+    assert evidence["momentum"].tracked_daily == pytest.approx([0.05])
     assert len(evidence["momentum"].validation_daily) == 0
     assert "fallback" not in evidence  # the fallback takes the remainder
     # Once the session is over, its mark counts.
     later = runner.paper_daily("momentum", before="2025-01-07")
-    assert later == pytest.approx([0.1, 0.5])  # (260 - 210) / 100
+    assert later == pytest.approx([0.05, 50 / 210])  # (260 - 210) / max(100, 210)
 
 
 def test_restart_mid_session_does_not_resend_attempted_entries(tmp_path):
