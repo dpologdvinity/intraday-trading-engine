@@ -33,7 +33,7 @@ sys.path.insert(0, str(ROOT))
 from hft.calendar import calendar_from_records, session_at
 from hft.logs import iter_log
 from hft.trading.sleeve_return import chained_return, sleeve_marks
-from hft.trading.status import load_multiday
+from hft.trading.status import journal_paths, journal_symbol, load_multiday
 
 NEW_YORK = ZoneInfo("America/New_York")
 DEFAULT_SLEEVE = "default"
@@ -51,15 +51,19 @@ def journal_files(log_dir):
     journals, so a stray backup folder cannot add a sleeve to a legacy run's report.
     """
     log_dir = Path(log_dir)
+
+    def skipped(path):  # a backup or export in a run folder: never read as a journal
+        print(f"skipped non-journal file {path.name}", file=sys.stderr)
+
     files = [
-        (DEFAULT_SLEEVE, path.name.split("-")[0], path)
-        for path in log_dir.glob("*.jsonl")
-        if path.name != ALLOCATOR_LOG
+        (DEFAULT_SLEEVE, journal_symbol(path), path)
+        for path in journal_paths(log_dir, warn=skipped)
     ]
     folders = sorted(p for p in log_dir.iterdir() if p.is_dir()) if log_dir.is_dir() else []
     for folder in folders:
         if SLEEVE_NAME.fullmatch(folder.name):
-            files += [(folder.name, p.name.split("-")[0], p) for p in folder.glob("*.jsonl")]
+            paths = journal_paths(folder, warn=skipped)
+            files += [(folder.name, journal_symbol(p), p) for p in paths]
     return sorted(files, key=lambda f: (f[2].parent != log_dir, str(f[2])))
 
 

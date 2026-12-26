@@ -151,6 +151,7 @@ from .overnight import (
     OvernightRunner,
     last_trade_prices,
 )
+from .status import journal_paths
 
 ROOT = Path(__file__).resolve().parents[2]
 IDEA_LEDGER = ROOT / "docs" / "research" / "idea-ledger.md"
@@ -374,7 +375,7 @@ def _journal_rows(folder: Path):
         suffix = path.stem.rpartition("-")[2]
         return (int(suffix) if suffix.isdigit() else 0, path.name)
 
-    for path in sorted(folder.glob("*.jsonl"), key=started):
+    for path in sorted(journal_paths(folder), key=started):  # strays are skipped
         with path.open() as handle:
             for line in handle:
                 try:
