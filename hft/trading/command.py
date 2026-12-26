@@ -235,7 +235,13 @@ def _saved_run_kinds(state_dir: Path, log_dir: Path) -> set[bool]:
             kinds.add(state["mode"] == "shadow")
         except (OSError, ValueError, KeyError, TypeError):
             continue
-    for path in sorted(Path(log_dir).rglob("*.jsonl")):
+    from .status import journal_paths
+
+    log_dir = Path(log_dir)
+    folders = [log_dir, *sorted(p for p in log_dir.rglob("*") if p.is_dir())]
+    # Journals only (`JOURNAL_NAME`): a stray backup or export cannot decide the run kind.
+    paths = [path for folder in folders if folder.is_dir() for path in journal_paths(folder)]
+    for path in paths:
         try:
             with open(path) as f:
                 first = json.loads(f.readline())

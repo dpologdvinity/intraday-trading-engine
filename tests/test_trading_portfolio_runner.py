@@ -835,6 +835,7 @@ def test_a_defunded_sleeve_writes_one_closing_mark_after_its_exit_fill(tmp_path)
     account = broker.book("momentum", "AAPL").account
     assert Decimal(closing["equity"]) == account.cash and Decimal(closing["sleeve_capital"]) == 0
     assert "momentum" not in runner.state.get("closing", {})
+    assert closing["session"] == "2025-01-07"
     daily = runner.paper_daily("momentum", before="2025-01-08")
     first = sum(Decimal(m["equity"]) for m in marks[:1]) + sum(
         Decimal(_marks(tmp_path, "momentum", s)[0]["equity"]) for s in ("AMD", "BAC")
@@ -848,16 +849,21 @@ def test_a_defunded_sleeve_writes_one_closing_mark_after_its_exit_fill(tmp_path)
 
 
 def test_a_closing_mark_in_a_later_session_is_measured_on_the_last_capital(tmp_path):
-    """A mark at capital 0 that still held: the next link uses the last positive capital."""
-    marks = {
-        "2025-01-06": {"AAPL": (100.0, 1.0)},
-        "2025-01-07": {"AAPL": (110.0, 1.0)},
+    """Links divide by max(capital, held value) at their first mark (the sleeve_return rule):
+    a capital-0 mark that still held is measured on what it held; a flat one starts none."""
+    marks = {  # session -> symbol -> (equity, held value)
+        "2025-01-06": {"AAPL": (100.0, 100.0)},
+        "2025-01-07": {"AAPL": (110.0, 110.0)},
         "2025-01-08": {"AAPL": (105.0, 0.0)},
         "2025-02-03": {"AAPL": (105.0, 0.0)},  # refunded weeks later: no link across the gap
     }
     capital = {"2025-01-06": 200.0, "2025-01-07": 0.0, "2025-01-08": 0.0, "2025-02-03": 200.0}
     returns = PortfolioRunner._paper_returns(marks, capital)
-    assert returns == {"2025-01-07": pytest.approx(0.05), "2025-01-08": pytest.approx(-0.025)}
+    assert returns == {"2025-01-07": pytest.approx(0.05), "2025-01-08": pytest.approx(-5 / 110)}
+    held_more = PortfolioRunner._paper_returns(
+        {"a": {"X": (300.0, 300.0)}, "b": {"X": (330.0, 330.0)}}, {"a": 200.0, "b": 200.0}
+    )
+    assert held_more == {"b": pytest.approx(0.1)}  # held 300 above capital 200
 
 
 def test_the_shadow_broker_client_reaches_no_mutating_endpoint(tmp_path):
@@ -969,3 +975,31 @@ def test_an_unpriced_mark_refetches_and_notes_at_most_on_the_retry_cadence(tmp_p
     quality = [r["reason"] for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "quality"]
     assert sum(r.startswith("price: rate limited") for r in quality) == 2
     assert sum("no trade price for held AAPL" in r for r in quality) == 1
+
+
+def test_a_restart_between_the_exit_fill_and_the_closing_mark_keeps_its_session(tmp_path):
+    """The flag carries the exit's session: the mark lands there even before the next window."""
+    clock, exchange = _bought_on_day_one(tmp_path)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.state["weights"]["momentum"] = 0.0
+    runner._closing_marks = lambda now: None  # dies before the closing mark is written
+    run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    assert runner.state["closing"] == {"momentum": "2025-01-07"}
+    clock.now = DAY2.close_ns + 60 * MINUTE  # restarted after the close: no window, no session
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    assert runner.session_id is None
+    runner._closing_marks(clock.now)
+    broker.close()
+    closing = [m for m in _marks(tmp_path, "momentum", "AAPL") if m.get("closing")]
+    assert [m["session"] for m in closing] == ["2025-01-07"]
+    assert runner.state["closing"] == {}
+
+
+def test_a_stray_jsonl_file_does_not_decide_the_run_kind(tmp_path):
+    from hft.trading.command import check_run_kind
+
+    logs = tmp_path / "logs"
+    (logs / "momentum").mkdir(parents=True)
+    backup = EventLog(logs / "momentum" / "AAPL-backup.jsonl", clock=lambda: 1)
+    backup.write("start", event_ns=1, metadata={"shadow_only": True})
+    check_run_kind(tmp_path / "none", logs, shadow_only=False)  # not a journal: ignored

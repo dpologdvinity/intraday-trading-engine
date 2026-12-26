@@ -1107,7 +1107,9 @@ class PortfolioRunner(OvernightRunner):
                 if (name, key[1], sid, step) in self.attempted:
                     continue
                 if capital <= 0:
-                    self.state["closing"][name] = True  # saved with the send's attempt
+                    # The closing mark belongs to the session of the latest exit send; saved
+                    # with the send's attempt, so a restart writes it with this session id.
+                    self.state["closing"][name] = sid
                 price = self.last_prices.get(key[1], (book.account.entry_price, 0))[0]
                 self._send(name, key[1], "sell", position, "day", price, now, step, window)
 
@@ -1117,11 +1119,13 @@ class PortfolioRunner(OvernightRunner):
         `_mark` stops marking a sleeve with no capital and no holdings, so the last exit
         link (with its costs) would never reach `paper_daily`. `_exits` flags a weight-0
         sleeve when it sends a sell; once none of its books holds or has an order pending,
-        every book gets one equity row (the `_mark` shape) for the current session and the
-        flag is cleared. A sleeve funded again drops the flag: its regular marks resume.
+        every book gets one equity row (the `_mark` shape) and the flag is cleared. The row
+        carries the session saved in the flag (that of the latest exit send), so a restart
+        between the fill and the mark, even before the next window, keeps it in that
+        session. A sleeve funded again drops the flag: its regular marks resume.
         """
         closing = self.state["closing"]
-        if not closing or self.session_id is None:
+        if not closing:
             return
         for name in sorted(closing):
             keys = self._sleeve_keys(name)
@@ -1140,7 +1144,7 @@ class PortfolioRunner(OvernightRunner):
                         equity=account.cash,
                         cash=account.cash,
                         position=account.position,
-                        session=self.session_id,
+                        session=closing[name],
                         sleeve_capital=capital,
                         closing=True,
                     )
@@ -1309,7 +1313,8 @@ class PortfolioRunner(OvernightRunner):
         Only rows of sessions before `before` (default: the current session) count, so the
         session in progress never enters the allocator. Without `shadow`, the returns are
         those of sessions the sleeve traded: the change in its summed book equity between
-        consecutive session marks, divided by the capital it had at the first of them.
+        consecutive session marks, divided by `max(capital, held value)` at the first of
+        them (`_paper_returns`).
         With `shadow`, sessions without capital are filled in from shadow rows (open-to-open
         return of the previous targets, less one side of the cost per unit of weight
         changed), in session order: the record for the defund and recovery check.
@@ -1318,7 +1323,7 @@ class PortfolioRunner(OvernightRunner):
         if before is None:
             raise ValueError("paper_daily needs the current session")
         marks: dict[str, dict[str, tuple[float, float]]] = {}  # session -> symbol -> (equity,
-        # position); a later row of the same session (a closing mark) replaces the earlier
+        # held value); a later row of the same session (a closing mark) replaces the earlier
         capital: dict[str, float] = {}  # session -> sleeve capital at its mark
         shadows: dict[str, dict[str, tuple[float, float]]] = {}  # session -> (weight, open)
         folder = self.log_dir / sleeve
@@ -1327,8 +1332,9 @@ class PortfolioRunner(OvernightRunner):
             if not isinstance(session, str) or session >= before:
                 continue  # the session in progress (or a later one) is not evidence yet
             if row.get("event") == "equity" and "sleeve_capital" in row and "symbol" in row:
-                position = float(row.get("position", 0))
-                marks.setdefault(session, {})[row["symbol"]] = (float(row["equity"]), position)
+                value = float(row["equity"])
+                holding = value - float(row["cash"]) if "cash" in row else 0.0
+                marks.setdefault(session, {})[row["symbol"]] = (value, holding)
                 capital[session] = float(row["sleeve_capital"])
             elif row.get("event") == "shadow" and row.get("sleeve") == sleeve:
                 weight, price = float(row["target_weight"]), float(row["open"])
@@ -1348,28 +1354,22 @@ class PortfolioRunner(OvernightRunner):
 
     @staticmethod
     def _paper_returns(marks, capital) -> dict[str, float]:
-        """Session -> return between consecutive marks with capital at the first of them.
+        """Session -> return between consecutive marks, over the first mark's denominator.
 
-        `marks` maps session -> symbol -> (equity, position). A mark at capital 0 that still
-        held (a defunded sleeve whose exits had not filled) is measured on the last positive
-        capital, so the exit link up to the closing mark counts; a mark with neither capital
-        nor holdings starts no link (the sleeve was flat and unfunded until the next one).
+        `marks` maps session -> symbol -> (equity, held value), the held value being equity
+        minus cash. The denominator is `max(sleeve capital, summed held value)` at the first
+        mark, the rule of `hft.trading.sleeve_return` and of `_observe_multiday`: a defunded
+        sleeve whose exits had not filled is measured on what it held, so the exit link up
+        to the closing mark counts, and a mark with neither capital nor holdings starts no
+        link. A book without a row in a session keeps its last equity and held value.
         """
         returns, equity, held = {}, {}, {}
-        last_capital = 0.0
         sessions = sorted(marks)
         for previous, session in zip([None, *sessions], sessions, strict=False):
             before = sum(equity.values())
-            divisor = 0.0
-            if previous is not None:
-                if capital[previous] > 0:
-                    divisor = capital[previous]
-                elif any(position > 0 for position in held.values()):
-                    divisor = last_capital
-                if capital[previous] > 0:
-                    last_capital = capital[previous]
-            for symbol, (value, position) in marks[session].items():
-                equity[symbol], held[symbol] = value, position  # others keep their last
+            divisor = 0.0 if previous is None else max(capital[previous], sum(held.values()))
+            for symbol, (value, holding) in marks[session].items():
+                equity[symbol], held[symbol] = value, holding
             if divisor > 0:
                 returns[session] = (sum(equity.values()) - before) / divisor
         return returns
