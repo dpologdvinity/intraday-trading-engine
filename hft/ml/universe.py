@@ -6,8 +6,10 @@ rest were added by the owner on 2026-10-08. Many of the additions rose sharply i
 holding the same symbols. Costs for the added stocks assume wider spreads.
 """
 
+import re
 from dataclasses import dataclass
 from datetime import date
+from pathlib import Path
 from typing import Literal
 
 DATA_START = date(2016, 1, 4)  # first session of Alpaca's free SIP history
@@ -119,3 +121,24 @@ UNIVERSE = tuple(
 def tradable(day: date) -> list[Symbol]:
     """Symbols with usable history on `day`."""
     return [s for s in UNIVERSE if s.first_date <= day]
+
+
+_TICKER = re.compile(r"[A-Z.]{1,6}")
+
+
+def read_symbol_file(path: str | Path) -> tuple[str, ...]:
+    """Tickers from a text file: one per line, blanks and `#` comment lines skipped.
+
+    Tickers are upper-cased and de-duplicated in first-seen order. A line that is not
+    1-6 letters or dots raises `ValueError` naming the file and line.
+    """
+    seen: dict[str, None] = {}
+    for number, line in enumerate(Path(path).read_text().splitlines(), 1):
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        ticker = text.upper()
+        if not _TICKER.fullmatch(ticker):
+            raise ValueError(f"{path}:{number}: not a ticker: {text!r}")
+        seen.setdefault(ticker)
+    return tuple(seen)

@@ -141,3 +141,20 @@ verdict in `docs/ml-daytrader-results.md` and `docs/project-history.md`.
 
 GPU results never enter the idea ledger and never reopen the spent 2023-2024 holdout.
 Minute-bar sequence sleeves, the other GPU family, wait for a later plan.
+
+## Broad universe runs
+
+`scripts/try_idea.py` and the downloader can work on a symbol list outside the 68-name ML
+universe (for example the S&P 500 list `configs/sp500-2026-12-26.txt`) in a separate data root,
+so `data/ml` and its manifest stay untouched. Tickers with no data are logged and skipped.
+Symbols outside the universe cost `--half-spread-default` bp per side (the pre-registration
+in `docs/specs/2026-12-26-broad-universe-momentum-preregistration.md` fixes 5), and the ledger
+idea name carries a ` [broad:<file stem>]` marker. The development split stays the default;
+`data/` is git-ignored.
+
+```
+set -a; . ./.env; set +a   # never print
+.venv/bin/python -m hft.ml.download --timeframe 1Day --root data/ml-broad --symbols-file configs/sp500-2026-12-26.txt --allow-outside-universe
+.venv/bin/python -m hft.ml.download --raw-daily --root data/ml-broad --symbols-file configs/sp500-2026-12-26.txt --allow-outside-universe
+.venv/bin/python scripts/try_idea.py --root data/ml-broad --symbols-file configs/sp500-2026-12-26.txt --half-spread-default 5 --signal momentum --param lookback=126 --param skip=21 --param top=25 --hold 21 --record
+```

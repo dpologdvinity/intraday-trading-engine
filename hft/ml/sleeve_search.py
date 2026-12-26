@@ -81,10 +81,16 @@ def universe_symbols() -> list[str]:
     return [s.ticker for s in UNIVERSE if not s.trade_only]
 
 
-def universe_half_spreads(symbols: Sequence[str]) -> np.ndarray:
-    """Estimated half-spread in bp for each of `symbols`, in order."""
+def universe_half_spreads(symbols: Sequence[str], default_bps: float | None = None) -> np.ndarray:
+    """Estimated half-spread in bp for each of `symbols`, in order.
+
+    A symbol outside the universe gets `default_bps` when given; otherwise it is a
+    `KeyError`, so a typo can never silently pick a cost.
+    """
     spreads = {s.ticker: s.half_spread_bps for s in UNIVERSE}
-    return np.array([spreads[name] for name in symbols], float)
+    if default_bps is None:
+        return np.array([spreads[name] for name in symbols], float)
+    return np.array([spreads.get(name, default_bps) for name in symbols], float)
 
 
 def load_development(root: Path, symbols: Sequence[str], split: str = "development"):
