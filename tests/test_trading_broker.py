@@ -1,6 +1,7 @@
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -851,3 +852,35 @@ def test_a_split_that_leaves_a_sleeve_a_non_terminating_quantity_is_refused(tmp_
         assert saved["b/NVDA"]["account"]["position"] == "2"
     finally:
         broker.close()
+
+
+LEGACY_FIXTURE = Path(__file__).parent / "fixtures" / "portfolio-broker-legacy-state.json"
+
+
+def test_checked_in_legacy_state_restores_reconciles_and_resaves_unchanged(tmp_path):
+    """A state file in the layout the legacy bots hold (plain symbol keys, no `sleeve`, no
+    `split_ids`) survives restore, reconcile and save. The only change is the `split_ids`
+    list the current broker always writes (empty: the exchange reports no splits)."""
+    import hashlib
+
+    from hft.state import AccountStateStore
+
+    legacy = json.loads(LEGACY_FIXTURE.read_text())
+    assert "split_ids" not in legacy and set(legacy["books"]) == {"NVDA", "AAPL"}
+    store = AccountStateStore("paper-1", "broker-paper", root=tmp_path)
+    body = json.dumps(legacy, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    store.path.write_text(
+        json.dumps({"state": legacy, "sha256": hashlib.sha256(body.encode()).hexdigest()})
+    )
+    exchange = Exchange(cash="700.030000")
+    exchange.positions["NVDA"] = Decimal("2.999700")
+    broker = portfolio(tmp_path, exchange)
+    try:
+        assert broker.book("NVDA").account.position == Decimal("2.999700")
+        assert broker.reconcile()
+        broker.save()
+    finally:
+        broker.close()
+    saved = json.loads(store.path.read_text())["state"]
+    assert saved == {**legacy, "split_ids": []}
