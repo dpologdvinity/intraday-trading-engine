@@ -901,3 +901,40 @@ def test_the_shadow_broker_client_reaches_no_mutating_endpoint(tmp_path):
         assert spy.seen == [("GET", "/v2/clock"), ("GET", "/v2/calendar")]
     finally:
         broker.close()
+
+
+def test_a_crash_between_the_allocator_row_and_the_save_leaves_one_row(tmp_path):
+    """On restart the allocation is made again (no weights were saved) but not re-logged."""
+    write_series(tmp_path, PROBATION_SERIES)
+    clock = Clock(PRE_OPEN)
+    exchange = Exchange(clock, quotes)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.session_id = DAY1.session_id
+
+    def crash():
+        raise Crash
+
+    broker.save = crash
+    with pytest.raises(Crash):
+        runner._allocate(DAY1.session_id)
+    broker.close()
+    assert [r["session"] for r in allocator_rows(tmp_path)] == ["2025-01-06"]
+    clock.now += MINUTE
+    broker, runner, _ = make(tmp_path, clock, exchange)  # restarted the same morning
+    assert not runner.state["weights"]  # the crash lost the applied weights
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    assert runner.state["weights"] and runner.state["allocation"]["session"] == "2025-01-06"
+    assert [r["session"] for r in allocator_rows(tmp_path)] == ["2025-01-06"]
+
+
+def test_an_allocator_row_after_a_torn_line_starts_on_its_own_line(tmp_path):
+    from hft.portfolio.allocator import Allocation, AllocatorLog
+
+    path = tmp_path / "allocator.jsonl"
+    path.write_text('{"session": "2025-01-06"}\n{"sess')  # the process died mid-write
+    log = AllocatorLog(path)
+    assert log.sessions() == {"2025-01-06"}
+    log.append("2025-01-13", Allocation({}, 1.0, {}), {})
+    lines = path.read_text().splitlines()
+    assert lines[1] == '{"sess' and json.loads(lines[2])["session"] == "2025-01-13"
+    assert log.sessions() == {"2025-01-06", "2025-01-13"}

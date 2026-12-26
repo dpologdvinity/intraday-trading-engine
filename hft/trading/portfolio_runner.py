@@ -15,7 +15,9 @@ Schedule of a session (New York times from the config):
   `allocate_weekday` (and whenever no weights are saved yet), `_allocate` builds each
   sleeve's evidence (validation series plus this run's paper record) and calls
   `hft.portfolio.allocator.allocate`. The decision and its inputs go to
-  `<log dir>/allocator.jsonl`; the applied weights are saved in `extra["portfolio"]`.
+  `<log dir>/allocator.jsonl` (one row per session: a restart after a crash before the
+  save allocates again without a second row); the applied weights are saved in
+  `extra["portfolio"]`.
   Each weight is clipped to the sleeve's `fraction` (a clipped excess stays in cash) and
   the fallback gets the allocator's remainder. A `series` sleeve takes part in the
   allocation but has no live trader, so its weight also stays in cash.
@@ -831,11 +833,15 @@ class PortfolioRunner(OvernightRunner):
             "fallback": allocation.fallback,
             "reasons": allocation.reasons,
         }
-        AllocatorLog(self.log_dir / "allocator.jsonl").append(
-            session_id,
-            allocation,
-            {"sleeves": summary, "applied_weights": weights, "shadow_only": self.shadow_only},
-        )
+        log = AllocatorLog(self.log_dir / "allocator.jsonl")
+        # Idempotent per session: a crash between this row and the save below leaves the row
+        # but no weights, so the restart allocates again; the first row stays the record.
+        if session_id not in log.sessions():
+            log.append(
+                session_id,
+                allocation,
+                {"sleeves": summary, "applied_weights": weights, "shadow_only": self.shadow_only},
+            )
         self.broker.save()
 
     def _today_bars(self, window, now):
