@@ -415,7 +415,7 @@ class PortfolioRunner(OvernightRunner):
         if "guard" in broker.extra:
             self.guard.restore(broker.extra["guard"])
         self.state = broker.extra.setdefault("portfolio", {})
-        for name in ("weights", "decisions", "shadow", "multiday"):
+        for name in ("weights", "decisions", "shadow", "multiday", "closing"):
             self.state.setdefault(name, {})
         # One rolling guard per traded multi-day sleeve with a configured limit.
         self.multiday: dict[str, MultiDayGuard] = {}
@@ -1057,8 +1057,46 @@ class PortfolioRunner(OvernightRunner):
                 step = f"exit-{(now - window.open_ns) // MINUTE}"  # retry each minute
                 if (name, key[1], sid, step) in self.attempted:
                     continue
+                if capital <= 0:
+                    self.state["closing"][name] = True  # saved with the send's attempt
                 price = self.last_prices.get(key[1], (book.account.entry_price, 0))[0]
                 self._send(name, key[1], "sell", position, "day", price, now, step, window)
+
+    def _closing_marks(self, now):
+        """One closing mark for a defunded sleeve once its exits have all filled.
+
+        `_mark` stops marking a sleeve with no capital and no holdings, so the last exit
+        link (with its costs) would never reach `paper_daily`. `_exits` flags a weight-0
+        sleeve when it sends a sell; once none of its books holds or has an order pending,
+        every book gets one equity row (the `_mark` shape) for the current session and the
+        flag is cleared. A sleeve funded again drops the flag: its regular marks resume.
+        """
+        closing = self.state["closing"]
+        if not closing or self.session_id is None:
+            return
+        for name in sorted(closing):
+            keys = self._sleeve_keys(name)
+            capital = self._capital(name)
+            if capital > 0:
+                del closing[name]
+            elif self._holds(name) or any(self._book(k).pending for k in keys):
+                continue
+            else:
+                for key in keys:
+                    account = self._book(key).account
+                    self.logs[key].write(
+                        "equity",
+                        event_ns=now,
+                        symbol=key[1],
+                        equity=account.cash,
+                        cash=account.cash,
+                        position=account.position,
+                        session=self.session_id,
+                        sleeve_capital=capital,
+                        closing=True,
+                    )
+                del closing[name]
+            self.broker.save()
 
     def _rebalance(self, name, window, now, *, entries):
         """Trims and entries toward `target weight x sleeve capital` (exits: `_exits`)."""
@@ -1230,7 +1268,8 @@ class PortfolioRunner(OvernightRunner):
         before = before or self.session_id
         if before is None:
             raise ValueError("paper_daily needs the current session")
-        marks: dict[str, dict[str, float]] = {}  # session -> symbol -> book equity
+        marks: dict[str, dict[str, tuple[float, float]]] = {}  # session -> symbol -> (equity,
+        # position); a later row of the same session (a closing mark) replaces the earlier
         capital: dict[str, float] = {}  # session -> sleeve capital at its mark
         shadows: dict[str, dict[str, tuple[float, float]]] = {}  # session -> (weight, open)
         folder = self.log_dir / sleeve
@@ -1239,7 +1278,8 @@ class PortfolioRunner(OvernightRunner):
             if not isinstance(session, str) or session >= before:
                 continue  # the session in progress (or a later one) is not evidence yet
             if row.get("event") == "equity" and "sleeve_capital" in row and "symbol" in row:
-                marks.setdefault(session, {})[row["symbol"]] = float(row["equity"])
+                position = float(row.get("position", 0))
+                marks.setdefault(session, {})[row["symbol"]] = (float(row["equity"]), position)
                 capital[session] = float(row["sleeve_capital"])
             elif row.get("event") == "shadow" and row.get("sleeve") == sleeve:
                 weight, price = float(row["target_weight"]), float(row["open"])
@@ -1259,14 +1299,30 @@ class PortfolioRunner(OvernightRunner):
 
     @staticmethod
     def _paper_returns(marks, capital) -> dict[str, float]:
-        """Session -> return between consecutive marks with capital at the first of them."""
-        returns, equity = {}, {}
+        """Session -> return between consecutive marks with capital at the first of them.
+
+        `marks` maps session -> symbol -> (equity, position). A mark at capital 0 that still
+        held (a defunded sleeve whose exits had not filled) is measured on the last positive
+        capital, so the exit link up to the closing mark counts; a mark with neither capital
+        nor holdings starts no link (the sleeve was flat and unfunded until the next one).
+        """
+        returns, equity, held = {}, {}, {}
+        last_capital = 0.0
         sessions = sorted(marks)
         for previous, session in zip([None, *sessions], sessions, strict=False):
             before = sum(equity.values())
-            equity.update(marks[session])  # a book without a row keeps its last equity
-            if previous is not None and capital[previous] > 0:
-                returns[session] = (sum(equity.values()) - before) / capital[previous]
+            divisor = 0.0
+            if previous is not None:
+                if capital[previous] > 0:
+                    divisor = capital[previous]
+                elif any(position > 0 for position in held.values()):
+                    divisor = last_capital
+                if capital[previous] > 0:
+                    last_capital = capital[previous]
+            for symbol, (value, position) in marks[session].items():
+                equity[symbol], held[symbol] = value, position  # others keep their last
+            if divisor > 0:
+                returns[session] = (sum(equity.values()) - before) / divisor
         return returns
 
     def _shadow_returns(self, shadows) -> dict[str, tuple[str, float]]:
@@ -1299,6 +1355,7 @@ class PortfolioRunner(OvernightRunner):
             if now - state["poll"] >= (5 if busy else 60) * NS:
                 self._poll()
                 state["poll"] = now
+            self._closing_marks(now)
             if now - state["reconcile"] >= MINUTE:
                 self.broker.refresh()
                 self._reconcile()

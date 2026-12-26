@@ -813,3 +813,48 @@ def test_an_overnight_book_still_refuses_a_buy_while_long(tmp_path):
     decision = book.submit_order("buy", Decimal(1), "day", LIVE["AAPL"], clock(), limit=Decimal(76))
     assert (decision.allowed, decision.reason) == (False, "already_long")
     broker.close()
+
+
+def _marks(tmp_path, sleeve, symbol):
+    return [r for r in rows(tmp_path, sleeve, symbol) if r["event"] == "equity" and "session" in r]
+
+
+def test_a_defunded_sleeve_writes_one_closing_mark_after_its_exit_fill(tmp_path):
+    """The exit link (with its costs) enters `paper_daily`; nothing is marked afterwards."""
+    clock, exchange = _bought_on_day_one(tmp_path)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.state["weights"]["momentum"] = 0.0
+    run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    marks = _marks(tmp_path, "momentum", "AAPL")
+    assert [(m["session"], Decimal(m["position"]) > 0) for m in marks] == [
+        ("2025-01-06", False),  # marked before the buy filled
+        ("2025-01-07", True),  # the session's mark, before the exit filled
+        ("2025-01-07", False),  # the closing mark after the fill
+    ]
+    closing = marks[-1]
+    account = broker.book("momentum", "AAPL").account
+    assert Decimal(closing["equity"]) == account.cash and Decimal(closing["sleeve_capital"]) == 0
+    assert "momentum" not in runner.state.get("closing", {})
+    daily = runner.paper_daily("momentum", before="2025-01-08")
+    first = sum(Decimal(m["equity"]) for m in marks[:1]) + sum(
+        Decimal(_marks(tmp_path, "momentum", s)[0]["equity"]) for s in ("AMD", "BAC")
+    )
+    total = account.cash + sum(broker.book("momentum", s).account.cash for s in ("AMD", "BAC"))
+    capital = Decimal(marks[0]["sleeve_capital"])
+    assert len(daily) == 1 and daily[0] == pytest.approx(float((total - first) / capital))
+    before = len(_marks(tmp_path, "momentum", "AAPL"))
+    runner._closing_marks(DAY2.open_ns + 40 * MINUTE)  # no second closing mark
+    assert len(_marks(tmp_path, "momentum", "AAPL")) == before
+
+
+def test_a_closing_mark_in_a_later_session_is_measured_on_the_last_capital(tmp_path):
+    """A mark at capital 0 that still held: the next link uses the last positive capital."""
+    marks = {
+        "2025-01-06": {"AAPL": (100.0, 1.0)},
+        "2025-01-07": {"AAPL": (110.0, 1.0)},
+        "2025-01-08": {"AAPL": (105.0, 0.0)},
+        "2025-02-03": {"AAPL": (105.0, 0.0)},  # refunded weeks later: no link across the gap
+    }
+    capital = {"2025-01-06": 200.0, "2025-01-07": 0.0, "2025-01-08": 0.0, "2025-02-03": 200.0}
+    returns = PortfolioRunner._paper_returns(marks, capital)
+    assert returns == {"2025-01-07": pytest.approx(0.05), "2025-01-08": pytest.approx(-0.025)}
