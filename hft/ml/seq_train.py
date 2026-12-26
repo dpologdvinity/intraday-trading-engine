@@ -645,7 +645,7 @@ def ledger_row(summary: dict, trials: int, day: date) -> str:
     cells = [
         day.isoformat(),
         f"seq {summary['variant']} {summary['name']}",
-        "minute sequence sleeve",
+        "sleeve",
         f"model={spec['model']}, H={spec['horizon']}, k={spec['gate']:g}, L={spec['lookback']}",
         f"{spec['horizon']} min",
         summary["trades"],
