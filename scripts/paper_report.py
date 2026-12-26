@@ -258,6 +258,7 @@ def markdown(
     allocations=(),
     marks=None,
     multiday=None,
+    today=None,
 ):
     """Daily forward record: picks, average fill prices and results per session.
 
@@ -271,7 +272,8 @@ def markdown(
     portfolio run: the sleeve table reports percent on each sleeve's allocator capital and
     is followed by the allocator weight history and a monthly table. `multiday`
     (`hft.trading.status.load_multiday`) fills its multi-day guard column. Without them the
-    output is unchanged.
+    output is unchanged. `today` (YYYY-MM-DD New York date, default the wall clock) bounds
+    the listed market days, so a report is reproducible for a given date.
     """
     by_day = defaultdict(list)
     for t in trades:
@@ -300,7 +302,8 @@ def markdown(
         ("| --- | --- " if by_sleeve else "| --- ") + "| --- | --- | ---: | ---: | ---: | ---: |",
     ]
     total, days = Decimal(0), []
-    first, today = min(sessions, default=""), exit_day(time.time_ns())
+    first = min(sessions, default="")
+    today = today or exit_day(time.time_ns())
     shown = {d for d in sessions if d in set(market_days) or sessions[d]["picks"] is not None}
     shown |= {d for d in market_days if first <= d <= today} | set(by_day)
     for day in sorted(shown):
