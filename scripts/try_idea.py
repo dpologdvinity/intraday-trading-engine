@@ -14,6 +14,7 @@ The test years are reserved and refused.
 """
 
 import argparse
+import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -143,7 +144,8 @@ def main(argv: list[str] | None = None) -> int:
     name = args.name or f"{args.signal} {args.split}"
     if args.symbols_file:
         # Distinguishes broad-universe rows; before the split marker, which must stay last.
-        name += f" [broad:{args.symbols_file.stem}]"
+        stem = re.sub(r"[^A-Za-z0-9-]", "-", args.symbols_file.stem)
+        name += f" [broad:{stem}]"
     if args.split != "development":
         # The ledger has no split column: the bracket marker is how `parse_ledger` (and
         # so the proposer and the reports) tells this row from a development one.

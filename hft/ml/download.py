@@ -216,9 +216,36 @@ def _retry_rate_limits(label: str, call: Callable[[], Any], log: Callable[..., A
 
 
 def _is_unavailable(error: HistoryError) -> bool:
-    """A 4xx other than 429: the symbol is unknown or not served, not a transient failure."""
-    text = str(error)
-    return "HTTP 4" in text and "429" not in text
+    """HTTP 400, 404 or 422: the symbol is unknown. Auth (401/403), rate limit (429) and
+    server errors are never "unavailable"; they must stop the run."""
+    return any(f"HTTP {code};" in str(error) for code in (400, 404, 422))
+
+
+def _forget(folder: Path) -> None:
+    """Remove the folder of a skipped ticker if it holds no rows, so it leaves no trace."""
+    if not folder.is_dir():
+        return
+    files = [f for f in folder.iterdir()]
+    if any(f.suffix == ".parquet" and pq.read_metadata(f).num_rows for f in files):
+        return
+    for f in files:
+        f.unlink()
+    folder.rmdir()
+
+
+MAX_SKIPPED_SHARE = 0.25  # more skipped outside tickers than this makes the run fail
+
+
+def _too_many_skipped(skipped: Sequence[str], outside: Sequence[str]) -> bool:
+    """True (after printing why) when the skipped share of the outside tickers is too high."""
+    if not outside or len(skipped) <= MAX_SKIPPED_SHARE * len(outside):
+        return False
+    print(
+        f"error: {len(skipped)} of {len(outside)} tickers outside the universe had no data; "
+        "check the symbols file and the date range",
+        flush=True,
+    )
+    return True
 
 
 def download_raw_daily(
@@ -275,11 +302,13 @@ def download_raw_daily(
             if not (tolerant and _is_unavailable(error)):
                 raise
             log(f"{symbol:<6} skipped: {error}")
+            _forget(folder)
             continue
         result[symbol] = sum(pq.read_metadata(p).num_rows for p in paths)
         if tolerant and not result[symbol]:
             log(f"{symbol:<6} skipped: no data")
             del result[symbol]
+            _forget(folder)
             continue
         seconds = time_module.monotonic() - started
         log(f"{symbol:<6} raw 1Day {result[symbol]:>9} bars {seconds:6.1f}s")
@@ -419,7 +448,7 @@ def main(argv=None):
         outside = []
     if args.raw_daily:
         tickers = [s.ticker for s in UNIVERSE if not wanted or s.ticker in wanted] + outside
-        download_raw_daily(
+        done = download_raw_daily(
             args.root,
             tickers,
             client=client,
@@ -428,11 +457,12 @@ def main(argv=None):
             skip_unavailable=args.allow_outside_universe,
         )
         _refresh_manifest(args.root)
-        return 0
+        return 1 if _too_many_skipped([t for t in outside if t not in done], outside) else 0
     windows, _ = _calendar(client, "2016-01-01", args.end.isoformat())
     save_calendar(args.root, [w for w in windows if w.session_id <= args.end.isoformat()])
     jobs = [(s.ticker, s.first_date) for s in UNIVERSE if not wanted or s.ticker in wanted]
     jobs += [(ticker, DATA_START) for ticker in outside]
+    skipped: list[str] = []
     for ticker, first_date in jobs:
         started = time_module.monotonic()
         try:
@@ -452,15 +482,19 @@ def main(argv=None):
             if ticker in known or not _is_unavailable(error):
                 raise
             print(f"{ticker:<6} skipped: {error}", flush=True)
+            skipped.append(ticker)
+            _forget(args.root / args.timeframe / ticker)
             continue
         rows = sum(pq.read_metadata(p).num_rows for p in paths)
         if not rows and ticker not in known:
             print(f"{ticker:<6} skipped: no data", flush=True)
+            skipped.append(ticker)
+            _forget(args.root / args.timeframe / ticker)
             continue
         seconds = time_module.monotonic() - started
         print(f"{ticker:<6} {args.timeframe} {rows:>9} bars {seconds:6.1f}s", flush=True)
     _refresh_manifest(args.root)
-    return 0
+    return 1 if _too_many_skipped(skipped, outside) else 0
 
 
 if __name__ == "__main__":
