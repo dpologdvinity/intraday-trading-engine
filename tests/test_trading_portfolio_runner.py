@@ -938,3 +938,34 @@ def test_an_allocator_row_after_a_torn_line_starts_on_its_own_line(tmp_path):
     lines = path.read_text().splitlines()
     assert lines[1] == '{"sess' and json.loads(lines[2])["session"] == "2025-01-13"
     assert log.sessions() == {"2025-01-06", "2025-01-13"}
+
+
+def test_an_unpriced_mark_refetches_and_notes_at_most_on_the_retry_cadence(tmp_path):
+    """Ticking every second for two minutes with a failing quote fetch: the mark asks for a
+    price once per PRICE_RETRY_NS, and the fetch error is noted at most once a minute."""
+    from hft.trading.portfolio_runner import PRICE_RETRY_NS
+
+    clock, exchange = _bought_on_day_one(tmp_path)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.state["weights"]["momentum"] = 0.05
+    runner.state["marked"] = None
+    runner.today_session = runner.bars_session = "2025-01-07"
+    runner.today = history("2025-01-06")
+    runner.last_prices = {}
+    calls = []
+
+    def failing(symbols):
+        calls.append(clock())
+        raise OSError("rate limited")
+
+    runner.prices = failing
+    start = DAY2.open_ns + MINUTE
+    for second in range(120):
+        clock.now = start + second * NS
+        runner._mark(DAY2, clock.now)
+    broker.close()
+    assert runner.state.get("marked") is None
+    assert len(calls) == 120 * NS // PRICE_RETRY_NS
+    quality = [r["reason"] for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "quality"]
+    assert sum(r.startswith("price: rate limited") for r in quality) == 2
+    assert sum("no trade price for held AAPL" in r for r in quality) == 1

@@ -541,11 +541,18 @@ class PortfolioRunner(OvernightRunner):
             self.logs[key].write("quality", event_ns=self.clock(), reason=reason)
 
     def _fetch(self, symbols):
+        """Latest trades into `last_prices`; False on an error, noted at most once a minute.
+
+        Callers throttle their own retries (`PRICE_RETRY_NS`); the note limit keeps a long
+        data outage from writing a quality row on every retry of every caller.
+        """
         try:
             self.last_prices.update(self.prices(list(symbols)))
             return True
         except (RuntimeError, OSError, KeyError, TypeError, ValueError) as error:
-            self._quality(f"price: {error}", symbols)
+            if self.clock() >= self.retry_after.get((None, None, None, "price-note"), 0):
+                self.retry_after[(None, None, None, "price-note")] = self.clock() + MINUTE
+                self._quality(f"price: {error}", symbols)
             return False
 
     def _weight(self, sleeve) -> float:
@@ -1014,8 +1021,12 @@ class PortfolioRunner(OvernightRunner):
         if self.state.get("marked") == sid:
             return
         missing = self._unpriced()
-        if missing and self._fetch(missing):
-            missing = self._unpriced()
+        retry = (None, None, sid, "mark-price")
+        if missing and self.clock() >= self.retry_after.get(retry, 0):
+            if self._fetch(missing):
+                missing = self._unpriced()
+            if missing:  # no trade yet: ask again after PRICE_RETRY_NS, not every tick
+                self.retry_after[retry] = self.clock() + PRICE_RETRY_NS
         if missing:
             # Never marked at the entry price, which would hide a loss from the guards: the
             # mark waits for a trade and is retried on the next tick (one note a session).
