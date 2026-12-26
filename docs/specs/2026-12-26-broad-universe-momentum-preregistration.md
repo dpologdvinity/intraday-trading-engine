@@ -36,6 +36,10 @@ current S&P 500 (493 names, `configs/sp500-2026-12-26.txt`)?
   it). No other family or parameter is run under this pre-registration.
 - **Trials**: deflated Sharpe counted at `ledger_trials() + 12` at the time of the run (the
   ledger counts every prior row, including the 300 of the sequence grid).
+- **Ledger isolation**: broad runs are ledgered with a ` [broad:<file stem>]` marker in the
+  idea name. They count toward the trial total (every row does), and they are excluded from
+  the ML-universe proposer's seeds and from its dedupe set, so a broad result neither steers
+  nor blocks proposals on the 68-name universe.
 - **Pass rule** (the idea-ledger rule plus the excess test, unchanged): excess over
   equal-weight holding > 0 with the 98.75% block-bootstrap CI low above 0, positive at 3x
   costs, DSR > 0.5 to be listed as a pass; **DSR >= 0.9 and PBO < 0.5** (CSCV over the 12

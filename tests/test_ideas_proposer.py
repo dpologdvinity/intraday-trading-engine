@@ -350,3 +350,20 @@ def test_split_marker_wins_over_the_word_fallback(tmp_path):
         append_ledger_row(ledger, result_row(_result(spec, 1.0), "2026-12-22"))
     splits = [r.split for r in parse_ledger(ledger)]
     assert splits == ["holdout", "holdout", "holdout", "development"]
+
+
+def test_broad_rows_are_isolated_from_the_ml_universe_proposer(tmp_path):
+    ledger = tmp_path / "ledger.md"
+    params = {"lookback": 126, "skip": 21, "top": 5}
+    name = "momentum development [broad:my-test-list]"  # the stem holds a split word
+    broad = IdeaSpec(name, "momentum", params, 21)
+    append_ledger_row(ledger, result_row(_result(broad, 30.9), "2026-12-26"))
+    held = IdeaSpec(name + " [holdout]", "momentum", params, 5)
+    append_ledger_row(ledger, result_row(_result(held, 30.9), "2026-12-26"))
+    rows = parse_ledger(ledger)
+    assert [r.split for r in rows] == ["development", "holdout"]
+    assert all(r.broad for r in rows)
+    assert seed_rows(rows) == []  # never a seed for ML-universe neighbours
+    keys = _keys(rows)
+    batch = propose(rows, count=400, seed=0)
+    assert keys & {spec_key(s) for s in batch} == keys  # not in the dedupe set

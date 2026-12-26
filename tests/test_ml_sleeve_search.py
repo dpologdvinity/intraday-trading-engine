@@ -486,3 +486,14 @@ def test_run_grid_reports_factor_fallbacks_at_the_end(tmp_path, patched):
         "factor fallbacks: 5 traded symbol-sessions use a borrowed or default cost factor "
         "(BBB 3, CCC 2)"
     )
+
+
+def test_half_spreads_use_the_default_only_for_unknown_symbols():
+    from hft.ml.sleeve_search import universe_half_spreads
+    from hft.ml.universe import UNIVERSE
+
+    known = UNIVERSE[0]
+    out = universe_half_spreads([known.ticker, "ZZZZ"], default_bps=5.0)
+    assert out.tolist() == [known.half_spread_bps, 5.0]
+    with pytest.raises(KeyError):
+        universe_half_spreads([known.ticker, "ZZZZ"])

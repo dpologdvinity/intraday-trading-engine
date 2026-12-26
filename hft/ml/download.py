@@ -34,7 +34,7 @@ import pyarrow.parquet as pq
 
 from ..feed import parse_timestamp
 from ..history import DATA_BASE, HistoryError, ReadOnlyClient, _calendar
-from .universe import DATA_START, UNIVERSE
+from .universe import DATA_START, UNIVERSE, read_symbol_file
 
 NEW_YORK = ZoneInfo("America/New_York")
 SCHEMA = pa.schema(
@@ -215,6 +215,39 @@ def _retry_rate_limits(label: str, call: Callable[[], Any], log: Callable[..., A
             time_module.sleep(60)
 
 
+def _is_unavailable(error: HistoryError) -> bool:
+    """HTTP 400, 404 or 422: the symbol is unknown. Auth (401/403), rate limit (429) and
+    server errors are never "unavailable"; they must stop the run."""
+    return any(f"HTTP {code};" in str(error) for code in (400, 404, 422))
+
+
+def _forget(folder: Path) -> None:
+    """Remove the folder of a skipped ticker if it holds no rows, so it leaves no trace."""
+    if not folder.is_dir():
+        return
+    files = [f for f in folder.iterdir()]
+    if any(f.suffix == ".parquet" and pq.read_metadata(f).num_rows for f in files):
+        return
+    for f in files:
+        f.unlink()
+    folder.rmdir()
+
+
+MAX_SKIPPED_SHARE = 0.25  # more skipped outside tickers than this makes the run fail
+
+
+def _too_many_skipped(skipped: Sequence[str], outside: Sequence[str]) -> bool:
+    """True (after printing why) when the skipped share of the outside tickers is too high."""
+    if not outside or len(skipped) <= MAX_SKIPPED_SHARE * len(outside):
+        return False
+    print(
+        f"error: {len(skipped)} of {len(outside)} tickers outside the universe had no data; "
+        "check the symbols file and the date range",
+        flush=True,
+    )
+    return True
+
+
 def download_raw_daily(
     root: Path,
     symbols: Sequence[str],
@@ -222,6 +255,7 @@ def download_raw_daily(
     client: Any = None,
     log: Callable[..., Any] = print,
     end: date | None = None,
+    skip_unavailable: bool = False,
 ) -> dict[str, int]:
     """Write unadjusted daily bars to `root/1DayRaw/<SYMBOL>/<YEAR>.parquet`.
 
@@ -229,6 +263,8 @@ def download_raw_daily(
     never changes when a stock splits or pays a dividend, so a refresh refetches only
     the last stored year (and any year that was never completed); there is no
     re-adjustment probe. Sessions reserved for the original final test are dropped.
+    With `skip_unavailable`, a symbol outside the universe that has no data or is refused
+    with a 4xx (not rate limiting) is logged once and left out of the result.
     Returns symbol -> rows stored.
     """
     from ..training import reserved_final_sessions  # heavy; only downloads need it
@@ -239,6 +275,7 @@ def download_raw_daily(
     result: dict[str, int] = {}
     for symbol in symbols:
         started = time_module.monotonic()
+        tolerant = skip_unavailable and symbol not in starts
         start = starts.get(symbol, DATA_START)
         reserved = {d for s, d in reserved_final_sessions() if s == symbol}
         folder = Path(root) / RAW_TIMEFRAME_DIR / symbol
@@ -246,19 +283,33 @@ def download_raw_daily(
         stored = sorted(int(f.stem) for f in folder.glob("*.parquet") if f.stem.isdigit())
         refresh_from = stored[-1] if stored else start.year
         paths = []
-        for year in range(start.year, end.year + 1):
-            path = folder / f"{year}.parquet"
-            paths.append(path)
-            if year < refresh_from and _complete(path, year):
-                continue
-            first, last = max(start, date(year, 1, 1)), min(end, date(year, 12, 31))
-            fetch = partial(_fetch, client, symbol, "1Day", first, last, "raw")
-            rows = _retry_rate_limits(symbol, fetch, log)
-            temporary = temporary_path(path)
-            pq.write_table(_table(rows, "1Day", [], reserved), temporary)
-            os.replace(temporary, path)
-            path.with_suffix(".json").write_text(json.dumps({"through": last.isoformat()}) + "\n")
+        try:
+            for year in range(start.year, end.year + 1):
+                path = folder / f"{year}.parquet"
+                paths.append(path)
+                if year < refresh_from and _complete(path, year):
+                    continue
+                first, last = max(start, date(year, 1, 1)), min(end, date(year, 12, 31))
+                fetch = partial(_fetch, client, symbol, "1Day", first, last, "raw")
+                rows = _retry_rate_limits(symbol, fetch, log)
+                temporary = temporary_path(path)
+                pq.write_table(_table(rows, "1Day", [], reserved), temporary)
+                os.replace(temporary, path)
+                path.with_suffix(".json").write_text(
+                    json.dumps({"through": last.isoformat()}) + "\n"
+                )
+        except HistoryError as error:
+            if not (tolerant and _is_unavailable(error)):
+                raise
+            log(f"{symbol:<6} skipped: {error}")
+            _forget(folder)
+            continue
         result[symbol] = sum(pq.read_metadata(p).num_rows for p in paths)
+        if tolerant and not result[symbol]:
+            log(f"{symbol:<6} skipped: no data")
+            del result[symbol]
+            _forget(folder)
+            continue
         seconds = time_module.monotonic() - started
         log(f"{symbol:<6} raw 1Day {result[symbol]:>9} bars {seconds:6.1f}s")
     return result
@@ -359,52 +410,91 @@ def main(argv=None):
         help="download only the unadjusted daily series into 1DayRaw (--timeframe is ignored)",
     )
     parser.add_argument("--root", type=Path, default=Path("data/ml"))
-    parser.add_argument("--symbols", nargs="*", help="default: the whole universe")
+    names = parser.add_mutually_exclusive_group()
+    names.add_argument("--symbols", nargs="*", help="default: the whole universe")
+    names.add_argument(
+        "--symbols-file", type=Path, help="tickers, one per line (`#` comments allowed)"
+    )
+    parser.add_argument(
+        "--allow-outside-universe",
+        action="store_true",
+        help="download tickers outside the ML universe too (needs --symbols or --symbols-file); "
+        "a ticker with no data is logged and skipped",
+    )
     parser.add_argument("--end", type=date.fromisoformat, default=datetime.now(NEW_YORK).date())
     args = parser.parse_args(argv)
     if not args.raw_daily and not args.timeframe:
         parser.error("--timeframe is required unless --raw-daily is given")
+    if args.allow_outside_universe and not (args.symbols or args.symbols_file):
+        parser.error("--allow-outside-universe needs --symbols or --symbols-file")
+    if args.symbols_file:
+        try:
+            args.symbols = list(read_symbol_file(args.symbols_file))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     from ..cli import _read_credentials
 
     _read_credentials()
     client = ReadOnlyClient()
     wanted = set(args.symbols or [])
-    # A requested ticker that is not in the universe would otherwise be dropped silently.
-    if outside := sorted(wanted - {s.ticker for s in UNIVERSE}):
+    known = {s.ticker for s in UNIVERSE}
+    outside = sorted(wanted - known)
+    if outside and not args.allow_outside_universe:
+        # A requested ticker that is not in the universe would otherwise be dropped silently.
         print(
             f"skipped {len(outside)} tickers outside the universe: {', '.join(outside)}",
             flush=True,
         )
+        outside = []
     if args.raw_daily:
-        tickers = [s.ticker for s in UNIVERSE if not wanted or s.ticker in wanted]
-        download_raw_daily(
-            args.root, tickers, client=client, end=args.end, log=partial(print, flush=True)
+        tickers = [s.ticker for s in UNIVERSE if not wanted or s.ticker in wanted] + outside
+        done = download_raw_daily(
+            args.root,
+            tickers,
+            client=client,
+            end=args.end,
+            log=partial(print, flush=True),
+            skip_unavailable=args.allow_outside_universe,
         )
         _refresh_manifest(args.root)
-        return 0
+        return 1 if _too_many_skipped([t for t in outside if t not in done], outside) else 0
     windows, _ = _calendar(client, "2016-01-01", args.end.isoformat())
     save_calendar(args.root, [w for w in windows if w.session_id <= args.end.isoformat()])
-    for symbol in UNIVERSE:
-        if wanted and symbol.ticker not in wanted:
-            continue
+    jobs = [(s.ticker, s.first_date) for s in UNIVERSE if not wanted or s.ticker in wanted]
+    jobs += [(ticker, DATA_START) for ticker in outside]
+    skipped: list[str] = []
+    for ticker, first_date in jobs:
         started = time_module.monotonic()
-        paths = _retry_rate_limits(
-            symbol.ticker,
-            lambda symbol=symbol: download_bars(
-                symbol.ticker,
-                args.timeframe,
-                symbol.first_date,
-                args.end,
-                args.root,
-                client=client,
-                windows=windows,
-            ),
-        )
+        try:
+            paths = _retry_rate_limits(
+                ticker,
+                lambda ticker=ticker, first_date=first_date: download_bars(
+                    ticker,
+                    args.timeframe,
+                    first_date,
+                    args.end,
+                    args.root,
+                    client=client,
+                    windows=windows,
+                ),
+            )
+        except HistoryError as error:
+            if ticker in known or not _is_unavailable(error):
+                raise
+            print(f"{ticker:<6} skipped: {error}", flush=True)
+            skipped.append(ticker)
+            _forget(args.root / args.timeframe / ticker)
+            continue
         rows = sum(pq.read_metadata(p).num_rows for p in paths)
+        if not rows and ticker not in known:
+            print(f"{ticker:<6} skipped: no data", flush=True)
+            skipped.append(ticker)
+            _forget(args.root / args.timeframe / ticker)
+            continue
         seconds = time_module.monotonic() - started
-        print(f"{symbol.ticker:<6} {args.timeframe} {rows:>9} bars {seconds:6.1f}s", flush=True)
+        print(f"{ticker:<6} {args.timeframe} {rows:>9} bars {seconds:6.1f}s", flush=True)
     _refresh_manifest(args.root)
-    return 0
+    return 1 if _too_many_skipped(skipped, outside) else 0
 
 
 if __name__ == "__main__":

@@ -327,3 +327,131 @@ def test_a_refresher_gives_up_on_a_busy_lock_after_its_bound(tmp_path):
         assert sum(waits) == 5.0  # waited the whole bound, then gave up
     with refresh_lock(tmp_path, 0.0) as again:
         assert again  # released: the next refresher gets it at once
+
+
+class BroadClient(RecordingClient):
+    """Serves daily bars for some tickers, 404 for GONE and an empty answer for EMPTY."""
+
+    def get(self, url, params):
+        from hft.history import HistoryError
+
+        if "/stocks/GONE/" in url:
+            raise HistoryError("history HTTP 404; access unavailable")
+        if "/stocks/DENIED/" in url:
+            raise HistoryError("history HTTP 403; access unavailable")
+        if "/stocks/EMPTY/" in url:
+            return {"bars": [], "next_page_token": None}
+        return super().get(url, params)
+
+
+def _broad_argv(tmp_path, *extra, raw=False):
+    names = tmp_path / "names.txt"
+    names.write_text("# broad\nNEWCO\nGONE\nEMPTY\nAAPL\n" + "".join(f"NEW{c}\n" for c in "ABCDEF"))
+    head = ["--raw-daily"] if raw else ["--timeframe", "1Day"]
+    return [
+        *head,
+        "--root",
+        str(tmp_path / "root"),
+        "--symbols-file",
+        str(names),
+        "--end",
+        "2017-01-03",
+        *extra,
+    ]
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_outside_universe_tickers_download_and_dead_ones_are_skipped(
+    tmp_path, monkeypatch, capsys, raw
+):
+    from hft.ml import download as module
+
+    client = BroadClient(RAW_PAGES)
+    monkeypatch.setattr(module, "ReadOnlyClient", lambda: client)
+    monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
+    monkeypatch.setattr(module, "_calendar", lambda *_: (WINDOWS, None))
+    calls = []
+    monkeypatch.setattr(module, "_refresh_manifest", lambda root: calls.append(root))
+    folder = "1DayRaw" if raw else "1Day"
+    argv = _broad_argv(tmp_path, "--allow-outside-universe", raw=raw)
+    assert module.main(argv) == 0  # 2 of 8 outside tickers skipped is tolerated
+    out = capsys.readouterr().out
+    root = tmp_path / "root" / folder
+    assert (root / "NEWCO" / "2017.parquet").exists()
+    assert (root / "AAPL" / "2017.parquet").exists()
+    assert out.count("GONE   skipped") == 1 and out.count("EMPTY  skipped: no data") == 1
+    assert len(calls) == 1  # manifest refreshed once, at the end
+    assert not (root / "GONE").exists() and not (root / "EMPTY").exists()  # no trace
+
+
+def test_without_the_flag_outside_tickers_are_still_skipped(tmp_path, monkeypatch, capsys):
+    from hft.ml import download as module
+
+    monkeypatch.setattr(module, "ReadOnlyClient", lambda: BroadClient(RAW_PAGES))
+    monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
+    monkeypatch.setattr(module, "_calendar", lambda *_: (WINDOWS, None))
+    assert module.main(_broad_argv(tmp_path)) == 0
+    assert "skipped 9 tickers outside the universe" in capsys.readouterr().out
+    assert not (tmp_path / "root" / "1Day" / "NEWCO").exists()
+
+
+def test_symbol_options_are_exclusive_and_the_flag_needs_a_list(tmp_path, monkeypatch):
+    from hft.ml import download as module
+
+    monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
+    with pytest.raises(SystemExit):
+        module.main(["--timeframe", "1Day", "--symbols", "AAPL", "--symbols-file", "x.txt"])
+    with pytest.raises(SystemExit):
+        module.main(["--timeframe", "1Day", "--allow-outside-universe"])
+
+
+def _setup(module, monkeypatch, client):
+    monkeypatch.setattr(module, "ReadOnlyClient", lambda: client)
+    monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
+    monkeypatch.setattr(module, "_calendar", lambda *_: (WINDOWS, None))
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_an_auth_error_aborts_instead_of_skipping(tmp_path, monkeypatch, raw):
+    from hft.history import HistoryError
+    from hft.ml import download as module
+
+    _setup(module, monkeypatch, BroadClient(RAW_PAGES))
+    names = tmp_path / "n.txt"
+    names.write_text("DENIED\n")
+    head = ["--raw-daily"] if raw else ["--timeframe", "1Day"]
+    argv = [
+        *head,
+        "--root",
+        str(tmp_path / "r"),
+        "--symbols-file",
+        str(names),
+        "--end",
+        "2017-01-03",
+    ]
+    with pytest.raises(HistoryError, match="403"):
+        module.main([*argv, "--allow-outside-universe"])
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_a_run_that_skips_most_outside_tickers_exits_nonzero(tmp_path, monkeypatch, capsys, raw):
+    from hft.ml import download as module
+
+    _setup(module, monkeypatch, BroadClient(RAW_PAGES))
+    refreshed = []
+    monkeypatch.setattr(module, "_refresh_manifest", lambda root: refreshed.append(root))
+    names = tmp_path / "n.txt"
+    names.write_text("GONE\nEMPTY\n")
+    head = ["--raw-daily"] if raw else ["--timeframe", "1Day"]
+    argv = [
+        *head,
+        "--root",
+        str(tmp_path / "r"),
+        "--symbols-file",
+        str(names),
+        "--end",
+        "2017-01-03",
+    ]
+    assert module.main([*argv, "--allow-outside-universe"]) == 1
+    assert "2 of 2 tickers outside the universe had no data" in capsys.readouterr().out
+    assert len(refreshed) == 1

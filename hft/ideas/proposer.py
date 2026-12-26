@@ -67,6 +67,7 @@ _CELL_SPLIT = re.compile(r"(?<!\\)\|")
 _DATE_ROW = re.compile(r"^\|\s*\d{4}-\d{2}-\d{2}\s*\|")
 _NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 _INT = re.compile(r"[+-]?\d+")
+_BROAD_MARKER = re.compile(r"\s*\[broad:[A-Za-z0-9-]*\]")  # "momentum development [broad:sp500]"
 _SPLIT_MARKER = re.compile(r"\[([A-Za-z]+)\]\s*$")  # "momentum 252 [holdout]"
 
 
@@ -88,6 +89,7 @@ class LedgerRow:
     verdict: str
     excess_bp: float = math.nan  # net minus the cost-free equal-weight benchmark
     sharpe: float = math.nan  # annualised Sharpe ratio of the entry-day cohort returns
+    broad: bool = False  # run on a broad symbols file, not the ML universe
 
 
 def _normalise(value: object) -> object:
@@ -175,6 +177,7 @@ def _split_of(idea: str) -> str:
     development split; that marker wins. Older rows carry no marker, so a split name as a
     whole word of the idea name is the fallback.
     """
+    idea = _BROAD_MARKER.sub("", idea)  # its stem may hold split words such as "test"
     marker = _SPLIT_MARKER.search(idea)
     if marker and marker.group(1).lower() in SPLITS:
         return marker.group(1).lower()
@@ -208,6 +211,7 @@ def _parse_row(line: str, number: int) -> LedgerRow:
         verdict=verdict,
         excess_bp=_first_number(excess),
         sharpe=_first_number(sharpe),
+        broad=bool(_BROAD_MARKER.search(idea)),
     )
 
 
@@ -345,7 +349,10 @@ def seed_rows(ledger: list[LedgerRow]) -> list[LedgerRow]:
     rule_rows = [
         r
         for r in ledger
-        if r.signal in SPACES and r.signal not in NOT_PROPOSED and r.split == "development"
+        if r.signal in SPACES
+        and r.signal not in NOT_PROPOSED
+        and r.split == "development"
+        and not r.broad  # a broad-universe result says nothing about the 68-name neighbours
     ]
     return rank_rows(rule_rows)[:TOP_ROWS]
 
@@ -390,7 +397,8 @@ def propose(
     allowed = _check_families(families)
     rng = np.random.default_rng(seed)
     space = [c for c in candidate_space(holds) if c[0] in allowed]
-    seen = {_key(r.signal, r.params, r.hold) for r in ledger}
+    # Broad-universe rows do not block the same spec on the ML universe.
+    seen = {_key(r.signal, r.params, r.hold) for r in ledger if not r.broad}
 
     top = seed_rows(ledger)
     neighbours = [c for row in top for c in _row_neighbours(row, holds) if c[0] in allowed]
