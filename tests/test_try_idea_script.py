@@ -311,3 +311,14 @@ def test_default_spread_is_refused_without_a_symbols_file(tmp_path, capsys):
     with pytest.raises(SystemExit):
         module.main(argv)
     assert "--symbols-file" in capsys.readouterr().err
+
+
+def test_broad_marker_stem_is_sanitised(tmp_path):
+    module = _module()
+    argv = _broad_setup(tmp_path, "AAPL\nNEWA\nNEWB\n") + ["--half-spread-default", "5"]
+    symbols = tmp_path / "my list.v2.txt"
+    symbols.write_text("AAPL\nNEWA\nNEWB\n")
+    argv[argv.index("--symbols-file") + 1] = str(symbols)
+    assert module.main(argv + ["--record"]) == 0
+    last = Path(argv[argv.index("--ledger") + 1]).read_text().splitlines()[-1]
+    assert "[broad:my-list-v2]" in last
