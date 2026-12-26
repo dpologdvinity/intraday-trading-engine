@@ -858,3 +858,46 @@ def test_a_closing_mark_in_a_later_session_is_measured_on_the_last_capital(tmp_p
     capital = {"2025-01-06": 200.0, "2025-01-07": 0.0, "2025-01-08": 0.0, "2025-02-03": 200.0}
     returns = PortfolioRunner._paper_returns(marks, capital)
     assert returns == {"2025-01-07": pytest.approx(0.05), "2025-01-08": pytest.approx(-0.025)}
+
+
+def test_the_shadow_broker_client_reaches_no_mutating_endpoint(tmp_path):
+    """Only GET requests pass; every other method and any other helper raises."""
+    from hft.trading.portfolio_runner import ReadOnlyClient, ShadowOrderError
+
+    class Spy:
+        mode = "broker-paper"
+
+        def __init__(self):
+            self.seen = []
+
+        def request(self, method, path, body=None):
+            self.seen.append((method, path))
+            return {"is_open": False}
+
+        def submit_order(self, *args):  # a mutation helper a richer client might have
+            self.seen.append(("submit", args))
+
+    spy = Spy()
+    broker = ShadowBroker(
+        spy,
+        {("momentum", "AAPL"): Decimal(100)},
+        Costs(0, 0),
+        run_dir=tmp_path,
+        identity="run",
+        clock=lambda: 0,
+    )
+    try:
+        assert isinstance(broker.client, ReadOnlyClient)
+        broker.refresh()
+        assert broker.client.request("GET", "/v2/calendar") == {"is_open": False}
+        for method in ("POST", "DELETE", "PATCH", "PUT", "get"):
+            with pytest.raises(ShadowOrderError):
+                broker.client.request(method, "/v2/orders", {"symbol": "AAPL"})
+        with pytest.raises(ShadowOrderError):
+            broker.client.request("GET", "/v2/orders", {"symbol": "AAPL"})  # a body: not a read
+        with pytest.raises(ShadowOrderError):
+            broker.client.submit_order("AAPL")
+        assert broker.client.mode == "broker-paper"
+        assert spy.seen == [("GET", "/v2/clock"), ("GET", "/v2/calendar")]
+    finally:
+        broker.close()

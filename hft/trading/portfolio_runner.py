@@ -86,6 +86,8 @@ an entry. Decisions, weights, the refresh and the mark are saved too.
 paper account's state lock is never taken, so it can run beside another bot on the same
 account. It reads only the broker's trading calendar (and clock) and the latest quotes,
 and still writes journals, shadow rows and `allocator.jsonl`.
+Its client is a `ReadOnlyClient`: any non-GET request or other client helper raises
+`ShadowOrderError`, so no order endpoint is reachable.
 
 The account-wide `AccountGuard` is measured on `total_budget + profit` of all books, not on
 the books' idle cash. Its 2% daily loss halt applies to the whole account. Its 5% peak
@@ -162,6 +164,34 @@ WEIGHT_TOLERANCE = 1e-9
 
 class ShadowOrderError(BrokerIntegrityError):
     """An order reached a shadow-only book: a bug, so the run stops."""
+
+
+class ReadOnlyClient:
+    """A broker client proxy through which only reads reach the broker.
+
+    `request("GET", path)` without a body is passed on; any other method (`POST`,
+    `DELETE`, `PATCH`, ...) or a GET carrying a body raises `ShadowOrderError` before the
+    wrapped client is called. Plain attributes (`mode`, `base`) are passed through; every
+    other callable (an order or position helper) raises, so a shadow-only run cannot reach
+    an order endpoint whatever code path holds the client.
+    """
+
+    def __init__(self, client) -> None:
+        object.__setattr__(self, "_client", client)
+
+    def request(self, method, path, body=None):
+        if method != "GET" or body is not None:
+            raise ShadowOrderError(f"a shadow-only run is read-only: {method} {path} refused")
+        return self._client.request(method, path)
+
+    def __getattr__(self, name):
+        value = getattr(self._client, name)
+        if callable(value):
+            raise ShadowOrderError(f"a shadow-only run is read-only: {name} refused")
+        return value
+
+    def __setattr__(self, name, value):
+        raise AttributeError("a read-only client cannot be changed")
 
 
 def at_new_york(session_id: str, hhmm: str) -> int:
@@ -265,7 +295,8 @@ class ShadowBroker:
         if not budgets or not all(isinstance(key, tuple) for key in budgets):
             raise ValueError("a shadow-only run needs (sleeve, symbol) budgets")
         PortfolioBroker._sleeved(budgets)  # same sleeve-name checks as the real broker
-        self.client, self.clock, self.identity = client, clock, identity
+        # GET-only: no order endpoint is reachable from this broker (ReadOnlyClient).
+        self.client, self.clock, self.identity = ReadOnlyClient(client), clock, identity
         self.books: dict[BookKey, ShadowBook] = {
             key: ShadowBook(key[0], key[1], Account(budget, costs))
             for key, budget in budgets.items()
