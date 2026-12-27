@@ -19,6 +19,14 @@ ACTIVE days (at least one entry), exactly like the harness's `_daily_means` seri
   > 0. Requiring EVERY fold positive at 3x is stricter than the listing rule's single
   pooled 3x net; it follows the sleeve rule convention (`hft.ml.sleeve_search.ledger_row`)
   so one strong year cannot carry a variant whose other years lose at 3x;
+- the DSR uses ONE pooled Sharpe over all active days of all folds (as the harness feeds
+  `deflated_sharpe`); `mean_fold_sharpe` is information only. The pooled block bootstrap
+  runs over the concatenated active days and so spans year boundaries, as the harness's
+  does;
+- PBO basis: idle days are NaN, not 0, in the PBO matrix (`oos-active.npy` marks them) and
+  the CSCV Sharpe is NaN-aware, so a variant that idles more (a higher meta tau) is ranked
+  on the same active-day basis as its DSR rather than diluted by zeros;
+- a fold with no active day (`zero_active_folds`) fails the pass rule;
 - candidate: pass, DSR >= 0.9 (trials = ledger trials + the method's variants) and CSCV
   PBO < 0.5 over the complete variant set.
 """
@@ -35,7 +43,7 @@ from ..ideas.harness import append_ledger_row, ledger_trials
 from .evaluate import TRADING_DAYS, deflated_sharpe
 from .rl_train import pbo
 from .rule_tests import block_interval
-from .sleeve_search import LEDGER, oos_matrix
+from .sleeve_search import LEDGER
 
 LEVEL = 98.75
 DSR_GATE = 0.9
@@ -145,9 +153,13 @@ def write_variant(
     np.save(target / "oos-dates.npy", np.asarray(dates).astype("U10"))
     np.save(target / "oos-holding.npy", holding)
     mask = np.concatenate([_active(folds[y]) for y in sorted(folds)])
+    np.save(target / "oos-active.npy", mask)
     trades = np.concatenate([np.asarray(folds[y].trades, float) for y in sorted(folds)] or [[]])
     values = list(fold_summary.values())
-    mean_diff = float(np.mean([f["daily_difference"] for f in values])) if values else 0.0
+    zero = [y for y, f in fold_summary.items() if f["days"] == 0]
+    used = [f for f in values if f["days"] > 0]
+    mean_diff = float(np.mean([f["daily_difference"] for f in used])) if used else float("nan")
+    pooled = cohort_sharpe(daily[mask], hold)
     ci_low, ci_high = block_interval(
         (daily - holding)[mask], np.random.default_rng(0), block=max(3, hold), level=LEVEL
     )
@@ -156,7 +168,10 @@ def write_variant(
         "name": name,
         "folds": fold_summary,
         "mean_daily_difference": mean_diff,
-        "mean_sharpe": float(np.mean([f["sharpe"] for f in values])) if values else 0.0,
+        "sharpe": pooled,
+        "mean_sharpe": pooled,
+        "mean_fold_sharpe": float(np.mean([f["sharpe"] for f in used])) if used else 0.0,
+        "zero_active_folds": zero,
         "days": int(mask.sum()),
         "active_days": int(mask.sum()),
         "calendar_days": len(daily),
@@ -166,11 +181,14 @@ def write_variant(
         "hold": hold,
         "net_bp": float(daily[mask].mean() * 1e4) if mask.any() else 0.0,
         "excess_bp": mean_diff * 1e4,
-        "net_bp_3x": float(np.mean([f["at_3x"]["mean_bp"] for f in values])) if values else 0.0,
+        "net_bp_3x": (
+            float(np.nanmean([f["at_3x"]["mean_bp"] for f in used])) if used else float("nan")
+        ),
         "per_trade": float(trades.mean()) if len(trades) else 0.0,
         "hit_rate": float((trades > 0).mean()) if len(trades) else 0.0,
         "passed": bool(
             values
+            and not zero
             and ci_low > 0
             and mean_diff > 0
             and all(f["at_3x"]["mean_bp"] > 0 for f in values)
@@ -199,18 +217,41 @@ def _variants(out: Path, method: str | None = None) -> list[str]:
     return names
 
 
+SLEEVE_METHODS = frozenset({"volmom", "xsec"})
+
+
+def _num(value: float, fmt: str, unit: str) -> str:
+    """`value` formatted with its unit, or "n/a" when it is not finite."""
+    value = float(value)
+    return f"{value:{fmt}} {unit}" if np.isfinite(value) else "n/a"
+
+
 def ledger_row(method: str, summary: dict, config: dict, trials: int, day: date) -> str:
     """One idea-ledger row for a wave-2 variant, with the units written into each cell.
 
     The signal cell is always `sleeve` (so `hft.ideas.proposer.parse_ledger` accepts it;
     `meta`/`rank` are not idea-harness signals) and the idea cell starts with the method.
-    Units match the idea harness rule rows: `net bp` is the mean cohort net (bp/trade);
-    the CI cell is the pooled 98.75% block-bootstrap bound on the difference to holding;
-    `3x net bp` is the mean of the folds' 3x cohort means (bp/trade); `excess bp` is the
-    mean difference to holding (bp/trade); hold is the variant's `hold`.
+
+    Series-based methods C and D (`volmom`, `xsec`) use the sleeve-row layout of existing
+    `sleeve` rows: per-trade net (bp/trade), "<level>%/day: a .. b bp" interval, 3x and
+    excess per active day (bp/day). Methods A and B (`meta`, `rank`) use the rule-row
+    layout: cohort net, 3x and excess in bp/trade and an "a to b" interval. Values that
+    are not finite (a zero-active fold) print "n/a", never "+nan".
     """
     broad = BROAD_MARKER if config.get("universe") == "broad" else ""
     params = ", ".join(f"{k}={config[k]}" for k in sorted(config)) or "-"
+    low, high = summary["ci_low"] * 1e4, summary["ci_high"] * 1e4
+    finite_ci = np.isfinite(low) and np.isfinite(high)
+    if method in SLEEVE_METHODS:
+        net = _num(summary.get("per_trade", 0.0) * 1e4, "+.1f", "bp/trade")
+        ci = f"{LEVEL:g}%/day: {low:+.1f} .. {high:+.1f} bp" if finite_ci else "n/a"
+        net3 = _num(summary["net_bp_3x"], "+.1f", "bp/day")
+        excess = _num(summary["excess_bp"], "+.1f", "bp/day")
+    else:
+        net = _num(summary["net_bp"], "+.1f", "bp/trade")
+        ci = f"{low:+.1f} to {high:+.1f}" if finite_ci else "n/a"
+        net3 = _num(summary["net_bp_3x"], "+.1f", "bp/trade")
+        excess = _num(summary["excess_bp"], "+.1f", "bp/trade")
     cells = [
         day.isoformat(),
         f"{method} {summary['variant']} {summary['name']}{broad}",
@@ -218,16 +259,33 @@ def ledger_row(method: str, summary: dict, config: dict, trials: int, day: date)
         params,
         summary.get("hold", HOLD),
         summary["trades"],
-        f"{summary['net_bp']:+.1f} bp/trade",
-        f"{LEVEL:g}%: {summary['ci_low'] * 1e4:+.1f} .. {summary['ci_high'] * 1e4:+.1f} bp",
+        net,
+        ci,
         f"{summary.get('hit_rate', 0.0):.2f}",
-        f"{summary['net_bp_3x']:+.1f} bp/trade",
-        f"{summary['excess_bp']:+.1f} bp/trade",
+        net3,
+        excess,
         f"{summary['mean_sharpe']:.2f}",
         f"{summary['deflated_sharpe']:.2f} ({trials} trials)",
         "pass (wave-2 rule)" if summary["passed"] else "fail (wave-2 rule)",
     ]
     return "| " + " | ".join(str(c).replace("|", "\\|") for c in cells) + " |"
+
+
+def pbo_matrix(out: Path, variants: list[str]) -> np.ndarray:
+    """(days, variants) PBO matrix on the pooled calendar, idle and missing days NaN.
+
+    Uses `oos-active.npy` when present (older artifacts without it count every day).
+    """
+    dates = [np.load(out / v / "oos-dates.npy") for v in variants]
+    calendar = np.unique(np.concatenate(dates))
+    matrix = np.full((len(calendar), len(variants)), np.nan)
+    for column, (v, day) in enumerate(zip(variants, dates, strict=True)):
+        value = np.load(out / v / "oos-daily.npy").astype(float)
+        path = out / v / "oos-active.npy"
+        if path.exists():
+            value = np.where(np.load(path), value, np.nan)
+        matrix[np.searchsorted(calendar, day), column] = value
+    return matrix
 
 
 def wave2_summarize(
@@ -256,11 +314,17 @@ def wave2_summarize(
     configs = {v: json.loads((out / v / "config.json").read_text()) for v in names}
     value = None
     if names and len(names) == expected:
-        matrix = oos_matrix(out, names)
+        matrix = pbo_matrix(out, names)
         if len(matrix) >= blocks:
-            value = float(pbo(matrix, blocks=blocks))
+            value = float(pbo(matrix, blocks=blocks, nan_aware=True))
     for v, s in summaries.items():
         s["deflated_sharpe"] = deflated_sharpe(s["mean_sharpe"], count, s["days"])
+        if "control_sharpe" in s:  # meta: the control gain at the final trial count
+            s["control_dsr_gain"] = s["deflated_sharpe"] - deflated_sharpe(
+                s["control_sharpe"], count, s["control_days"]
+            )
+            s["control_passed_gate"] = bool(s["control_dsr_gain"] > 0)
+            s["passed"] = bool(s.get("base_passed", s["passed"]) and s["control_passed_gate"])
         s["candidate"] = bool(
             s["passed"]
             and s["deflated_sharpe"] >= DSR_GATE

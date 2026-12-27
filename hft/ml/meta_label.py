@@ -257,7 +257,7 @@ def run_meta(
         # The control's own entry days, as wave2 scores the filtered series on its own.
         control_on = (entries & np.isfinite(h1.net))[valid].any(axis=1)
         holding = hold[valid]
-        controls.append(control)
+        controls.append(control[control_on])
         extra = {
             "control_sharpe": cohort_sharpe(control[control_on]),
             "control_daily_difference": (
@@ -283,13 +283,17 @@ def run_meta(
     daily = np.concatenate([folds[y].daily for y in folds] or [np.array([])])
     summary = write_variant(Path(out), spec.name, spec.config(), folds, daily, dates)
     count = len(GRID) if trials is None else trials
-    control_sharpe = (
-        float(np.mean([folds[y].extra["control_sharpe"] for y in folds])) if folds else 0.0
-    )
+    # Pooled over the control's own entry days, like the filtered series' DSR Sharpe.
+    control_sharpe = cohort_sharpe(np.concatenate(controls or [np.array([])]))
+    control_days = sum(folds[y].extra["control_days"] for y in folds)
+    summary["control_sharpe"] = control_sharpe
+    summary["control_days"] = control_days
     summary["control_mean_sharpe"] = control_sharpe
+    summary["base_passed"] = summary["passed"]
+    # Information at the run's trial count; wave2_summarize recomputes it at the final count.
     summary["control_dsr_gain"] = deflated_sharpe(
         summary["mean_sharpe"], count, summary["days"]
-    ) - deflated_sharpe(control_sharpe, count, sum(folds[y].extra["control_days"] for y in folds))
+    ) - deflated_sharpe(control_sharpe, count, control_days)
     summary["dsr_trials"] = count
     summary["control_passed_gate"] = bool(summary["control_dsr_gain"] > 0)
     summary["passed"] = bool(summary["passed"] and summary["control_passed_gate"])

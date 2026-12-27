@@ -161,3 +161,97 @@ def test_idle_days_do_not_change_fold_statistics(tmp_path):
     assert with_idle["days"] == with_idle["active_days"] == 60 == dense["days"]
     assert with_idle["ci_low"] == pytest.approx(dense["ci_low"])
     assert len(np.load(tmp_path / with_idle["variant"] / "oos-daily.npy")) == 120
+
+
+def test_pooled_sharpe_feeds_the_dsr_and_fold_mean_is_information(tmp_path):
+    rng = np.random.default_rng(4)
+    a, b = 0.01 + rng.normal(0, 0.02, 80), 0.002 + rng.normal(0, 0.005, 80)
+    folds = {
+        2019: FoldResult(a, np.zeros(80), a, a),
+        2020: FoldResult(b, np.zeros(80), b, b),
+    }
+    dates = np.array([f"{2019 + i // 80}-{i:03d}" for i in range(160)])
+    s = write_variant(tmp_path, "v", {"p": 1}, folds, np.concatenate([a, b]), dates)
+    pooled = wave2.cohort_sharpe(np.concatenate([a, b]))
+    assert s["sharpe"] == pytest.approx(pooled) == pytest.approx(s["mean_sharpe"])
+    assert s["mean_fold_sharpe"] != pytest.approx(pooled)
+    out = wave2_summarize(tmp_path, method="rank", expected=1, ledger=tmp_path / "l.md")
+    v = out["variants"][s["variant"]]
+    assert v["deflated_sharpe"] == pytest.approx(wave2.deflated_sharpe(pooled, out["trials"], 160))
+
+
+def test_zero_active_fold_fails_and_prints_na(tmp_path):
+    good = 0.01 + np.random.default_rng(1).normal(0, 0.002, 60)
+    folds = {
+        2019: FoldResult(good, np.zeros(60), good, good),
+        2020: FoldResult(np.zeros(60), np.zeros(60), [], np.zeros(60), active=np.zeros(60, bool)),
+    }
+    dates = np.array([f"{2019 + i // 60}-{i:03d}" for i in range(120)])
+    s = write_variant(tmp_path, "z", {"p": 2}, folds, np.concatenate([good, np.zeros(60)]), dates)
+    assert s["zero_active_folds"] == ["2020"] and not s["passed"]
+    assert np.isfinite(s["net_bp_3x"]) and np.isfinite(s["mean_daily_difference"])
+    s["deflated_sharpe"] = 0.0
+    s["net_bp_3x"] = float("nan")
+    row = wave2.ledger_row("meta", s, {"p": 2}, 5, wave2.date(2026, 12, 27))
+    assert "nan" not in row and "n/a" in row
+
+
+def test_ledger_layouts_rule_rows_for_a_b_and_sleeve_rows_for_c_d(tmp_path):
+    ledger = tmp_path / "l.md"
+    summary = {
+        "variant": "abc123abc123",
+        "name": "n",
+        "hold": 21,
+        "trades": 10,
+        "net_bp": 50.0,
+        "per_trade": 0.004,
+        "ci_low": 0.001,
+        "ci_high": 0.003,
+        "hit_rate": 0.6,
+        "net_bp_3x": 20.0,
+        "excess_bp": 5.0,
+        "mean_sharpe": 1.0,
+        "deflated_sharpe": 0.5,
+        "passed": True,
+    }
+    rule = wave2.ledger_row("meta", summary, {}, 9, wave2.date(2026, 12, 27))
+    assert "| +50.0 bp/trade | +10.0 to +30.0 |" in rule and "+20.0 bp/trade" in rule
+    sleeve = wave2.ledger_row("volmom", {**summary, "hold": 1}, {}, 9, wave2.date(2026, 12, 27))
+    assert "| +40.0 bp/trade | 98.75%/day: +10.0 .. +30.0 bp |" in sleeve
+    assert "+20.0 bp/day" in sleeve and "+5.0 bp/day" in sleeve
+    for row in (rule, sleeve):
+        wave2.append_ledger_row(ledger, row)
+    rows = parse_ledger(ledger)
+    assert [r.ci_low_bp for r in rows] == [10.0, 10.0] and all(r.signal == "sleeve" for r in rows)
+
+
+def test_pbo_matrix_marks_idle_days_nan(tmp_path):
+    on = np.array([True, False] * 30)
+    series = np.where(on, 0.01, 0.0)
+    fold = FoldResult(series, np.zeros(60), series[on], series, active=on)
+    s = write_variant(
+        tmp_path,
+        "m",
+        {"q": 1},
+        {2019: fold},
+        series,
+        np.array([f"2019-{i:03d}" for i in range(60)]),
+    )
+    matrix = wave2.pbo_matrix(tmp_path, [s["variant"]])
+    assert np.isnan(matrix[~on, 0]).all() and (matrix[on, 0] == 0.01).all()
+
+
+def test_summarize_recomputes_the_meta_control_gain_at_the_final_count(tmp_path):
+    s = _write(tmp_path, "meta-ml-tau0.55", {"universe": "ml", "tau": 0.55}, 0.003, 1)
+    path = tmp_path / s["variant"] / "summary.json"
+    data = json.loads(path.read_text())
+    data.update(
+        control_sharpe=data["mean_sharpe"] + 5,
+        control_days=data["days"],
+        base_passed=True,
+        control_dsr_gain=1.0,
+    )
+    path.write_text(json.dumps(data))
+    out = wave2_summarize(tmp_path, method="meta", expected=1, ledger=tmp_path / "l.md")
+    v = out["variants"][s["variant"]]
+    assert v["control_dsr_gain"] <= 0 and not v["passed"] and not v["control_passed_gate"]
