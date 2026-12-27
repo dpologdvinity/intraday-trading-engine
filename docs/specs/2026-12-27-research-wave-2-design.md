@@ -38,6 +38,9 @@ gaps remain cheap to test on CPU, and one needs a GPU:
 - Ledger: one row per variant (sleeve-row convention for series-based methods C and D;
   rule-row convention for A and B, with the signal cell naming the method), marker
   ` [broad:sp500-2026-12-26]` where the broad universe is used.
+  Implementation note (Task 1): A and B rows also use the signal cell `sleeve` (the ledger
+  parser accepts only harness signals or `sleeve`); the idea cell starts with the method
+  (`meta <variant> <name>`, `rank ...`).
 
 ## A. Meta-labelled momentum
 
