@@ -11,7 +11,8 @@ held `hold` sessions (21 for methods A, B, D; 1 for C, whose series is a true da
 return). Nothing is compounded day by day. The fold Sharpe is
 `mean / std(ddof=1) * sqrt(252 / hold)` of the cohort net series; the 3x check is the mean
 of the fold's cohort series at 3x costs, in bp per trade; the DSR uses the pooled cohort
-days.
+days. Every statistic (Sharpe, mean difference, 3x mean, bootstrap, DSR days) uses only
+ACTIVE days (at least one entry), exactly like the harness's `_daily_means` series.
 
 - pass: moving-block bootstrap (blocks of `max(3, hold)` days) 98.75% CI low of the pooled
   difference to holding > 0, every validation year's 3x mean > 0, and mean difference
@@ -48,13 +49,17 @@ BROAD_MARKER = " [broad:sp500-2026-12-26]"
 class FoldResult:
     """One validation year: cohort net and holding series, trade returns, cohort net at 3x.
 
-    `daily`, `holding` and `net_3x` share the fold's days; `trades` are per-trade nets.
+    `daily`, `holding`, `net_3x` and `active` share the fold's days; `trades` are per-trade
+    nets. `active` marks days with at least one entry (None: every day). Statistics use
+    the active days only, as the idea harness's entry-day series does; idle days stay in
+    the full-length `oos-daily.npy` as zeros.
     """
 
     daily: np.ndarray
     holding: np.ndarray
     trades: np.ndarray
     net_3x: np.ndarray
+    active: np.ndarray | None = None
     extra: dict = field(default_factory=dict)
 
 
@@ -70,6 +75,17 @@ def variant_id(config: dict) -> str:
     """First 12 hex digits of the SHA-256 of the config's sorted-key JSON."""
     text = json.dumps(config, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+def _active(fold: FoldResult) -> np.ndarray:
+    """Boolean mask of the fold's entry days (every day when `active` is None)."""
+    n = len(np.asarray(fold.daily))
+    if fold.active is None:
+        return np.ones(n, bool)
+    on = np.asarray(fold.active, bool)
+    if on.shape != (n,):
+        raise ValueError("FoldResult.active must have one flag per fold day")
+    return on
 
 
 def write_variant(
@@ -97,21 +113,24 @@ def write_variant(
     fold_summary: dict[str, dict] = {}
     for year in sorted(folds):
         fold = folds[year]
-        daily_f = np.asarray(fold.daily, float)
-        net3 = np.asarray(fold.net_3x, float)
+        on = _active(fold)
+        daily_f = np.asarray(fold.daily, float)[on]
+        hold_f = np.asarray(fold.holding, float)[on]
+        net3 = np.asarray(fold.net_3x, float)[on]
         trades_f = np.asarray(fold.trades, float)
         at_3x = {
             "mean_bp": float(net3.mean() * 1e4) if len(net3) else float("nan"),
             "trades": len(trades_f),
         }
         fold_out = {
-            "daily_difference": float(np.mean(daily_f - fold.holding)) if len(daily_f) else 0.0,
+            "daily_difference": float(np.mean(daily_f - hold_f)) if len(daily_f) else 0.0,
             "sharpe": cohort_sharpe(daily_f, hold),
             "net_bp": float(daily_f.mean() * 1e4) if len(daily_f) else 0.0,
             "trades": len(trades_f),
             "per_trade": float(trades_f.mean()) if len(trades_f) else 0.0,
             "hit_rate": float((trades_f > 0).mean()) if len(trades_f) else 0.0,
             "days": len(daily_f),
+            "calendar_days": len(on),
             "at_3x": at_3x,
         }
         metrics = {**fold_out, "hold": hold, **fold.extra}
@@ -125,11 +144,12 @@ def write_variant(
     np.save(target / "oos-daily.npy", daily)
     np.save(target / "oos-dates.npy", np.asarray(dates).astype("U10"))
     np.save(target / "oos-holding.npy", holding)
+    mask = np.concatenate([_active(folds[y]) for y in sorted(folds)])
     trades = np.concatenate([np.asarray(folds[y].trades, float) for y in sorted(folds)] or [[]])
     values = list(fold_summary.values())
     mean_diff = float(np.mean([f["daily_difference"] for f in values])) if values else 0.0
     ci_low, ci_high = block_interval(
-        daily - holding, np.random.default_rng(0), block=max(3, hold), level=LEVEL
+        (daily - holding)[mask], np.random.default_rng(0), block=max(3, hold), level=LEVEL
     )
     summary = {
         "variant": vid,
@@ -137,12 +157,14 @@ def write_variant(
         "folds": fold_summary,
         "mean_daily_difference": mean_diff,
         "mean_sharpe": float(np.mean([f["sharpe"] for f in values])) if values else 0.0,
-        "days": len(daily),
+        "days": int(mask.sum()),
+        "active_days": int(mask.sum()),
+        "calendar_days": len(daily),
         "trades": int(sum(f["trades"] for f in values)),
         "ci_low": ci_low,
         "ci_high": ci_high,
         "hold": hold,
-        "net_bp": float(daily.mean() * 1e4) if len(daily) else 0.0,
+        "net_bp": float(daily[mask].mean() * 1e4) if mask.any() else 0.0,
         "excess_bp": mean_diff * 1e4,
         "net_bp_3x": float(np.mean([f["at_3x"]["mean_bp"] for f in values])) if values else 0.0,
         "per_trade": float(trades.mean()) if len(trades) else 0.0,

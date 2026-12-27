@@ -125,3 +125,39 @@ def test_cohort_series_is_scored_per_hold_never_compounded(tmp_path):
     assert summary["net_bp"] == pytest.approx(100.0) and summary["net_bp_3x"] == pytest.approx(60.0)
     daily = write_variant(tmp_path, "d", {"a": 3}, {2019: fold}, series, dates, hold=1)
     assert daily["mean_sharpe"] == pytest.approx(0.5 * np.sqrt(252))
+
+
+def test_idle_days_do_not_change_fold_statistics(tmp_path):
+    rng = np.random.default_rng(11)
+    busy = 0.01 + rng.normal(0, 0.02, 60)
+    hold = rng.normal(0.002, 0.01, 60)
+    full = np.zeros(120)
+    full_hold = rng.normal(0, 0.01, 120)  # idle-day holding must not count either
+    on = np.zeros(120, bool)
+    on[::2] = True
+    full[on], full_hold[on] = busy, hold
+    dates = np.array([f"2019-{i:04d}" for i in range(120)])
+    with_idle = write_variant(
+        tmp_path,
+        "a",
+        {"k": 1},
+        {2019: FoldResult(full, full_hold, busy, full - 0.004, active=on)},
+        full,
+        dates,
+    )
+    dense = write_variant(
+        tmp_path,
+        "b",
+        {"k": 2},
+        {2019: FoldResult(busy, hold, busy, busy - 0.004)},
+        busy,
+        dates[on],
+    )
+    for key in ("sharpe", "daily_difference", "net_bp"):
+        assert with_idle["folds"]["2019"][key] == pytest.approx(dense["folds"]["2019"][key])
+    assert with_idle["folds"]["2019"]["at_3x"]["mean_bp"] == pytest.approx(
+        dense["folds"]["2019"]["at_3x"]["mean_bp"]
+    )
+    assert with_idle["days"] == with_idle["active_days"] == 60 == dense["days"]
+    assert with_idle["ci_low"] == pytest.approx(dense["ci_low"])
+    assert len(np.load(tmp_path / with_idle["variant"] / "oos-daily.npy")) == 120

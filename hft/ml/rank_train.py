@@ -299,7 +299,14 @@ def run_rank(
             "days_picked": int(picks[valid].any(axis=1).sum()),
             "days_valid": len(valid),
         }
-        folds[year] = FoldResult(daily, hold[valid], h1.net[taken], daily3, extra)
+        folds[year] = FoldResult(
+            daily,
+            hold[valid],
+            h1.net[taken],
+            daily3,
+            active=taken[valid].any(axis=1),
+            extra=extra,
+        )
     dates = np.concatenate(
         [np.asarray(bars.dates)[fold_rows(bars.dates, y)[2]] for y in folds]
         or [np.array([], "U10")]

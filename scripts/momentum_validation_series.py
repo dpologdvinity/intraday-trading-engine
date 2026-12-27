@@ -103,6 +103,10 @@ def volmom_variant(
 
     Folds are the years 2019-2022 of the sleeve's series (rows from its first fill); the
     holding series is the backtester's equal-weight open-to-open return on the same rows.
+    Every row from the first fill counts as active (`FoldResult.active=None`) for both the
+    control and the scaled variants: the sleeve holds its picks every month (scaling never
+    reaches zero), and the existing series path already scores every row after the first
+    fill, so control and treatment stay comparable.
     """
     sleeve, result = _run(bars, half_spreads, top, vol_target)
     _, stress = _run(bars, half_spreads, top, vol_target, cost_multiple=3.0)

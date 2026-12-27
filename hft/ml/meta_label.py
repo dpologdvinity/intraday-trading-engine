@@ -254,16 +254,28 @@ def run_meta(
         daily = cohort_series(h1.net, mask, wmat)[valid]
         daily3 = cohort_series(h3.net, mask, wmat)[valid]
         control = cohort_series(h1.net, entries)[valid]
+        # The control's own entry days, as wave2 scores the filtered series on its own.
+        control_on = (entries & np.isfinite(h1.net))[valid].any(axis=1)
         holding = hold[valid]
         controls.append(control)
         extra = {
-            "control_sharpe": cohort_sharpe(control),
-            "control_daily_difference": float(np.mean(control - holding)) if len(control) else 0.0,
+            "control_sharpe": cohort_sharpe(control[control_on]),
+            "control_daily_difference": (
+                float(np.mean((control - holding)[control_on])) if control_on.any() else 0.0
+            ),
+            "control_days": int(control_on.sum()),
             "taken": int(take.sum()),
             "entries": len(take),
             "auc": rank_auc(y[sel[2]], p),
         }
-        folds[year] = FoldResult(daily, holding, h1.net[mask], daily3, extra)
+        folds[year] = FoldResult(
+            daily,
+            holding,
+            h1.net[mask],
+            daily3,
+            active=(mask & np.isfinite(h1.net))[valid].any(axis=1),
+            extra=extra,
+        )
     dates = np.concatenate(
         [np.asarray(bars.dates)[fold_rows(bars.dates, y)[2]] for y in folds]
         or [np.array([], "U10")]
@@ -277,7 +289,7 @@ def run_meta(
     summary["control_mean_sharpe"] = control_sharpe
     summary["control_dsr_gain"] = deflated_sharpe(
         summary["mean_sharpe"], count, summary["days"]
-    ) - deflated_sharpe(control_sharpe, count, summary["days"])
+    ) - deflated_sharpe(control_sharpe, count, sum(folds[y].extra["control_days"] for y in folds))
     summary["dsr_trials"] = count
     summary["control_passed_gate"] = bool(summary["control_dsr_gain"] > 0)
     summary["passed"] = bool(summary["passed"] and summary["control_passed_gate"])

@@ -500,7 +500,14 @@ def run_variant(
             "wall_seconds": round(time.time() - t0, 2),
             "epochs_run": epochs,
         }
-        folds[year] = FoldResult(daily, holding, trades, daily3, extra)
+        folds[year] = FoldResult(
+            daily,
+            holding,
+            trades,
+            daily3,
+            active=(picks & np.isfinite(data.net))[valid].any(axis=1),
+            extra=extra,
+        )
         used.append(valid)
         log(f"{spec.name}: fold {year} epochs={epochs} picks={extra['picks']}")
     dates = np.concatenate([data.dates[v] for v in used] or [np.array([], "U10")])
