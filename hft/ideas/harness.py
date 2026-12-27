@@ -87,6 +87,9 @@ class IdeaResult:
     deflated_sharpe: float
     trials: int
     passed: bool
+    # Entry date -> mean net return of the cohort entered that day (the series every statistic
+    # above is computed from). Lets callers align ideas by date (CSCV PBO); not in ledger rows.
+    daily_net: dict[str, float] | None = field(default=None, compare=False, repr=False)
 
 
 def _guard(split: str) -> None:
@@ -294,6 +297,7 @@ def run_idea(
 
     # Every statistic below is on one basis: the mean over the trades entered each day.
     net = _daily_means(trades, "net")
+    entry_dates = sorted({str(t["entry"]) for t in trades})
     excess = _daily_means(trades, "excess")
     net_3x = _daily_means(trades_3x, "net")
     # Holds overlap, so neighbouring entry days are correlated: block over a full hold.
@@ -319,6 +323,7 @@ def run_idea(
         deflated_sharpe=deflated_sharpe(sharpe, trials, len(net)),
         trials=trials,
         passed=bool(low > 0 and net_bp_3x > 0),
+        daily_net=dict(zip(entry_dates, net.tolist(), strict=True)),
     )
 
 
