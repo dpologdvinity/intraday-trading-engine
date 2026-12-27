@@ -59,7 +59,7 @@ from .evaluate import deflated_sharpe
 from .features import DailyFrame
 from .hold21 import cohort_series, fold_rows, hold21_matrices, holding_series
 from .meta_label import _frame_rows
-from .wave2 import FoldResult, variant_id, wave2_summarize, write_variant
+from .wave2 import FoldResult, variant_id, wave2_summarize, write_json_atomic, write_variant
 from .xsec_features import rank_normalise
 
 YEARS = (2019, 2020, 2021, 2022)
@@ -552,8 +552,9 @@ def run_variant(
     summary["source"] = source
     summary["dsr_trials"] = trials
     summary["deflated_sharpe"] = deflated_sharpe(summary["mean_sharpe"], trials, summary["days"])
-    path = Path(out) / summary["variant"] / "summary.json"
-    path.write_text(json.dumps(summary, indent=2))
+    # The completed summary (with `source`) replaces the first one atomically; the Colab
+    # runner treats a summary without `source` as unfinished.
+    write_json_atomic(Path(out) / summary["variant"] / "summary.json", summary, indent=2)
     return summary
 
 

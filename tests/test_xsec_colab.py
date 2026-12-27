@@ -158,7 +158,7 @@ def test_finished_variants_are_skipped_on_resume_and_the_zip_follows_each_varian
         after_each=after,
     )
     assert state.done == ["a", "b"] and "a" not in state.wall
-    assert state.failed == {"c": "exit 0 but no summary.json"}
+    assert state.failed == {"c": "exit 0 but no complete summary.json"}
     assert len(zips) == 2  # re-zipped after b and after c, not for the skipped a
     assert "xsec-colab/k1/summary.json" in zips[0]
     assert "xsec-colab/run-status.json" in zips[0]
@@ -166,3 +166,98 @@ def test_finished_variants_are_skipped_on_resume_and_the_zip_follows_each_varian
     assert status["variants"] == ["a", "b", "c"] and status["done"] == ["a", "b"]
     assert status["started_at"] and "finished_at" in status
     assert not list(tmp_path.glob("*.partial*"))
+
+
+def test_corrupt_or_incomplete_summary_is_rerun_not_skipped(tmp_path):
+    good, partial, corrupt, empty = (tmp_path / n for n in ("good", "partial", "corrupt", "e"))
+    for folder in (good, partial, corrupt, empty):
+        folder.mkdir()
+    (good / "summary.json").write_text(json.dumps({"source": "colab"}))
+    (partial / "summary.json").write_text(json.dumps({"variant": "x"}))  # first write only
+    (corrupt / "summary.json").write_text('{"source": "co')  # truncated
+    assert colab.variant_complete(good)
+    for folder in (partial, corrupt, empty):
+        assert not colab.variant_complete(folder)
+        assert not folder.exists()  # removed so the variant re-runs from scratch
+    ran = []
+    out = tmp_path / "out"
+    (out / "k0").mkdir(parents=True)
+    (out / "k0" / "summary.json").write_text("{")
+
+    def run(index, timeout):
+        ran.append(index)
+        (out / "k0").mkdir(exist_ok=True)
+        (out / "k0" / "summary.json").write_text(json.dumps({"source": "colab"}))
+        return 0
+
+    state = colab.run_capped(
+        ["a"],
+        run,
+        cap_seconds=1e6,
+        variant_seconds=1,
+        log=lambda m: None,
+        already_done=lambda i: colab.variant_complete(out / "k0"),
+    )
+    assert ran == [0] and state.done == ["a"]
+
+
+def test_status_merges_on_reexec_and_the_cap_counts_from_the_first_start(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    first = (datetime.now(UTC) - timedelta(hours=9)).isoformat(timespec="seconds")
+    path = tmp_path / "run-status.json"
+    path.write_text(
+        json.dumps(
+            {
+                "started_at": first,
+                "done": ["a"],
+                "failed": {"b": "exit code 1"},
+                "wall_seconds": {"a": 3000, "b": 100},
+                "not_run": {"c": "cap"},
+            }
+        )
+    )
+    state = colab.GridState.resume(path)
+    assert state.started_at == first and state.not_run == {}
+    assert 9 * 3600 - 5 <= state.elapsed() <= 9 * 3600 + 60
+    clock = Clock()
+    finished = {0}
+
+    def run(index, timeout):
+        clock.now += 50
+        finished.add(index)
+        return 0
+
+    state = colab.run_capped(
+        ["a", "b", "c"],
+        run,
+        cap_seconds=10 * 3600,
+        variant_seconds=1800,
+        clock=clock,
+        log=lambda m: None,
+        elapsed_before=state.elapsed(),
+        already_done=lambda i: i in finished,
+        state=state,
+    )
+    # 9 h used: b (1800 s estimate) fits under 10 h, then c is re-estimated at 50 s and fits
+    assert state.done == ["a", "b", "c"]
+    assert state.wall["b"] == 150  # accumulated over both executions
+    assert state.failed == {} and state.recovered == {"b": "exit code 1"}
+    assert state.started_at == first
+    assert colab.GridState.resume(tmp_path / "missing.json").started_at != first
+    (tmp_path / "bad.json").write_text("{")
+    assert colab.GridState.resume(tmp_path / "bad.json").done == []
+
+
+def test_partial_zip_is_restored_on_a_new_vm(tmp_path):
+    state = colab.GridState(done=["a"], wall={"a": 10})
+    (tmp_path / "xsec-colab" / "k0").mkdir(parents=True)
+    (tmp_path / "xsec-colab" / "k0" / "summary.json").write_text('{"source": "colab"}')
+    colab.write_outputs(tmp_path, state)
+    import shutil
+
+    shutil.rmtree(tmp_path / "xsec-colab")  # the new VM has only the uploaded zip
+    assert colab.restore_partial(tmp_path)
+    assert colab.variant_complete(tmp_path / "xsec-colab" / "k0")
+    assert colab.GridState.resume(tmp_path / "xsec-colab" / "run-status.json").done == ["a"]
+    assert not colab.restore_partial(tmp_path)  # folder present: nothing overwritten

@@ -148,6 +148,7 @@ class GridState:
     not_run: dict[str, str] = field(default_factory=dict)
     failed: dict[str, str] = field(default_factory=dict)
     wall: dict[str, int] = field(default_factory=dict)
+    recovered: dict[str, str] = field(default_factory=dict)
     started_at: str = field(default_factory=_now)
     finished_at: str | None = None
     versions: dict = field(default_factory=dict)
@@ -162,8 +163,38 @@ class GridState:
             "not_run": self.not_run,
             "failed": self.failed,
             "wall_seconds": self.wall,
+            "recovered": self.recovered,
             "versions": self.versions,
         }
+
+    @classmethod
+    def resume(cls, path: Path) -> GridState:
+        """The state of an earlier execution from its `run-status.json` (fresh if unusable).
+
+        Keeps `started_at`, `failed`, `wall_seconds`, `recovered` and `done`; `not_run` and
+        `finished_at` describe one execution and start empty.
+        """
+        try:
+            old = json.loads(Path(path).read_text())
+        except (OSError, ValueError):
+            return cls()
+        if not isinstance(old, dict) or not old.get("started_at"):
+            return cls()
+        return cls(
+            done=list(old.get("done", [])),
+            failed=dict(old.get("failed", {})),
+            wall={k: int(v) for k, v in old.get("wall_seconds", {}).items()},
+            recovered=dict(old.get("recovered", {})),
+            started_at=str(old["started_at"]),
+        )
+
+    def elapsed(self) -> float:
+        """Seconds since `started_at` (0 when it cannot be parsed)."""
+        try:
+            start = datetime.fromisoformat(self.started_at)
+        except ValueError:
+            return 0.0
+        return max(0.0, (datetime.now(UTC) - start).total_seconds())
 
 
 Runner = Callable[[int, float], int | None]  # (index, timeout) -> exit code, None on timeout
@@ -177,6 +208,7 @@ def run_capped(
     variant_seconds: float,
     clock: Callable[[], float] = time.time,
     log: Callable[[str], None] = print,
+    elapsed_before: float = 0.0,
     already_done: Callable[[int], bool] | None = None,
     after_each: Callable[[GridState], None] = lambda state: None,
     state: GridState | None = None,
@@ -188,12 +220,15 @@ def run_capped(
     `failed` and the grid continues. After the first successful variant, the remaining
     estimates are rescaled by measured / expected. A variant for which `already_done` is
     true is skipped and listed in `done` (resume); `after_each` runs after every variant
-    that was started (the caller re-zips the results there).
+    that was started (the caller re-zips the results there). `elapsed_before` is the time
+    already used by earlier executions of the same run, so the cap counts from the
+    original start. Failures accumulate per name; a later success moves the name's
+    failure history to `recovered`.
     """
     state = GridState() if state is None else state
     state.variants = list(names)
     expected = [float(variant_seconds)] * len(names)
-    started = clock()
+    started = clock() - float(elapsed_before)
     rescaled = False
     for index, name in enumerate(names):
         if already_done is not None and already_done(index):
@@ -211,20 +246,27 @@ def run_capped(
         timeout = cap_seconds - elapsed + GRACE_SECONDS
         t0 = clock()
         code = run(index, timeout)
+        reason = None
         if code is None:
-            state.failed[name] = f"timeout after {timeout:.0f}s"
+            reason = f"timeout after {timeout:.0f}s"
         elif code != 0:
-            state.failed[name] = f"exit code {code}"
-        state.wall[name] = round(clock() - t0)
-        if name not in state.failed:
-            if already_done is None or already_done(index):
+            reason = f"exit code {code}"
+        elif already_done is not None and not already_done(index):
+            reason = "exit 0 but no complete summary.json"
+        measured = round(clock() - t0)
+        state.wall[name] = state.wall.get(name, 0) + measured
+        if reason:
+            previous = state.failed.get(name)
+            state.failed[name] = f"{previous}; {reason}" if previous else reason
+        else:
+            if name in state.failed:
+                state.recovered[name] = state.failed.pop(name)
+            if name not in state.done:
                 state.done.append(name)
-            else:
-                state.failed[name] = "exit 0 but no summary.json"
-        log(f"{name} took {state.wall[name]}s; failed: {state.failed.get(name)}")
-        if not rescaled and name not in state.failed:
+        log(f"{name} took {measured}s; failed: {reason}")
+        if not rescaled and not reason:
             rescaled = True
-            ratio = state.wall[name] / expected[index]
+            ratio = measured / expected[index]
             for later in range(index + 1, len(names)):
                 expected[later] *= ratio
             log(f"estimates x{ratio:.2f}")
@@ -332,6 +374,39 @@ def list_variants(code_dir: Path, env: dict | None = None) -> list[tuple[str, st
     return [(name, key) for name, key in pairs]
 
 
+def variant_complete(folder: Path) -> bool:
+    """True when `folder/summary.json` parses and holds `source` (the final write).
+
+    A missing key, a truncated file or a folder without a summary means the variant did
+    not finish: the folder is removed so the variant re-runs from scratch.
+    """
+    folder = Path(folder)
+    try:
+        summary = json.loads((folder / "summary.json").read_text())
+        if isinstance(summary, dict) and "source" in summary:
+            return True
+    except (OSError, ValueError):
+        pass
+    if folder.is_dir():
+        shutil.rmtree(folder)
+    return False
+
+
+def restore_partial(work: Path) -> bool:
+    """Unpack an uploaded `<work>/xsec-colab-results.zip` when `<work>/xsec-colab` is missing.
+
+    This is how a run resumes on a new VM (a preempted VM loses `/content`). Returns True
+    when the folder was restored. Only members under the `xsec-colab/` top folder are read.
+    """
+    target = work / f"{OUT_NAME}-results.zip"
+    if (work / OUT_NAME).exists() or not target.exists():
+        return False
+    with zipfile.ZipFile(target) as archive:
+        members = [m for m in archive.namelist() if m.startswith(f"{OUT_NAME}/") and ".." not in m]
+        archive.extractall(work, members)
+    return True
+
+
 def write_outputs(work: Path, state: GridState, summary_text: str | None = None) -> Path:
     """Write the status files and (re)build `<work>/xsec-colab-results.zip`; return it."""
     out = work / OUT_NAME
@@ -352,8 +427,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     work = Path(args.work)
     out = work / OUT_NAME
+    restore_partial(work)
     out.mkdir(parents=True, exist_ok=True)
-    state = GridState()
+    state = GridState.resume(out / "run-status.json")  # a re-exec continues the same run
     summary_text = ""
     try:
         if args.skip_setup:
@@ -400,7 +476,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             cap_seconds=args.cap_hours * 3600,
             variant_seconds=args.variant_seconds,
             log=lambda m: print(m, flush=True),
-            already_done=lambda i: (out / keys[i] / "summary.json").exists(),
+            elapsed_before=state.elapsed(),
+            already_done=lambda i: variant_complete(out / keys[i]),
             after_each=lambda st: write_outputs(work, st),
             state=state,
         )

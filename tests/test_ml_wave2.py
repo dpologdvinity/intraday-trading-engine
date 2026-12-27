@@ -255,3 +255,25 @@ def test_summarize_recomputes_the_meta_control_gain_at_the_final_count(tmp_path)
     out = wave2_summarize(tmp_path, method="meta", expected=1, ledger=tmp_path / "l.md")
     v = out["variants"][s["variant"]]
     assert v["control_dsr_gain"] <= 0 and not v["passed"] and not v["control_passed_gate"]
+
+
+def test_json_writes_are_atomic(tmp_path, monkeypatch):
+    """A crash between the temp write and the replace leaves the previous good file."""
+    import json
+    import os
+
+    from hft.ml import wave2
+
+    target = tmp_path / "summary.json"
+    wave2.write_json_atomic(target, {"ok": 1})
+
+    def crash(src, dst):
+        raise OSError("preempted")
+
+    monkeypatch.setattr(os, "replace", crash)
+    import pytest
+
+    with pytest.raises(OSError):
+        wave2.write_json_atomic(target, {"ok": 2, "big": list(range(1000))})
+    assert json.loads(target.read_text()) == {"ok": 1}
+    assert [p.name for p in tmp_path.iterdir()] == ["summary.json"]  # temp file removed

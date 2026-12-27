@@ -33,6 +33,7 @@ ACTIVE days (at least one entry), exactly like the harness's `_daily_means` seri
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -96,6 +97,22 @@ def _active(fold: FoldResult) -> np.ndarray:
     return on
 
 
+def write_json_atomic(path: Path, value, **dump) -> None:
+    """Write `value` as JSON to `path` via a temp file in the same folder and `os.replace`.
+
+    A crash (or a preempted VM) before the replace leaves any previous file intact, so a
+    reader never sees a truncated summary or config.
+    """
+    path = Path(path)
+    temp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        temp.write_text(json.dumps(value, **dump))
+        os.replace(temp, path)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
 def write_variant(
     out: Path,
     name: str,
@@ -117,7 +134,7 @@ def write_variant(
     vid = variant_id(config)
     target = Path(out) / vid
     target.mkdir(parents=True, exist_ok=True)
-    (target / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True))
+    write_json_atomic(target / "config.json", config, indent=2, sort_keys=True)
     fold_summary: dict[str, dict] = {}
     for year in sorted(folds):
         fold = folds[year]
@@ -194,7 +211,7 @@ def write_variant(
             and all(f["at_3x"]["mean_bp"] > 0 for f in values)
         ),
     }
-    (target / "summary.json").write_text(json.dumps(summary, indent=2))
+    write_json_atomic(target / "summary.json", summary, indent=2)
     return summary
 
 
@@ -339,7 +356,7 @@ def wave2_summarize(
         "pbo": value,
         "variants": summaries,
     }
-    (out / "summary.json").write_text(json.dumps(result, indent=2))
+    write_json_atomic(out / "summary.json", result, indent=2)
     if record:
         text = ledger.read_text() if ledger.exists() else ""
         for v in names:

@@ -46,8 +46,26 @@ printed. Nothing secret is stored in this repository.
 
 The runner rewrites `/content/xsec-colab-results.zip` after every variant, so a preempted
 or stopped VM still leaves the finished variants collectable: download the zip first.
-On a re-exec it skips every variant whose `summary.json` is already in
-`/content/xsec-colab/`. `run-status.json` records `started_at`, `finished_at`, the variant
+On a re-exec it skips every variant whose `summary.json` in `/content/xsec-colab/`
+parses and holds `source` (the final write; summaries are written atomically). A
+truncated or incomplete one is treated as unfinished: its folder is removed and the
+variant re-runs. The previous `run-status.json` is merged: the original `started_at` is
+kept, `failed` and wall times accumulate, and the 10 h cap counts from the first start.
+
+A preempted VM loses `/content`. To resume on a new VM, download the partial zip first
+(if the old session still answers), then re-upload it before the exec; the runner
+unpacks `/content/xsec-colab-results.zip` into `/content/xsec-colab/` when that folder
+is missing:
+
+```bash
+colab download -s hft-xsec /content/xsec-colab-results.zip tmp/xsec-colab-results.zip
+colab stop -s hft-xsec
+colab --auth=adc new -s hft-xsec --gpu A100          # fallback: --gpu L4
+colab upload -s hft-xsec dist/kaggle/hft-ml-code.zip /content/hft-ml-code.zip
+colab upload -s hft-xsec ~/.kaggle/access_token /content/access_token
+colab upload -s hft-xsec tmp/xsec-colab-results.zip /content/xsec-colab-results.zip
+colab exec -s hft-xsec --timeout 0 -f scripts/xsec_colab.py
+``` `run-status.json` records `started_at`, `finished_at`, the variant
 list, the done list, `not_run`, `failed`, wall times, the package versions and the CUDA
 device name.
 
@@ -62,13 +80,14 @@ Both sources go into one folder, `artifacts/wave2/xsec/`, and are scored togethe
 variant's `config.json` names its `source`: `kaggle` or `colab`):
 
 ```bash
-# Kaggle base grid (4 variants)
+# Kaggle base grid (4 variants; the summary stays partial until the Colab grid joins)
 scripts/collect_kaggle.sh --summarizer hft.ml.xsec_train --expected 12 \
     kaitlynbassford/hft-xsec-search artifacts/wave2/xsec
-# Colab heavy grid (8 variants): copy only the variant folders
+# Colab heavy grid (8 variants): copy only FINISHED variant folders (with summary.json)
 mkdir -p tmp/xsec-colab && unzip -q -o tmp/xsec-colab-results.zip -d tmp/xsec-colab
-find tmp/xsec-colab/xsec-colab -mindepth 1 -maxdepth 1 -type d \
-    -exec cp -r {} artifacts/wave2/xsec/ \;
+for d in tmp/xsec-colab/xsec-colab/*/; do
+  [ -f "$d/summary.json" ] && cp -r "$d" artifacts/wave2/xsec/
+done
 cp tmp/xsec-colab/xsec-colab/run-status.json artifacts/wave2/xsec/colab-run-status.json
 # pooled score of all 12 (summary.json, PBO, table with the source column)
 .venv/bin/python -m hft.ml.xsec_train --out artifacts/wave2/xsec --summarize
