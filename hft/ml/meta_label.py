@@ -222,7 +222,7 @@ def run_meta(
     stop sessions, score entries of the validation year. The summary also gets
     `control_dsr_gain` = DSR(filtered) - DSR(control) at `trials` (default: the grid size;
     pass the ledger count so it matches the ledger), `dsr_trials`, and `passed` also requires
-    with `control_dsr_gain > 0`. A fold with no train, stop or validation entry raises
+    `control_dsr_gain > 0`. A fold with no train, stop or validation entry raises
     `ValueError` unless `allow_empty` (smoke runs), which logs and skips it.
     """
     seed = spec.seed if seed is None else seed
