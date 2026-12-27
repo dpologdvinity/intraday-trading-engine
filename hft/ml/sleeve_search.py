@@ -93,8 +93,17 @@ def universe_half_spreads(symbols: Sequence[str], default_bps: float | None = No
     return np.array([spreads.get(name, default_bps) for name in symbols], float)
 
 
-def load_development(root: Path, symbols: Sequence[str], split: str = "development"):
+def load_development(
+    root: Path,
+    symbols: Sequence[str],
+    split: str = "development",
+    *,
+    default_bps: float | None = None,
+):
     """Bars, the matching feature frame and the half-spreads for `split`, aligned.
+
+    `default_bps` is passed to `universe_half_spreads` for names outside the research
+    universe (the broad universe uses 5 bp); None keeps unknown names a `KeyError`.
 
     Returns `(bars, frame, half_spreads)`. Both readers open only year files through the
     split's last year (development: 2022; holdout: 2024, with earlier years as warmup
@@ -107,7 +116,9 @@ def load_development(root: Path, symbols: Sequence[str], split: str = "developme
     frame = DailyFrame(
         frame.dates[keep], frame.symbols, frame.x[keep], frame.label[keep], frame.valid[keep]
     )
-    return bars, frame, universe_half_spreads(bars.symbols)
+    if default_bps is None:
+        return bars, frame, universe_half_spreads(bars.symbols)
+    return bars, frame, universe_half_spreads(bars.symbols, default_bps)
 
 
 def _spec_fields(spec: SleeveSpec) -> dict:
