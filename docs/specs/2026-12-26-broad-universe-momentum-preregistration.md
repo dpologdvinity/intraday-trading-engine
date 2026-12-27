@@ -59,3 +59,11 @@ current S&P 500 (493 names, `configs/sp500-2026-12-26.txt`)?
 
 $0 (free Alpaca daily data, local CPU). Download about 1000 requests under the rate limit.
 Risk: a negative result on a known weak lever; the honest outcome either way.
+
+## Correction recorded after the run (2026-12-27)
+
+The variant table called `dual_momentum` an "SPY absolute filter". The implemented signal
+(`hft/ideas/signals.py`) filters each name on its own lookback return being positive, not on
+SPY; for the top 10-50 of 493 names that condition almost always holds, so the 12 rows pair up
+as near-duplicates. The parameters, pass rule and trial count were not changed. Results:
+[broad-universe momentum results](../broad-universe-momentum-results.md).
