@@ -195,3 +195,11 @@ def test_notebook_cells_compile():
         compile("".join(cell["source"]), "cell", "exec")
     assert "xsec-results.zip" in text and "1DayRaw" in text and "SPY" in text
     assert '"--grid", "base"' in text
+
+
+def test_listmle_gradients_stay_finite_with_padding():
+    scores = torch.randn(2, 5, requires_grad=True)
+    mask = torch.tensor([[1, 1, 1, 0, 0], [0, 0, 0, 0, 0]], dtype=torch.bool)
+    listmle_loss(scores, torch.randn(2, 5), mask).backward()
+    assert torch.isfinite(scores.grad).all()
+    assert (scores.grad[~mask] == 0).all()
