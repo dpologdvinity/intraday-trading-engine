@@ -137,3 +137,19 @@ def test_a_self_writing_summarizer_keeps_its_summary_json_valid(tmp_path):
     assert done.returncode == 0, done.stderr
     assert json.loads((dest / "summary.json").read_text()) == {"full": True, "variants": {}}
     assert (dest / "summary.stdout").read_text() == "printed text that differs\n"
+
+
+def test_xsec_results_zip_is_collected_with_its_summarizer(tmp_path):
+    dest = tmp_path / "dest"
+    env = {
+        **os.environ,
+        "KAGGLE": str(_fake_kaggle_named(tmp_path, "xsec-results.zip", "xsec-search")),
+        "PYTHON": "echo",
+    }
+    args = ["--summarizer", "hft.ml.xsec_train", "--expected", "4", "user/kernel", str(dest)]
+    done = subprocess.run(
+        ["bash", str(SCRIPT), *args], capture_output=True, text=True, env=env, check=False
+    )
+    assert done.returncode == 0, done.stderr
+    assert (dest / "abc123" / "summary.json").exists()
+    assert f"-m hft.ml.xsec_train --out {dest} --summarize --expected 4" in done.stdout

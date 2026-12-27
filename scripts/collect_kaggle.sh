@@ -8,7 +8,8 @@
 # (the single `*-results.zip`, e.g. `rl-rawfloor-results.zip`, whose single top-level directory holds one folder per
 # configuration) into <dest-dir> (default artifacts/rl-search-rawfloor), then runs
 #   python -m MODULE --out <dest-dir> --summarize [--trials N] [--expected N]
-# (MODULE is --summarizer, default hft.ml.rl_train; the sequence grid uses hft.ml.seq_train)
+# (MODULE is --summarizer, default hft.ml.rl_train; the sequence grid uses hft.ml.seq_train,
+# the wave-2 cross-sectional net hft.ml.xsec_train with its xsec-results.zip)
 # and tees the printed summary to <dest-dir>/summary.json for the default rl_train (which
 # also writes that file itself; the tee keeps the guard live whatever PYTHON runs). Other
 # summarizers write summary.json themselves, so their output goes to <dest-dir>/summary.stdout.
