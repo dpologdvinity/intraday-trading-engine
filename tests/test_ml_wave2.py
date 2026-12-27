@@ -3,6 +3,7 @@
 import json
 
 import numpy as np
+import pytest
 
 from hft.ideas.proposer import parse_ledger
 from hft.ml import sleeve_search, wave2
@@ -85,3 +86,24 @@ def test_load_development_accepts_a_default_half_spread(tmp_path, monkeypatch):
     monkeypatch.setattr(sleeve_search, "daily_frame", lambda root, symbols, **kw: frame)
     _, _, spreads = sleeve_search.load_development(tmp_path, ["AAPL", "ZZZZ"], default_bps=5.0)
     assert spreads[1] == 5.0 and spreads[0] == sleeve_search.universe_half_spreads(["AAPL"])[0]
+
+
+def test_block_ci_is_wider_than_iid_for_an_autocorrelated_difference(tmp_path):
+    rng = np.random.default_rng(5)
+    noise = rng.normal(0, 0.01, 260)
+    diff = np.convolve(noise, np.ones(21), "same") / 21 + 0.0002  # overlapping holds
+    folds = {
+        2019: FoldResult(diff[:130], np.zeros(130), diff[:130], 0.1),
+        2020: FoldResult(diff[130:], np.zeros(130), diff[130:], 0.1),
+    }
+    dates = np.array([f"{2019 + i // 130}-01-01" for i in range(260)])
+    summary = write_variant(tmp_path, "v", {"a": 1}, folds, diff, dates)
+    iid = wave2.report(diff, np.zeros(260), [], confidence=98.75)["daily_difference_ci95"]
+    assert summary["ci_high"] - summary["ci_low"] > iid[1] - iid[0]
+    assert "daily_difference_ci95" not in summary
+
+
+def test_write_variant_rejects_a_daily_series_that_is_not_the_folds(tmp_path):
+    fold = FoldResult(np.ones(30), np.zeros(30), np.ones(30), 0.1)
+    with pytest.raises(ValueError):
+        write_variant(tmp_path, "v", {"a": 1}, {2019: fold}, np.zeros(30), np.array(["x"] * 30))

@@ -24,3 +24,10 @@ def test_rank_normalise_uses_only_the_days_valid_names():
     later = x.copy()
     later[2] *= -1  # another day's values never matter
     assert np.allclose(rank_normalise(later, valid)[:2], out[:2], equal_nan=True)
+
+
+def test_rank_normalise_needs_min_names_finite_values_per_feature():
+    x = np.array([[[1.0, 1.0], [2.0, np.nan], [3.0, np.nan], [4.0, np.nan], [5.0, 2.0]]])
+    out = rank_normalise(x, np.ones((1, 5), bool))
+    assert np.allclose(out[0, :, 0], [0, 0.25, 0.5, 0.75, 1.0])
+    assert np.isnan(out[0, :, 1]).all()  # only 2 finite values: no pseudo-ranks

@@ -5,8 +5,11 @@ Each variant is written in the sleeve layout (`hft.ml.sleeve_train`):
 oos-holding.npy, summary.json}`. `wave2_summarize` scores a method's variants with the
 spec's rules (docs/specs/2026-12-27-research-wave-2-design.md):
 
-- pass: bootstrap 98.75% CI low of the pooled daily difference to holding > 0, every
-  validation year's total at 3x costs > 0, and mean daily difference > 0;
+- pass: moving-block (21-session blocks) bootstrap 98.75% CI low of the pooled daily difference to holding > 0, every
+  validation year's total at 3x costs > 0, and mean daily difference > 0. Requiring EVERY
+  fold positive at 3x is stricter than the listing rule's single pooled 3x net; it follows
+  the sleeve rule convention (`hft.ml.sleeve_search.ledger_row`) so one strong year
+  cannot carry a variant whose other years lose at 3x;
 - candidate: pass, DSR >= 0.9 (trials = ledger trials + the method's variants) and CSCV
   PBO < 0.5 over the complete variant set.
 """
@@ -22,12 +25,14 @@ import numpy as np
 from ..ideas.harness import append_ledger_row, ledger_trials
 from .evaluate import deflated_sharpe, report
 from .rl_train import pbo
+from .rule_tests import block_interval
 from .sleeve_search import LEDGER, oos_matrix
 
 LEVEL = 98.75
 DSR_GATE = 0.9
 PBO_LIMIT = 0.5
 PBO_BLOCKS = 16
+BLOCK = 21  # hold-21 daily series overlap, so resample 21-session blocks
 BROAD_MARKER = " [broad:sp500-2026-12-26]"
 
 
@@ -80,7 +85,8 @@ def write_variant(
         }
     holding = np.concatenate([np.asarray(folds[y].holding, float) for y in sorted(folds)])
     daily = np.asarray(daily, float)
-    if holding.shape != daily.shape:
+    joined = np.concatenate([np.asarray(folds[y].daily, float) for y in sorted(folds)])
+    if joined.shape != daily.shape or not np.allclose(daily, joined, equal_nan=True):
         raise ValueError("pooled daily series must be the folds' days in year order")
     np.save(target / "oos-daily.npy", daily)
     np.save(target / "oos-dates.npy", np.asarray(dates).astype("U10"))
@@ -89,7 +95,9 @@ def write_variant(
     pooled = report(daily, holding, trades, confidence=LEVEL)
     values = list(fold_summary.values())
     mean_diff = float(np.mean([f["daily_difference"] for f in values])) if values else 0.0
-    ci_low = float(pooled["daily_difference_ci95"][0])
+    ci_low, ci_high = block_interval(
+        daily - holding, np.random.default_rng(0), block=BLOCK, level=LEVEL
+    )
     summary = {
         "variant": vid,
         "name": name,
@@ -99,7 +107,7 @@ def write_variant(
         "days": len(daily),
         "trades": int(sum(f["trades"] for f in values)),
         "ci_low": ci_low,
-        "ci_high": float(pooled["daily_difference_ci95"][1]),
+        "ci_high": ci_high,
         "per_trade": pooled["per_trade"],
         "hit_rate": pooled["hit_rate"],
         "passed": bool(
