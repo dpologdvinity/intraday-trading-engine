@@ -5,11 +5,19 @@ Each variant is written in the sleeve layout (`hft.ml.sleeve_train`):
 oos-holding.npy, summary.json}`. `wave2_summarize` scores a method's variants with the
 spec's rules (docs/specs/2026-12-27-research-wave-2-design.md):
 
-- pass: moving-block (21-session blocks) bootstrap 98.75% CI low of the pooled daily difference to holding > 0, every
-  validation year's total at 3x costs > 0, and mean daily difference > 0. Requiring EVERY
-  fold positive at 3x is stricter than the listing rule's single pooled 3x net; it follows
-  the sleeve rule convention (`hft.ml.sleeve_search.ledger_row`) so one strong year
-  cannot carry a variant whose other years lose at 3x;
+Series convention (matches `hft.ideas.harness.run_idea`, which computed every ledger row so
+far): a fold's `daily` value on day d is the mean net return of the cohort entered on d,
+held `hold` sessions (21 for methods A, B, D; 1 for C, whose series is a true daily
+return). Nothing is compounded day by day. The fold Sharpe is
+`mean / std(ddof=1) * sqrt(252 / hold)` of the cohort net series; the 3x check is the mean
+of the fold's cohort series at 3x costs, in bp per trade; the DSR uses the pooled cohort
+days.
+
+- pass: moving-block bootstrap (blocks of `max(3, hold)` days) 98.75% CI low of the pooled
+  difference to holding > 0, every validation year's 3x mean > 0, and mean difference
+  > 0. Requiring EVERY fold positive at 3x is stricter than the listing rule's single
+  pooled 3x net; it follows the sleeve rule convention (`hft.ml.sleeve_search.ledger_row`)
+  so one strong year cannot carry a variant whose other years lose at 3x;
 - candidate: pass, DSR >= 0.9 (trials = ledger trials + the method's variants) and CSCV
   PBO < 0.5 over the complete variant set.
 """
@@ -23,7 +31,7 @@ from pathlib import Path
 import numpy as np
 
 from ..ideas.harness import append_ledger_row, ledger_trials
-from .evaluate import deflated_sharpe, report
+from .evaluate import TRADING_DAYS, deflated_sharpe
 from .rl_train import pbo
 from .rule_tests import block_interval
 from .sleeve_search import LEDGER, oos_matrix
@@ -32,19 +40,30 @@ LEVEL = 98.75
 DSR_GATE = 0.9
 PBO_LIMIT = 0.5
 PBO_BLOCKS = 16
-BLOCK = 21  # hold-21 daily series overlap, so resample 21-session blocks
+HOLD = 21
 BROAD_MARKER = " [broad:sp500-2026-12-26]"
 
 
 @dataclass
 class FoldResult:
-    """One validation year: daily strategy and holding series, trade returns, 3x total."""
+    """One validation year: cohort net and holding series, trade returns, cohort net at 3x.
+
+    `daily`, `holding` and `net_3x` share the fold's days; `trades` are per-trade nets.
+    """
 
     daily: np.ndarray
     holding: np.ndarray
     trades: np.ndarray
-    at_3x_total: float
+    net_3x: np.ndarray
     extra: dict = field(default_factory=dict)
+
+
+def cohort_sharpe(series: np.ndarray, hold: int = HOLD) -> float:
+    """Sharpe of a cohort series annualised by holds per year, as the idea harness does."""
+    series = np.asarray(series, float)
+    if len(series) < 2 or not series.std(ddof=1) > 0:
+        return 0.0
+    return float(series.mean() / series.std(ddof=1) * np.sqrt(TRADING_DAYS / hold))
 
 
 def variant_id(config: dict) -> str:
@@ -60,8 +79,13 @@ def write_variant(
     folds: dict[int, FoldResult],
     daily: np.ndarray,
     dates: np.ndarray,
+    *,
+    hold: int = HOLD,
 ) -> dict:
     """Write one variant's artifacts under `out/<variant_id>/` and return its summary.
+
+    `hold` is the sessions each value spans (21 for cohort series, 1 for daily returns);
+    it sets the Sharpe annualisation and the bootstrap block `max(3, hold)`.
 
     `daily`/`dates` are the pooled out-of-sample series (the folds' days in order); the
     pooled holding is the folds' holding series concatenated in year order.
@@ -73,16 +97,26 @@ def write_variant(
     fold_summary: dict[str, dict] = {}
     for year in sorted(folds):
         fold = folds[year]
-        metrics = report(fold.daily, fold.holding, fold.trades)
-        metrics["at_3x"] = {"total": float(fold.at_3x_total)}
-        metrics.update(fold.extra)
-        (target / f"fold-{year}-metrics.json").write_text(json.dumps(metrics, indent=2))
-        fold_summary[str(year)] = {
-            "daily_difference": metrics["daily_difference"],
-            "sharpe": metrics["strategy"].get("sharpe", 0.0),
-            "trades": metrics["trades"],
-            "at_3x": {"total": float(fold.at_3x_total)},
+        daily_f = np.asarray(fold.daily, float)
+        net3 = np.asarray(fold.net_3x, float)
+        trades_f = np.asarray(fold.trades, float)
+        at_3x = {
+            "mean_bp": float(net3.mean() * 1e4) if len(net3) else float("nan"),
+            "trades": len(trades_f),
         }
+        fold_out = {
+            "daily_difference": float(np.mean(daily_f - fold.holding)) if len(daily_f) else 0.0,
+            "sharpe": cohort_sharpe(daily_f, hold),
+            "net_bp": float(daily_f.mean() * 1e4) if len(daily_f) else 0.0,
+            "trades": len(trades_f),
+            "per_trade": float(trades_f.mean()) if len(trades_f) else 0.0,
+            "hit_rate": float((trades_f > 0).mean()) if len(trades_f) else 0.0,
+            "days": len(daily_f),
+            "at_3x": at_3x,
+        }
+        metrics = {**fold_out, "hold": hold, **fold.extra}
+        (target / f"fold-{year}-metrics.json").write_text(json.dumps(metrics, indent=2))
+        fold_summary[str(year)] = fold_out
     holding = np.concatenate([np.asarray(folds[y].holding, float) for y in sorted(folds)])
     daily = np.asarray(daily, float)
     joined = np.concatenate([np.asarray(folds[y].daily, float) for y in sorted(folds)])
@@ -92,11 +126,10 @@ def write_variant(
     np.save(target / "oos-dates.npy", np.asarray(dates).astype("U10"))
     np.save(target / "oos-holding.npy", holding)
     trades = np.concatenate([np.asarray(folds[y].trades, float) for y in sorted(folds)] or [[]])
-    pooled = report(daily, holding, trades, confidence=LEVEL)
     values = list(fold_summary.values())
     mean_diff = float(np.mean([f["daily_difference"] for f in values])) if values else 0.0
     ci_low, ci_high = block_interval(
-        daily - holding, np.random.default_rng(0), block=BLOCK, level=LEVEL
+        daily - holding, np.random.default_rng(0), block=max(3, hold), level=LEVEL
     )
     summary = {
         "variant": vid,
@@ -108,10 +141,17 @@ def write_variant(
         "trades": int(sum(f["trades"] for f in values)),
         "ci_low": ci_low,
         "ci_high": ci_high,
-        "per_trade": pooled["per_trade"],
-        "hit_rate": pooled["hit_rate"],
+        "hold": hold,
+        "net_bp": float(daily.mean() * 1e4) if len(daily) else 0.0,
+        "excess_bp": mean_diff * 1e4,
+        "net_bp_3x": float(np.mean([f["at_3x"]["mean_bp"] for f in values])) if values else 0.0,
+        "per_trade": float(trades.mean()) if len(trades) else 0.0,
+        "hit_rate": float((trades > 0).mean()) if len(trades) else 0.0,
         "passed": bool(
-            values and ci_low > 0 and mean_diff > 0 and all(f["at_3x"]["total"] > 0 for f in values)
+            values
+            and ci_low > 0
+            and mean_diff > 0
+            and all(f["at_3x"]["mean_bp"] > 0 for f in values)
         ),
     }
     (target / "summary.json").write_text(json.dumps(summary, indent=2))
@@ -142,11 +182,11 @@ def ledger_row(method: str, summary: dict, config: dict, trials: int, day: date)
 
     The signal cell is always `sleeve` (so `hft.ideas.proposer.parse_ledger` accepts it;
     `meta`/`rank` are not idea-harness signals) and the idea cell starts with the method.
-    `net bp` is the trade-weighted per-trade net; the CI cell is the pooled 98.75% bound
-    on the daily difference to holding; `3x net bp` is the mean fold total at 3x (%/yr).
+    Units match the idea harness rule rows: `net bp` is the mean cohort net (bp/trade);
+    the CI cell is the pooled 98.75% block-bootstrap bound on the difference to holding;
+    `3x net bp` is the mean of the folds' 3x cohort means (bp/trade); `excess bp` is the
+    mean difference to holding (bp/trade); hold is the variant's `hold`.
     """
-    folds = list(summary["folds"].values())
-    at_3x = float(np.mean([f["at_3x"]["total"] for f in folds])) * 100.0 if folds else 0.0
     broad = BROAD_MARKER if config.get("universe") == "broad" else ""
     params = ", ".join(f"{k}={config[k]}" for k in sorted(config)) or "-"
     cells = [
@@ -154,13 +194,13 @@ def ledger_row(method: str, summary: dict, config: dict, trials: int, day: date)
         f"{method} {summary['variant']} {summary['name']}{broad}",
         "sleeve",
         params,
-        21,
+        summary.get("hold", HOLD),
         summary["trades"],
-        f"{summary.get('per_trade', 0.0) * 1e4:+.1f} bp/trade",
-        f"{LEVEL:g}%/day: {summary['ci_low'] * 1e4:+.1f} .. {summary['ci_high'] * 1e4:+.1f} bp",
+        f"{summary['net_bp']:+.1f} bp/trade",
+        f"{LEVEL:g}%: {summary['ci_low'] * 1e4:+.1f} .. {summary['ci_high'] * 1e4:+.1f} bp",
         f"{summary.get('hit_rate', 0.0):.2f}",
-        f"{at_3x:+.1f}%/yr",
-        f"{summary['mean_daily_difference'] * 1e4:+.1f} bp/day",
+        f"{summary['net_bp_3x']:+.1f} bp/trade",
+        f"{summary['excess_bp']:+.1f} bp/trade",
         f"{summary['mean_sharpe']:.2f}",
         f"{summary['deflated_sharpe']:.2f} ({trials} trials)",
         "pass (wave-2 rule)" if summary["passed"] else "fail (wave-2 rule)",

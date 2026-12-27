@@ -128,8 +128,12 @@ def volmom_variant(
             daily=series[rows],
             holding=np.asarray(result.holding_daily)[rows],
             trades=monthly,
-            at_3x_total=float(np.prod(1 + stress.sleeve_daily[sleeve.name][rows]) - 1),
-            extra={"scale_mean": float(np.mean(decisions)) if decisions else 1.0},
+            net_3x=np.asarray(stress.sleeve_daily[sleeve.name])[rows],
+            extra={
+                "scale_mean": float(np.mean(decisions)) if decisions else 1.0,
+                # Information only: the compounded 3x total of the year's true daily returns.
+                "total_3x": float(np.prod(1 + stress.sleeve_daily[sleeve.name][rows]) - 1),
+            },
         )
     if not folds:
         raise ValueError("no validation-year rows (2019-2022) after the first fill")
@@ -143,7 +147,7 @@ def volmom_variant(
         "hold": 21,
         "universe": "ml",
     }
-    return write_variant(out_root, name, config, folds, series[keep], dates[keep])
+    return write_variant(out_root, name, config, folds, series[keep], dates[keep], hold=1)
 
 
 def write_series(folder: Path, dates: np.ndarray, daily: np.ndarray, top: int = TOP) -> None:

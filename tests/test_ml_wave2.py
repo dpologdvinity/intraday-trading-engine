@@ -7,6 +7,7 @@ import pytest
 
 from hft.ideas.proposer import parse_ledger
 from hft.ml import sleeve_search, wave2
+from hft.ml.evaluate import report
 from hft.ml.wave2 import FoldResult, variant_id, wave2_summarize, write_variant
 
 
@@ -18,7 +19,7 @@ def _write(out, name, config, edge, seed):
         hold = rng.normal(0.0005, 0.01, days)
         series = hold + edge + rng.normal(0, 0.002, days)
         trades = series + 0.0001
-        folds[year] = FoldResult(series, hold, trades, 0.05 if edge > 0 else -0.05)
+        folds[year] = FoldResult(series, hold, trades, series - (0.0 if edge > 0 else 0.01))
         daily.append(series)
         dates += [f"{year}-{1 + i // 28:02d}-{1 + i % 28:02d}" for i in range(days)]
     return write_variant(out, name, config, folds, np.concatenate(daily), np.array(dates))
@@ -93,17 +94,34 @@ def test_block_ci_is_wider_than_iid_for_an_autocorrelated_difference(tmp_path):
     noise = rng.normal(0, 0.01, 260)
     diff = np.convolve(noise, np.ones(21), "same") / 21 + 0.0002  # overlapping holds
     folds = {
-        2019: FoldResult(diff[:130], np.zeros(130), diff[:130], 0.1),
-        2020: FoldResult(diff[130:], np.zeros(130), diff[130:], 0.1),
+        2019: FoldResult(diff[:130], np.zeros(130), diff[:130], diff[:130]),
+        2020: FoldResult(diff[130:], np.zeros(130), diff[130:], diff[130:]),
     }
     dates = np.array([f"{2019 + i // 130}-01-01" for i in range(260)])
     summary = write_variant(tmp_path, "v", {"a": 1}, folds, diff, dates)
-    iid = wave2.report(diff, np.zeros(260), [], confidence=98.75)["daily_difference_ci95"]
+    iid = report(diff, np.zeros(260), [], confidence=98.75)["daily_difference_ci95"]
     assert summary["ci_high"] - summary["ci_low"] > iid[1] - iid[0]
     assert "daily_difference_ci95" not in summary
 
 
 def test_write_variant_rejects_a_daily_series_that_is_not_the_folds(tmp_path):
-    fold = FoldResult(np.ones(30), np.zeros(30), np.ones(30), 0.1)
+    fold = FoldResult(np.ones(30), np.zeros(30), np.ones(30), np.ones(30))
     with pytest.raises(ValueError):
         write_variant(tmp_path, "v", {"a": 1}, {2019: fold}, np.zeros(30), np.array(["x"] * 30))
+
+
+def test_cohort_series_is_scored_per_hold_never_compounded(tmp_path):
+    rng = np.random.default_rng(9)
+    series = 0.01 + rng.normal(0, 0.02, 100)
+    series = (series - series.mean()) / series.std(ddof=1) * 0.02 + 0.01  # mean 1%, std 2%
+    fold = FoldResult(series, np.zeros(100), series, series - 0.004)
+    dates = np.array([f"2019-01-{i:03d}" for i in range(100)])
+    summary = write_variant(tmp_path, "v", {"a": 2}, {2019: fold}, series, dates)
+    expected = 0.01 / 0.02 * np.sqrt(252 / 21)
+    assert summary["folds"]["2019"]["sharpe"] == pytest.approx(expected)
+    assert summary["mean_sharpe"] == pytest.approx(expected) and summary["days"] == 100
+    at_3x = summary["folds"]["2019"]["at_3x"]
+    assert at_3x["mean_bp"] == pytest.approx(60.0) and "total" not in at_3x
+    assert summary["net_bp"] == pytest.approx(100.0) and summary["net_bp_3x"] == pytest.approx(60.0)
+    daily = write_variant(tmp_path, "d", {"a": 3}, {2019: fold}, series, dates, hold=1)
+    assert daily["mean_sharpe"] == pytest.approx(0.5 * np.sqrt(252))

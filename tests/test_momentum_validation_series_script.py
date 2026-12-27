@@ -110,7 +110,7 @@ def test_vol_targets_write_wave2_layout_with_control(monkeypatch, tmp_path):
         "volmom-t15",
     ]
     fold = json.loads(next(root.glob("*/fold-2019-metrics.json")).read_text())
-    assert "scale_mean" in fold and fold["at_3x"]["total"] is not None
+    assert "scale_mean" in fold and fold["at_3x"]["mean_bp"] is not None and "total_3x" in fold
 
 
 def test_main_without_vol_target_keeps_default_and_with_it_writes_wave2(monkeypatch, tmp_path):

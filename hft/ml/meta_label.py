@@ -36,10 +36,10 @@ import numpy as np
 
 from ..ideas.harness import Bars
 from ..ideas.signals import _lookback_return, momentum
-from .evaluate import deflated_sharpe, report
+from .evaluate import deflated_sharpe
 from .features import DailyFrame
 from .hold21 import Hold21, cohort_series, fold_rows, hold21_matrices, holding_series
-from .wave2 import FoldResult, variant_id, wave2_summarize, write_variant
+from .wave2 import FoldResult, cohort_sharpe, variant_id, wave2_summarize, write_variant
 from .xsec_features import rank_normalise
 
 PRIMARY = {"lookback": 126, "skip": 21, "top": 10}
@@ -256,16 +256,14 @@ def run_meta(
         control = cohort_series(h1.net, entries)[valid]
         holding = hold[valid]
         controls.append(control)
-        ctrl = report(control, holding, h1.net[entries], resamples=1)
         extra = {
-            "control_sharpe": ctrl["strategy"].get("sharpe", 0.0),
-            "control_daily_difference": ctrl["daily_difference"],
+            "control_sharpe": cohort_sharpe(control),
+            "control_daily_difference": float(np.mean(control - holding)) if len(control) else 0.0,
             "taken": int(take.sum()),
             "entries": len(take),
             "auc": rank_auc(y[sel[2]], p),
         }
-        total3 = report(daily3, holding, h3.net[mask], resamples=1)["strategy"]["total"]
-        folds[year] = FoldResult(daily, holding, h1.net[mask], float(total3), extra)
+        folds[year] = FoldResult(daily, holding, h1.net[mask], daily3, extra)
     dates = np.concatenate(
         [np.asarray(bars.dates)[fold_rows(bars.dates, y)[2]] for y in folds]
         or [np.array([], "U10")]

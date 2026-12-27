@@ -36,7 +36,7 @@ from typing import Literal
 import numpy as np
 
 from ..ideas.harness import Bars
-from .evaluate import deflated_sharpe, report
+from .evaluate import deflated_sharpe
 from .features import DAILY_FEATURES, DailyFrame
 from .hold21 import cohort_series, fold_rows, hold21_matrices, holding_series
 from .meta_label import _frame_rows
@@ -290,7 +290,6 @@ def run_rank(
         daily = cohort_series(h1.net, picks)[valid]
         daily3 = cohort_series(h3.net, picks)[valid]
         taken = picks & np.isfinite(h1.net)
-        total3 = report(daily3, hold[valid], h3.net[taken], resamples=1)["strategy"]["total"]
         extra = {
             "ndcg10": ndcg,
             "rows_train": len(tr[1]),
@@ -300,7 +299,7 @@ def run_rank(
             "days_picked": int(picks[valid].any(axis=1).sum()),
             "days_valid": len(valid),
         }
-        folds[year] = FoldResult(daily, hold[valid], h1.net[taken], float(total3), extra)
+        folds[year] = FoldResult(daily, hold[valid], h1.net[taken], daily3, extra)
     dates = np.concatenate(
         [np.asarray(bars.dates)[fold_rows(bars.dates, y)[2]] for y in folds]
         or [np.array([], "U10")]

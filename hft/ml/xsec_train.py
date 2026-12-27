@@ -49,7 +49,7 @@ import torch
 from torch import nn
 
 from ..ideas.harness import Bars
-from .evaluate import deflated_sharpe, report
+from .evaluate import deflated_sharpe
 from .features import DailyFrame
 from .hold21 import cohort_series, fold_rows, hold21_matrices, holding_series
 from .meta_label import _frame_rows
@@ -493,8 +493,6 @@ def run_variant(
         daily3 = cohort_series(net3, picks)[valid]
         holding = hold[valid]
         trades = data.net[picks & np.isfinite(data.net)]
-        trades3 = net3[picks & np.isfinite(net3)]
-        total3 = report(daily3, holding, trades3, resamples=1)["strategy"]["total"]
         extra = {
             "ndcg10": ndcg_at(scores, data.net[valid]),
             "days_picked": int(picks[valid].any(axis=1).sum()),
@@ -502,7 +500,7 @@ def run_variant(
             "wall_seconds": round(time.time() - t0, 2),
             "epochs_run": epochs,
         }
-        folds[year] = FoldResult(daily, holding, trades, float(total3), extra)
+        folds[year] = FoldResult(daily, holding, trades, daily3, extra)
         used.append(valid)
         log(f"{spec.name}: fold {year} epochs={epochs} picks={extra['picks']}")
     dates = np.concatenate([data.dates[v] for v in used] or [np.array([], "U10")])
