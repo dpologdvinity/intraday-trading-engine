@@ -125,6 +125,10 @@ third family first and then a spec within the family, and adds `--families`. The
 cycle's 36 rows were produced under the earlier policy: seeds ranked by lower interval end
 and a random third uniform over all specs.
 
+## Broad-universe follow-up
+
+The pre-registered S&P 500 momentum variants also fail the 0.9 DSR gate (best 0.64, PBO 0.234): see [broad-universe momentum results](broad-universe-momentum-results.md).
+
 ## Limitations
 
 - **Absolute pass rule.** In a rising development sample most long-only 21-session ideas

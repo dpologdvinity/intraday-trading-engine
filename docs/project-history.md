@@ -402,3 +402,18 @@ variants are flat). Factor fallbacks 0; skipped entries 0 to 5 per variant. **De
 rule; nothing frozen; no seed re-run; holdout and test years unopened. The intraday sequence branch
 is closed under these costs unless a new idea is pre-registered. Details:
 docs/minute-sequence-results.md.
+
+## 2026-12-27: broad-universe momentum (S&P 500, 493 names)
+
+**Idea.** The 68-name momentum lead is limited by a small cross-section; test the same family on
+today's S&P 500 constituents. **Method.** Pre-registered 2026-12-26
+(docs/specs/2026-12-26-broad-universe-momentum-preregistration.md): momentum and dual_momentum,
+lookback 126/252, skip 21, top 10/25/50, hold 21, development years only, 5 bp default
+half-spread; 12 ledger rows; CSCV PBO over the 12 variants with `scripts/idea_pbo.py` (the harness
+result now carries `daily_net`). **Result.** All 12 pass the ledger rule with positive excess over
+holding; best `momentum 126/21 top 10`: +339.9 bp/trade, excess +198.4 bp, Sharpe 1.30, DSR 0.64 at
+301 trials. DSR falls with top-N (0.50, 0.39) and with lookback 252 (0.25 to 0.28). PBO 0.234.
+`dual_momentum` equals `momentum` (its filter is per-name, not SPY, and almost never binds).
+The 68-name spec had DSR 0.67, so breadth did not raise the deflated Sharpe. **Decision.** Fails
+the allocator gate (DSR < 0.9); the "more breadth" lever is closed; the 68-name sleeve stays in
+probation; nothing frozen; holdout not spent. Details: docs/broad-universe-momentum-results.md.
