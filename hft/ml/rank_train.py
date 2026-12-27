@@ -16,6 +16,11 @@ hold 21). The label never decides eligibility. Folds come from `hft.ml.hold21.fo
     python -m hft.ml.rank_train --root data/ml --universe ml --out artifacts/wave2/rank
     python -m hft.ml.rank_train --out artifacts/wave2/rank --summarize --expected 8
 
+Disclosures: `cohort_series` drops a picked name whose hold-21 net is NaN (a missing exit
+open), which is mildly optimistic if missing exits go with losses. Eligibility needs all 22
+features finite, which can idle early days on the 68-name universe; fold extras report
+`days_valid`, `days_picked`, `picks`, `rows_scored` and `rows_eligible`.
+
 Notes: training and stop days with fewer than `MIN_GROUP` labelled rows are dropped for
 both objectives (so the twin sees identical rows). The stop set is not embargoed from the
 training sessions; overlapping labels there only affect the number of boosting rounds.
@@ -45,8 +50,29 @@ DECILES = 10
 NDCG_AT = 10
 SHORT_HISTORY = DAILY_FEATURES.index("short_history")
 SMOKE_SYMBOLS = 12
-# Spec model: 31 leaves, min 200 rows per leaf, lr 0.03 (the helpers' defaults).
-TREE_PARAMS: dict = {}
+# Spec model, shared by BOTH objectives so the L2 twin differs only in objective/metric
+# (the regularisation matches `hft.ml.models.train_lightgbm`). The seed is added per fit.
+TREE_PARAMS: dict = {
+    "learning_rate": 0.03,
+    "num_leaves": 31,
+    "min_data_in_leaf": 200,
+    "feature_fraction": 0.8,
+    "bagging_fraction": 0.8,
+    "bagging_freq": 1,
+    "lambda_l2": 1.0,
+    "deterministic": True,
+    "force_row_wise": True,
+    "verbosity": -1,
+}
+OBJECTIVE_PARAMS: dict[str, dict] = {
+    "lambdarank": {
+        "objective": "lambdarank",
+        "metric": "ndcg",
+        "eval_at": [10],
+        "label_gain": list(range(10)),
+    },
+    "l2": {"objective": "regression", "metric": "l2"},
+}
 
 Objective = Literal["lambdarank", "l2"]
 
@@ -163,33 +189,22 @@ def fit_predict(
     threads: int,
 ) -> np.ndarray:
     """Fit `objective` on `tr`, stop early on `st`, return scores for `xv`."""
-    from .models import train_lightgbm, train_ranker
+    from .models import train_ranker
 
-    if objective == "lambdarank":
-        params = {
-            "objective": "lambdarank",
-            "metric": "ndcg",
-            "eval_at": [NDCG_AT],
-            "label_gain": list(range(DECILES)),
-            **TREE_PARAMS,
-        }
-        model = train_ranker(
-            tr[0],
-            tr[1],
-            tr[2],
-            st[0],
-            st[1],
-            st[2],
-            seed=seed,
-            threads=threads,
-            params=params,
-            rounds=rounds,
-        )
-    else:
-        params = {"objective": "regression", "metric": "l2", **TREE_PARAMS}
-        model = train_lightgbm(
-            tr[0], tr[1], st[0], st[1], seed=seed, threads=threads, params=params, rounds=rounds
-        )
+    params = {**TREE_PARAMS, "seed": seed, **OBJECTIVE_PARAMS[objective]}
+    grouped = objective == "lambdarank"
+    model = train_ranker(
+        tr[0],
+        tr[1],
+        tr[2] if grouped else None,
+        st[0],
+        st[1],
+        st[2] if grouped else None,
+        seed=seed,
+        threads=threads,
+        params=params,
+        rounds=rounds,
+    )
     return np.asarray(model.predict(xv, num_iteration=model.best_iteration), float)
 
 
@@ -225,7 +240,7 @@ def run_rank(
     *,
     out: Path,
     seed: int | None = None,
-    trials: int | None = None,
+    trials: int,
     years: Sequence[int] = YEARS,
     rounds: int = ROUNDS,
     threads: int = 4,
@@ -234,7 +249,8 @@ def run_rank(
 ) -> dict:
     """Walk-forward ranking for `spec`; write the sleeve layout; return the summary.
 
-    The summary also records `dsr` at `dsr_trials` (default: the grid size). A fold with
+    The summary also records `dsr` at `dsr_trials` = `trials` (required; the CLI passes the
+    ledger count plus the grid size). A fold with
     no train, stop or validation group raises `ValueError` unless `allow_empty` (smoke).
     """
     seed = spec.seed if seed is None else seed
@@ -278,7 +294,10 @@ def run_rank(
         extra = {
             "ndcg10": ndcg,
             "rows_train": len(tr[1]),
-            "rows_valid": int(vd.size),
+            "rows_scored": int(vd.size),
+            "rows_eligible": int(eligible[valid].sum()),
+            "picks": int(picks[valid].sum()),
+            "days_picked": int(picks[valid].any(axis=1).sum()),
             "days_valid": len(valid),
         }
         folds[year] = FoldResult(daily, hold[valid], h1.net[taken], float(total3), extra)
@@ -288,7 +307,7 @@ def run_rank(
     )
     daily = np.concatenate([folds[y].daily for y in folds] or [np.array([])])
     summary = write_variant(Path(out), spec.name, spec.config(), folds, daily, dates)
-    count = len(GRID) if trials is None else trials
+    count = int(trials)
     summary["dsr"] = deflated_sharpe(summary["mean_sharpe"], count, summary["days"])
     summary["dsr_trials"] = count
     (Path(out) / summary["variant"] / "summary.json").write_text(json.dumps(summary, indent=2))

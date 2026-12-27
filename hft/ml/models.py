@@ -129,7 +129,8 @@ def train_ranker(
     """Grouped trees (e.g. `lambdarank`) with early stopping on a grouped stop set.
 
     `group`/`group_stop` are row counts of consecutive query groups (one per day), as
-    `lightgbm.Dataset(group=...)` expects; otherwise the settings match `train_lightgbm`.
+    `lightgbm.Dataset(group=...)` expects; pass None for ungrouped objectives (e.g. an L2
+    twin), so a ranker and its twin can share one code path and one settings dict.
     """
     settings = {
         "objective": "lambdarank",
@@ -144,9 +145,12 @@ def train_ranker(
         "verbosity": -1,
         **(params or {}),
     }
-    train = lgb.Dataset(np.asarray(x), np.asarray(y), group=list(group))
+    train = lgb.Dataset(np.asarray(x), np.asarray(y), group=None if group is None else list(group))
     stop = lgb.Dataset(
-        np.asarray(x_stop), np.asarray(y_stop), group=list(group_stop), reference=train
+        np.asarray(x_stop),
+        np.asarray(y_stop),
+        group=None if group_stop is None else list(group_stop),
+        reference=train,
     )
     return lgb.train(
         settings,

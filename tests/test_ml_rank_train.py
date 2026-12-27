@@ -44,7 +44,11 @@ def _data(days: int = 1300, seed: int = 0):
 
 @pytest.fixture(autouse=True)
 def tiny_trees(monkeypatch):
-    monkeypatch.setattr(rank_train, "TREE_PARAMS", {"min_data_in_leaf": 5, "num_leaves": 4})
+    monkeypatch.setattr(
+        rank_train,
+        "TREE_PARAMS",
+        {**rank_train.TREE_PARAMS, "min_data_in_leaf": 5, "num_leaves": 4},
+    )
 
 
 def test_grid_order_and_names():
@@ -134,6 +138,7 @@ def test_l2_twin_uses_the_same_features_and_folds(tmp_path, monkeypatch):
             out=tmp_path,
             years=(2019,),
             rounds=10,
+            trials=8,
         )
     assert seen[0][0] == "lambdarank" and seen[1][0] == "l2"
     assert seen[0][1:] == seen[1][1:]
@@ -142,7 +147,7 @@ def test_l2_twin_uses_the_same_features_and_folds(tmp_path, monkeypatch):
 def test_run_rank_writes_sleeve_layout(tmp_path):
     bars, frame, spreads = _data()
     spec = RankSpec("ml", "lambdarank", 10)
-    s = run_rank(spec, bars, frame, spreads, out=tmp_path, years=(2019, 2020), rounds=20)
+    s = run_rank(spec, bars, frame, spreads, out=tmp_path, years=(2019, 2020), rounds=20, trials=8)
     target = tmp_path / s["variant"]
     for name in (
         "config.json",
@@ -157,7 +162,7 @@ def test_run_rank_writes_sleeve_layout(tmp_path):
     config = json.loads((target / "config.json").read_text())
     assert config["method"] == "rank" and config["objective"] == "lambdarank"
     m = json.loads((target / "fold-2019-metrics.json").read_text())
-    assert {"ndcg10", "rows_train", "rows_valid", "days_valid"} <= set(m)
+    assert {"ndcg10", "rows_train", "rows_scored", "rows_eligible", "picks", "days_valid"} <= set(m)
     assert 0.0 <= m["ndcg10"] <= 1.0
     assert len(np.load(target / "oos-dates.npy")) == len(np.load(target / "oos-daily.npy"))
 
@@ -168,3 +173,29 @@ def test_label_is_hold21_net():
     x = np.zeros((60, NAMES, 1))
     _, y, _, _ = build_day_groups(x, h.net, h.valid, np.arange(60), relevance=False)
     assert np.allclose(y, h.net[h.valid] * 1e4)
+
+
+def test_both_objectives_share_the_tree_settings(monkeypatch):
+    from hft.ml import models
+
+    seen = []
+    real = models.train_ranker
+
+    def spy(*args, params, **kw):
+        seen.append(params)
+        return real(*args, params=params, **kw)
+
+    monkeypatch.setattr(models, "train_ranker", spy)
+    rng = np.random.default_rng(3)
+    x = rng.normal(size=(60, 12, 2))
+    net = rng.normal(size=(60, 12))
+    valid = np.ones((60, 12), bool)
+    for objective in ("lambdarank", "l2"):
+        rel = objective == "lambdarank"
+        tr = build_day_groups(x, net, valid, np.arange(40), relevance=rel)
+        st = build_day_groups(x, net, valid, np.arange(40, 50), relevance=rel)
+        fit_predict(objective, tr, st, x[50:].reshape(-1, 2), seed=0, rounds=5, threads=1)
+    drop = {"objective", "metric", "eval_at", "label_gain"}
+    a, b = ({k: v for k, v in p.items() if k not in drop} for p in seen)
+    assert a == b and a["feature_fraction"] == 0.8 and a["lambda_l2"] == 1.0
+    assert seen[0]["objective"] == "lambdarank" and seen[1]["objective"] == "regression"
