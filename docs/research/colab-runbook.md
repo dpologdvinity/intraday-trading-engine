@@ -3,9 +3,11 @@
 The Colab grid of `hft.ml.xsec_train` (`--grid colab`: the four base variants with width
 128, up to 24 epochs, seeds 1 and 2, 8 runs) runs on a Colab Pro VM driven from this
 machine with the official `colab` CLI. The VM executes `scripts/xsec_colab.py`, which
-installs the pinned packages, downloads the private Kaggle data dataset, runs the grid
-under a 10 h cap and always writes `/content/xsec-colab-results.zip`. Spec:
-`docs/specs/2026-12-27-research-wave-2-design.md`, section D.
+installs only missing packages, downloads the private Kaggle data dataset, runs the grid
+under a 10 h cap and rewrites `/content/xsec-colab-results.zip` after every variant. Spec:
+`docs/specs/2026-12-27-research-wave-2-design.md`, section D (see its 2026-12-27
+correction: the agent runs this through the `colab` CLI, results land in
+`artifacts/wave2/xsec/`, and no `hft-colab-results` Kaggle dataset is used).
 
 ## Before the session
 
@@ -35,23 +37,47 @@ variant can train silently for longer than that. Options go through environment
 variables, because `exec` runs the file inside the kernel:
 `colab exec ... --env XSEC_CAP_HOURS=4` (also `XSEC_VARIANT_SECONDS`, `XSEC_DEVICE`,
 `XSEC_SKIP_SETUP=1` to rerun the grid on an already prepared VM). Re-executing after a
-dropped connection skips the code unpack and data download that already happened; the
-grid itself restarts, so collect the zip first if any variant finished.
+dropped connection skips the code unpack, the data download and every finished variant.
 
 The credentials file is copied to `~/.kaggle/` on the VM with mode 600 and is never
 printed. Nothing secret is stored in this repository.
 
-## After the session
+## Resume and partial results
 
-Unpack the zip into `artifacts/wave2/xsec-colab/` and score it:
+The runner rewrites `/content/xsec-colab-results.zip` after every variant, so a preempted
+or stopped VM still leaves the finished variants collectable: download the zip first.
+On a re-exec it skips every variant whose `summary.json` is already in
+`/content/xsec-colab/`. `run-status.json` records `started_at`, `finished_at`, the variant
+list, the done list, `not_run`, `failed`, wall times, the package versions and the CUDA
+device name.
+
+Dependencies: only packages that are missing on the VM are installed (pyarrow, scipy,
+lightgbm at the pins in `requirements-*.txt`, and the Kaggle CLI). numpy and torch are
+never installed or upgraded, because Colab ships matching CUDA builds; the versions that
+actually ran are in `run-status.json`.
+
+## Collection
+
+Both sources go into one folder, `artifacts/wave2/xsec/`, and are scored together (each
+variant's `config.json` names its `source`: `kaggle` or `colab`):
 
 ```bash
-mkdir -p artifacts/wave2 && unzip -q tmp/xsec-colab-results.zip -d artifacts/wave2
-.venv/bin/python -m hft.ml.xsec_train --out artifacts/wave2/xsec-colab --summarize --grid colab
+# Kaggle base grid (4 variants)
+scripts/collect_kaggle.sh --summarizer hft.ml.xsec_train --expected 12 \
+    kaitlynbassford/hft-xsec-search artifacts/wave2/xsec
+# Colab heavy grid (8 variants): copy only the variant folders
+mkdir -p tmp/xsec-colab && unzip -q -o tmp/xsec-colab-results.zip -d tmp/xsec-colab
+find tmp/xsec-colab/xsec-colab -mindepth 1 -maxdepth 1 -type d \
+    -exec cp -r {} artifacts/wave2/xsec/ \;
+cp tmp/xsec-colab/xsec-colab/run-status.json artifacts/wave2/xsec/colab-run-status.json
+# pooled score of all 12 (summary.json, PBO, table with the source column)
+.venv/bin/python -m hft.ml.xsec_train --out artifacts/wave2/xsec --summarize
 ```
 
-`run-status.json` lists variants that were not run or failed. The spec scores the Colab
-runs together with the Kaggle base grid; a candidate needs a seed-stable pass.
+`--summarize` expects 12 variants by default; PBO is computed only when all 12 are
+present. The spec scores the Colab runs together with the Kaggle base grid; a candidate
+needs a seed-stable pass. Record ledger rows once, after the pooled summary, with
+`--record docs/research/idea-ledger.md`.
 
 ## Cost
 

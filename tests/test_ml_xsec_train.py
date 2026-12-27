@@ -163,7 +163,7 @@ def test_run_variant_smoke_writes_layout_quickly(tmp_path, monkeypatch):
         years=(2019, 2020),
     )
     assert time.time() - start < 60
-    folder = tmp_path / "out" / spec.variant_id
+    folder = tmp_path / "out" / xsec_train.variant_key(spec, "kaggle")
     for name in ("config.json", "oos-daily.npy", "oos-dates.npy", "summary.json"):
         assert (folder / name).exists()
     metrics = json.loads((folder / "fold-2019-metrics.json").read_text())
@@ -176,7 +176,9 @@ def test_run_variant_smoke_writes_layout_quickly(tmp_path, monkeypatch):
     result = xsec_train.wave2_summarize(
         tmp_path / "out", method="xsec", expected=1, trials=300, ledger=tmp_path / "l.md"
     )
-    assert spec.variant_id in result["variants"]
+    assert xsec_train.variant_key(spec, "kaggle") in result["variants"]
+    assert json.loads((folder / "config.json").read_text())["source"] == "kaggle"
+    assert metrics["nonfinite_days"] == 0
 
 
 def test_cli_rejects_bad_variant_index(tmp_path):
@@ -195,6 +197,7 @@ def test_notebook_cells_compile():
         compile("".join(cell["source"]), "cell", "exec")
     assert "xsec-results.zip" in text and "1DayRaw" in text and "SPY" in text
     assert '"--grid", "base"' in text
+    assert "torch.cuda.is_available()" in text
 
 
 def test_listmle_gradients_stay_finite_with_padding():
@@ -203,3 +206,59 @@ def test_listmle_gradients_stay_finite_with_padding():
     listmle_loss(scores, torch.randn(2, 5), mask).backward()
     assert torch.isfinite(scores.grad).all()
     assert (scores.grad[~mask] == 0).all()
+
+
+def test_nonfinite_scores_drop_the_day():
+    scores = np.array([[1.0, np.nan, 2.0], [1.0, np.inf, 2.0], [3.0, 2.0, 1.0]], np.float32)
+    eligible = np.array([[True, False, True], [True, True, True], [True, True, True]])
+    cleaned, days = xsec_train.drop_nonfinite(scores, eligible)
+    assert days == 1  # day 0's NaN is an ineligible name, day 1's inf is eligible
+    assert np.isnan(cleaned[1]).all() and np.isfinite(cleaned[2]).all()
+    assert not top_picks(cleaned, 2)[1].any()
+
+
+def test_run_variant_counts_nonfinite_days(tmp_path, monkeypatch):
+    bars, frame, spreads = _inputs()
+    monkeypatch.setattr(xsec_train, "load_inputs", lambda *a: (bars, frame, spreads))
+    real = xsec_train.predict_days
+
+    def broken(model, data, rows, *, device):
+        out = real(model, data, rows, device=device)
+        out[:5] = np.where(np.isfinite(out[:5]), np.nan, out[:5])  # model emits NaN
+        out[:5, 1] = np.nan
+        return out
+
+    monkeypatch.setattr(xsec_train, "predict_days", broken)
+    spec = smoke_spec(XsecSpec("l2", 3))
+    run_variant(
+        spec, tmp_path, list(bars.symbols), out=tmp_path, device="cpu", trials=10, years=(2019,)
+    )
+    folder = tmp_path / xsec_train.variant_key(spec, "kaggle")
+    metrics = json.loads((folder / "fold-2019-metrics.json").read_text())
+    assert metrics["nonfinite_days"] >= 1
+
+
+def test_sources_pool_in_one_summary(tmp_path, monkeypatch, capsys):
+    bars, frame, spreads = _inputs()
+    monkeypatch.setattr(xsec_train, "load_inputs", lambda *a: (bars, frame, spreads))
+    spec = smoke_spec(XsecSpec("listmle", 3))
+    for source in ("kaggle", "colab"):
+        run_variant(
+            spec,
+            tmp_path,
+            list(bars.symbols),
+            out=tmp_path,
+            device="cpu",
+            trials=10,
+            source=source,
+            years=(2019,),
+        )
+    assert xsec_train.variant_key(spec, "kaggle") != xsec_train.variant_key(spec, "colab")
+    with pytest.raises(ValueError):
+        xsec_train.variant_config(spec, "laptop")
+    xsec_train.main(["--out", str(tmp_path), "--summarize", "--trials", "10"])
+    result = json.loads((tmp_path / "summary.json").read_text())
+    assert result["expected"] == 12 and not result["complete"]
+    assert sorted(v["source"] for v in result["variants"].values()) == ["colab", "kaggle"]
+    out = capsys.readouterr().out
+    assert "| colab |" in out and "| kaggle |" in out

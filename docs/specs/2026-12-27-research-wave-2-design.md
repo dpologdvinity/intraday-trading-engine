@@ -92,6 +92,13 @@ gaps remain cheap to test on CPU, and one needs a GPU:
   (8 runs); results uploaded as a new version of the private Kaggle dataset
   `kaitlynbassford/hft-colab-results` so they are collected from here. Scored together
   with the Kaggle runs; a seed-stable pass is required for a candidate.
+- Correction (2026-12-27): the Colab heavy run is executed by the agent through the official
+  `colab` CLI (`colab run`/`colab exec` of `scripts/xsec_colab.py`, then `colab download`;
+  see `docs/research/colab-runbook.md`), not by the owner with "Run all". Its variants land
+  directly in `artifacts/wave2/xsec/` next to the Kaggle base grid (config field `source`:
+  `kaggle` or `colab`) and are scored in one pooled summary and PBO matrix of 12 variants. No
+  `kaitlynbassford/hft-colab-results` Kaggle dataset is used. Parameters and trial count are
+  unchanged.
 
 ## Trials and order
 

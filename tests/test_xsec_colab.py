@@ -34,14 +34,39 @@ def test_args_ignore_kernel_arguments_and_read_env(monkeypatch):
     assert colab.parse_args([]).variant_seconds == colab.VARIANT_SECONDS
 
 
-def test_pins_come_from_requirement_files_without_torch():
+def test_pins_come_from_requirement_files_without_torch_or_numpy():
     root = SCRIPT.parents[1]
     texts = [(root / n).read_text() for n in ("requirements-runtime.txt", "requirements-train.txt")]
     pins = colab.pinned(texts)
     assert [p.split("==")[0] for p in pins] == list(colab.PACKAGES)
-    assert not any(p.startswith("torch") for p in pins)
+    assert not any(p.startswith(("torch", "numpy")) for p in pins)
     with pytest.raises(ValueError, match="pinned"):
-        colab.pinned(["numpy==1.0"])
+        colab.pinned(["scipy==1.0"])
+
+
+def test_install_plan_lists_only_missing_packages_and_never_numpy_or_torch():
+    present = {"scipy", "kaggle"}
+
+    def find(name):
+        return object() if name in present else None
+
+    pins = ["numpy==2.5.3", "torch==2.14.1", "pyarrow==23.0.1", "scipy==1.18.1", "kaggle==2.2.4"]
+    assert colab.install_plan(pins, find) == ["pyarrow==23.0.1"]
+    assert colab.install_plan(pins, lambda name: object()) == []
+
+
+def test_versions_record_python_packages_and_device():
+    found = colab.versions(("numpy", "surely-not-a-package"))
+    assert found["python"] and found["numpy"]
+    assert found["surely-not-a-package"] is None
+    assert "cuda_device" in found
+
+
+def test_variant_listing_uses_the_colab_source_keys():
+    from hft.ml.xsec_train import COLAB_GRID, variant_key
+
+    pairs = colab.list_variants(SCRIPT.parents[1])
+    assert pairs == [(s.name, variant_key(s, "colab")) for s in COLAB_GRID]
 
 
 def test_cap_skips_variants_that_would_not_fit_and_rescales():
@@ -87,6 +112,8 @@ def test_main_always_writes_the_results_zip(tmp_path):
     assert "xsec-colab/run-status.json" in names
     status = json.loads((tmp_path / "xsec-colab" / "run-status.json").read_text())
     assert "setup-or-run" in status["failed"]
+    assert status["finished_at"] and status["versions"]["python"]
+    assert "numpy" in status["versions"] and "cuda_device" in status["versions"]
 
 
 def test_credentials_are_copied_privately(tmp_path, monkeypatch):
@@ -98,3 +125,44 @@ def test_credentials_are_copied_privately(tmp_path, monkeypatch):
     colab._credentials(tmp_path)
     copied = tmp_path / "home" / ".kaggle" / "kaggle.json"
     assert copied.exists() and (copied.stat().st_mode & 0o777) == 0o600
+
+
+def test_finished_variants_are_skipped_on_resume_and_the_zip_follows_each_variant(tmp_path):
+    clock = Clock()
+    out = tmp_path / colab.OUT_NAME
+    keys = ["k0", "k1", "k2"]
+    (out / "k0").mkdir(parents=True)
+    (out / "k0" / "summary.json").write_text("{}")  # finished before a restart
+    zips: list[list[str]] = []
+
+    def run(index, timeout):
+        clock.now += 10
+        if index == 1:
+            (out / "k1").mkdir()
+            (out / "k1" / "summary.json").write_text("{}")
+            return 0
+        return 0  # index 2 exits 0 without writing its summary
+
+    def after(state):
+        target = colab.write_outputs(tmp_path, state)
+        zips.append(sorted(zipfile.ZipFile(target).namelist()))
+
+    state = colab.run_capped(
+        ["a", "b", "c"],
+        run,
+        cap_seconds=1e6,
+        variant_seconds=100,
+        clock=clock,
+        log=lambda m: None,
+        already_done=lambda i: (out / keys[i] / "summary.json").exists(),
+        after_each=after,
+    )
+    assert state.done == ["a", "b"] and "a" not in state.wall
+    assert state.failed == {"c": "exit 0 but no summary.json"}
+    assert len(zips) == 2  # re-zipped after b and after c, not for the skipped a
+    assert "xsec-colab/k1/summary.json" in zips[0]
+    assert "xsec-colab/run-status.json" in zips[0]
+    status = json.loads((out / "run-status.json").read_text())
+    assert status["variants"] == ["a", "b", "c"] and status["done"] == ["a", "b"]
+    assert status["started_at"] and "finished_at" in status
+    assert not list(tmp_path.glob("*.partial*"))

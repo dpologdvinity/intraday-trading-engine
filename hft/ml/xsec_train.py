@@ -28,7 +28,13 @@ entry. Training and early-stopping losses use only names that also have a finite
     python -m hft.ml.xsec_train --root data/ml-broad \\
         --symbols-file configs/sp500-2026-12-26.txt --half-spread-default 5 \\
         --out artifacts/wave2/xsec --grid base --device cuda
-    python -m hft.ml.xsec_train --out artifacts/wave2/xsec --summarize --expected 4
+    python -m hft.ml.xsec_train --out artifacts/wave2/xsec --summarize   # pools 4 + 8
+
+The Kaggle base grid (`source` "kaggle") and the Colab heavy grid (`source` "colab") are
+written to the same `artifacts/wave2/xsec` root and scored together: `--summarize`
+expects all 12 variants by default, so PBO and the trial count cover both sources.
+A day whose model scores are not all finite among eligible names takes no entry (it is
+inactive) and is counted in the fold extra `nonfinite_days`; NaN is never ranked.
 
 `ndcg10` (fold extra) is the mean over validation days of NDCG@10 with gains equal to the
 percentile rank of the true net among that day's labelled eligible names.
@@ -118,6 +124,20 @@ COLAB_GRID: tuple[XsecSpec, ...] = tuple(
     XsecSpec(o, n, width=128, epochs=24, seed=s) for s in (1, 2) for o, n in _BASE
 )
 GRIDS = {"base": GRID, "colab": COLAB_GRID}
+SOURCES = {"base": "kaggle", "colab": "colab"}  # default `source` config field per grid
+EXPECTED_ALL = len(GRID) + len(COLAB_GRID)  # pooled summary of both sources
+
+
+def variant_config(spec: XsecSpec, source: str) -> dict:
+    """config.json of `spec` as run by `source` ("kaggle" or "colab")."""
+    if source not in SOURCES.values():
+        raise ValueError(f"source must be one of {sorted(SOURCES.values())}")
+    return {**spec.config(), "source": source}
+
+
+def variant_key(spec: XsecSpec, source: str) -> str:
+    """Artifact folder name of `spec` run by `source` (hash of `variant_config`)."""
+    return variant_id(variant_config(spec, source))
 
 
 def smoke_spec(spec: XsecSpec) -> XsecSpec:
@@ -392,6 +412,17 @@ def predict_days(model: nn.Module, data: XsecData, rows: np.ndarray, *, device: 
     return out
 
 
+def drop_nonfinite(scores: np.ndarray, eligible: np.ndarray) -> tuple[np.ndarray, int]:
+    """Blank every day with a non-finite score on an eligible name; return (scores, days).
+
+    Such a day gets all-NaN scores, so `top_picks` takes no entry and the day is inactive.
+    """
+    scores = np.array(scores, np.float32, copy=True)
+    bad = (np.asarray(eligible, bool) & ~np.isfinite(scores)).any(axis=1)
+    scores[bad] = np.nan
+    return scores, int(bad.sum())
+
+
 def top_picks(scores: np.ndarray, top: int) -> np.ndarray:
     """(D, S) top-`top` finite scores per day; a day with fewer finite scores picks none."""
     picks = np.zeros(scores.shape, bool)
@@ -455,6 +486,7 @@ def run_variant(
     device: str,
     trials: int,
     half_spread_default: float = 5.0,
+    source: str = "kaggle",
     years: Sequence[int] = YEARS,
     allow_empty: bool = False,
     log=print,
@@ -487,6 +519,8 @@ def run_variant(
         rng = np.random.default_rng([spec.seed, year])
         model, epochs = fit_fold(spec, data, train, stop, device=device, rng=rng)
         scores = predict_days(model, data, valid, device=device)
+        eligible = data.valid[valid] & (valid >= data.lookback)[:, None]
+        scores, nonfinite = drop_nonfinite(scores, eligible)
         picks = np.zeros(data.valid.shape, bool)
         picks[valid] = top_picks(scores, spec.top)
         daily = cohort_series(data.net, picks)[valid]
@@ -499,6 +533,7 @@ def run_variant(
             "picks": int(picks.sum()),
             "wall_seconds": round(time.time() - t0, 2),
             "epochs_run": epochs,
+            "nonfinite_days": nonfinite,
         }
         folds[year] = FoldResult(
             daily,
@@ -512,12 +547,23 @@ def run_variant(
         log(f"{spec.name}: fold {year} epochs={epochs} picks={extra['picks']}")
     dates = np.concatenate([data.dates[v] for v in used] or [np.array([], "U10")])
     daily = np.concatenate([folds[y].daily for y in folds] or [np.array([])])
-    summary = write_variant(Path(out), spec.name, spec.config(), folds, daily, dates)
+    config = variant_config(spec, source)
+    summary = write_variant(Path(out), spec.name, config, folds, daily, dates)
+    summary["source"] = source
     summary["dsr_trials"] = trials
     summary["deflated_sharpe"] = deflated_sharpe(summary["mean_sharpe"], trials, summary["days"])
     path = Path(out) / summary["variant"] / "summary.json"
     path.write_text(json.dumps(summary, indent=2))
     return summary
+
+
+def summary_table(result: dict) -> str:
+    """Markdown table of a pooled summary: one row per variant with its source."""
+    rows = ["| variant | name | source | passed | DSR |", "| --- | --- | --- | --- | --- |"]
+    for vid, v in sorted(result["variants"].items(), key=lambda kv: kv[1]["name"]):
+        dsr = v.get("deflated_sharpe", float("nan"))
+        rows.append(f"| {vid} | {v['name']} | {v.get('source', '?')} | {v['passed']} | {dsr:.2f} |")
+    return "\n".join(rows)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -535,7 +581,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--smoke", action="store_true", help="12 symbols, 2021-2022, 1 epoch, width 8, lookback 10"
     )
     parser.add_argument("--summarize", action="store_true")
-    parser.add_argument("--expected", type=int, help="variants expected (default: grid size)")
+    parser.add_argument(
+        "--expected", type=int, help=f"variants expected (default: {EXPECTED_ALL}, both grids)"
+    )
+    parser.add_argument(
+        "--source", choices=sorted(SOURCES.values()), help="config source (default: from --grid)"
+    )
     parser.add_argument("--record", type=Path, metavar="LEDGER", help="append ledger rows")
     return parser
 
@@ -549,12 +600,13 @@ def main(argv: list[str] | None = None) -> int:
         result = wave2_summarize(
             args.out,
             method="xsec",
-            expected=args.expected or len(grid),
+            expected=args.expected or EXPECTED_ALL,
             trials=args.trials,
             ledger=args.record,
             record=args.record is not None,
         )
         print(json.dumps({"trials": result["trials"], "pbo": result["pbo"]}))
+        print(summary_table(result))
         return 0
     from ..ideas.harness import ledger_trials
     from .hold21 import broad_market_check
@@ -583,6 +635,7 @@ def main(argv: list[str] | None = None) -> int:
             device=args.device,
             trials=trials,
             half_spread_default=args.half_spread_default,
+            source=args.source or SOURCES[args.grid],
             years=years,
             allow_empty=args.smoke,
         )
