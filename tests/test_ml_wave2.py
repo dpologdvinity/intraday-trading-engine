@@ -1,0 +1,292 @@
+"""Wave-2 artifacts, scoring and ledger rows; `load_development(default_bps=...)`."""
+
+import json
+
+import numpy as np
+import pytest
+
+from hft.ideas.proposer import parse_ledger
+from hft.ml import sleeve_search, wave2
+from hft.ml.evaluate import report
+from hft.ml.wave2 import FoldResult, variant_id, wave2_summarize, write_variant
+
+
+def _write(out, name, config, edge, seed):
+    rng = np.random.default_rng(seed)
+    folds, daily, dates = {}, [], []
+    for year in (2019, 2020):
+        days = 120
+        hold = rng.normal(0.0005, 0.01, days)
+        series = hold + edge + rng.normal(0, 0.002, days)
+        trades = series + 0.0001
+        folds[year] = FoldResult(series, hold, trades, series - (0.0 if edge > 0 else 0.01))
+        daily.append(series)
+        dates += [f"{year}-{1 + i // 28:02d}-{1 + i % 28:02d}" for i in range(days)]
+    return write_variant(out, name, config, folds, np.concatenate(daily), np.array(dates))
+
+
+def test_write_variant_uses_the_sleeve_layout(tmp_path):
+    config = {"method": "meta", "universe": "ml", "tau": 0.55}
+    summary = _write(tmp_path, "meta-ml-tau0.55", config, 0.002, 0)
+    target = tmp_path / variant_id(config)
+    for name in ("config.json", "fold-2019-metrics.json", "oos-daily.npy", "summary.json"):
+        assert (target / name).exists()
+    assert np.load(target / "oos-dates.npy").dtype == np.dtype("U10")
+    assert set(summary["folds"]) == {"2019", "2020"} and summary["days"] == 240
+    assert summary["passed"] and summary["ci_low"] > 0
+    assert json.loads((target / "summary.json").read_text())["variant"] == variant_id(config)
+
+
+def test_wave2_summarize_scores_dsr_pbo_pass_candidate_and_records_once(tmp_path):
+    ledger = tmp_path / "ledger.md"
+    out = tmp_path / "meta"
+    out.mkdir()
+    _write(out, "meta-ml-tau0.55", {"universe": "ml", "tau": 0.55}, 0.003, 1)
+    partial = wave2_summarize(out, method="meta", expected=2, ledger=ledger)
+    assert partial["pbo"] is None and not partial["complete"]
+    assert not any(v["candidate"] for v in partial["variants"].values())
+    _write(out, "meta-broad-tau0.55", {"universe": "broad", "tau": 0.55}, -0.001, 2)
+    result = wave2_summarize(out, method="meta", expected=2, ledger=ledger, record=True)
+    assert result["trials"] == wave2.ledger_trials(ledger) - 2 + 2  # read before recording
+    assert result["pbo"] is not None and 0 <= result["pbo"] <= 1
+    by_name = {v["name"]: v for v in result["variants"].values()}
+    good, bad = by_name["meta-ml-tau0.55"], by_name["meta-broad-tau0.55"]
+    assert good["passed"] and not bad["passed"] and not bad["candidate"]
+    assert good["candidate"] == (good["deflated_sharpe"] >= 0.9 and result["pbo"] < 0.5)
+    assert (out / "summary.json").exists()
+    wave2_summarize(out, method="meta", expected=2, ledger=ledger, record=True)
+    rows = parse_ledger(ledger)
+    assert len(rows) == 2  # idempotent by variant id
+    assert all(r.signal == "sleeve" and r.idea.startswith("meta ") for r in rows)
+    assert [r.broad for r in rows].count(True) == 1
+    assert any("pass (wave-2 rule)" == r.verdict for r in rows)
+
+
+def test_wave2_trials_respects_an_explicit_floor(tmp_path):
+    out = tmp_path / "x"
+    out.mkdir()
+    _write(out, "v", {"a": 1}, 0.001, 3)
+    assert (
+        wave2_summarize(out, method="xsec", expected=4, trials=10_000, ledger=tmp_path / "l.md")[
+            "trials"
+        ]
+        == 10_000
+    )
+
+
+def test_load_development_accepts_a_default_half_spread(tmp_path, monkeypatch):
+    frame = sleeve_search.DailyFrame(
+        np.array(["2022-01-04"], "datetime64[D]"),
+        np.array(["AAPL", "ZZZZ"]),
+        np.zeros((1, 2, 3)),
+        np.zeros((1, 2)),
+        np.ones((1, 2), bool),
+    )
+    bars = type("B", (), {"symbols": ("AAPL", "ZZZZ"), "dates": np.array(["2022-01-04"])})()
+    monkeypatch.setattr(sleeve_search, "load_bars", lambda root, symbols, split: bars)
+    monkeypatch.setattr(sleeve_search, "daily_frame", lambda root, symbols, **kw: frame)
+    _, _, spreads = sleeve_search.load_development(tmp_path, ["AAPL", "ZZZZ"], default_bps=5.0)
+    assert spreads[1] == 5.0 and spreads[0] == sleeve_search.universe_half_spreads(["AAPL"])[0]
+
+
+def test_block_ci_is_wider_than_iid_for_an_autocorrelated_difference(tmp_path):
+    rng = np.random.default_rng(5)
+    noise = rng.normal(0, 0.01, 260)
+    diff = np.convolve(noise, np.ones(21), "same") / 21 + 0.0002  # overlapping holds
+    folds = {
+        2019: FoldResult(diff[:130], np.zeros(130), diff[:130], diff[:130]),
+        2020: FoldResult(diff[130:], np.zeros(130), diff[130:], diff[130:]),
+    }
+    dates = np.array([f"{2019 + i // 130}-01-01" for i in range(260)])
+    summary = write_variant(tmp_path, "v", {"a": 1}, folds, diff, dates)
+    iid = report(diff, np.zeros(260), [], confidence=98.75)["daily_difference_ci95"]
+    assert summary["ci_high"] - summary["ci_low"] > iid[1] - iid[0]
+    assert "daily_difference_ci95" not in summary
+
+
+def test_write_variant_rejects_a_daily_series_that_is_not_the_folds(tmp_path):
+    fold = FoldResult(np.ones(30), np.zeros(30), np.ones(30), np.ones(30))
+    with pytest.raises(ValueError):
+        write_variant(tmp_path, "v", {"a": 1}, {2019: fold}, np.zeros(30), np.array(["x"] * 30))
+
+
+def test_cohort_series_is_scored_per_hold_never_compounded(tmp_path):
+    rng = np.random.default_rng(9)
+    series = 0.01 + rng.normal(0, 0.02, 100)
+    series = (series - series.mean()) / series.std(ddof=1) * 0.02 + 0.01  # mean 1%, std 2%
+    fold = FoldResult(series, np.zeros(100), series, series - 0.004)
+    dates = np.array([f"2019-01-{i:03d}" for i in range(100)])
+    summary = write_variant(tmp_path, "v", {"a": 2}, {2019: fold}, series, dates)
+    expected = 0.01 / 0.02 * np.sqrt(252 / 21)
+    assert summary["folds"]["2019"]["sharpe"] == pytest.approx(expected)
+    assert summary["mean_sharpe"] == pytest.approx(expected) and summary["days"] == 100
+    at_3x = summary["folds"]["2019"]["at_3x"]
+    assert at_3x["mean_bp"] == pytest.approx(60.0) and "total" not in at_3x
+    assert summary["net_bp"] == pytest.approx(100.0) and summary["net_bp_3x"] == pytest.approx(60.0)
+    daily = write_variant(tmp_path, "d", {"a": 3}, {2019: fold}, series, dates, hold=1)
+    assert daily["mean_sharpe"] == pytest.approx(0.5 * np.sqrt(252))
+
+
+def test_idle_days_do_not_change_fold_statistics(tmp_path):
+    rng = np.random.default_rng(11)
+    busy = 0.01 + rng.normal(0, 0.02, 60)
+    hold = rng.normal(0.002, 0.01, 60)
+    full = np.zeros(120)
+    full_hold = rng.normal(0, 0.01, 120)  # idle-day holding must not count either
+    on = np.zeros(120, bool)
+    on[::2] = True
+    full[on], full_hold[on] = busy, hold
+    dates = np.array([f"2019-{i:04d}" for i in range(120)])
+    with_idle = write_variant(
+        tmp_path,
+        "a",
+        {"k": 1},
+        {2019: FoldResult(full, full_hold, busy, full - 0.004, active=on)},
+        full,
+        dates,
+    )
+    dense = write_variant(
+        tmp_path,
+        "b",
+        {"k": 2},
+        {2019: FoldResult(busy, hold, busy, busy - 0.004)},
+        busy,
+        dates[on],
+    )
+    for key in ("sharpe", "daily_difference", "net_bp"):
+        assert with_idle["folds"]["2019"][key] == pytest.approx(dense["folds"]["2019"][key])
+    assert with_idle["folds"]["2019"]["at_3x"]["mean_bp"] == pytest.approx(
+        dense["folds"]["2019"]["at_3x"]["mean_bp"]
+    )
+    assert with_idle["days"] == with_idle["active_days"] == 60 == dense["days"]
+    assert with_idle["ci_low"] == pytest.approx(dense["ci_low"])
+    assert len(np.load(tmp_path / with_idle["variant"] / "oos-daily.npy")) == 120
+
+
+def test_pooled_sharpe_feeds_the_dsr_and_fold_mean_is_information(tmp_path):
+    rng = np.random.default_rng(4)
+    a, b = 0.01 + rng.normal(0, 0.02, 80), 0.002 + rng.normal(0, 0.005, 80)
+    folds = {
+        2019: FoldResult(a, np.zeros(80), a, a),
+        2020: FoldResult(b, np.zeros(80), b, b),
+    }
+    dates = np.array([f"{2019 + i // 80}-{i:03d}" for i in range(160)])
+    s = write_variant(tmp_path, "v", {"p": 1}, folds, np.concatenate([a, b]), dates)
+    pooled = wave2.cohort_sharpe(np.concatenate([a, b]))
+    assert s["sharpe"] == pytest.approx(pooled) == pytest.approx(s["mean_sharpe"])
+    assert s["mean_fold_sharpe"] != pytest.approx(pooled)
+    out = wave2_summarize(tmp_path, method="rank", expected=1, ledger=tmp_path / "l.md")
+    v = out["variants"][s["variant"]]
+    assert v["deflated_sharpe"] == pytest.approx(wave2.deflated_sharpe(pooled, out["trials"], 160))
+
+
+def test_zero_active_fold_fails_and_prints_na(tmp_path):
+    good = 0.01 + np.random.default_rng(1).normal(0, 0.002, 60)
+    folds = {
+        2019: FoldResult(good, np.zeros(60), good, good),
+        2020: FoldResult(np.zeros(60), np.zeros(60), [], np.zeros(60), active=np.zeros(60, bool)),
+    }
+    dates = np.array([f"{2019 + i // 60}-{i:03d}" for i in range(120)])
+    s = write_variant(tmp_path, "z", {"p": 2}, folds, np.concatenate([good, np.zeros(60)]), dates)
+    assert s["zero_active_folds"] == ["2020"] and not s["passed"]
+    assert np.isfinite(s["net_bp_3x"]) and np.isfinite(s["mean_daily_difference"])
+    s["deflated_sharpe"] = 0.0
+    s["net_bp_3x"] = float("nan")
+    row = wave2.ledger_row("meta", s, {"p": 2}, 5, wave2.date(2026, 12, 27))
+    assert "nan" not in row and "n/a" in row
+
+
+def test_ledger_layouts_rule_rows_for_a_b_and_sleeve_rows_for_c_d(tmp_path):
+    ledger = tmp_path / "l.md"
+    summary = {
+        "variant": "abc123abc123",
+        "name": "n",
+        "hold": 21,
+        "trades": 10,
+        "net_bp": 50.0,
+        "per_trade": 0.004,
+        "ci_low": 0.001,
+        "ci_high": 0.003,
+        "hit_rate": 0.6,
+        "net_bp_3x": 20.0,
+        "excess_bp": 5.0,
+        "mean_sharpe": 1.0,
+        "deflated_sharpe": 0.5,
+        "passed": True,
+    }
+    rule = wave2.ledger_row("meta", summary, {}, 9, wave2.date(2026, 12, 27))
+    assert "| +50.0 bp/trade | +10.0 to +30.0 |" in rule and "+20.0 bp/trade" in rule
+    sleeve = wave2.ledger_row("volmom", {**summary, "hold": 1}, {}, 9, wave2.date(2026, 12, 27))
+    assert "| +40.0 bp/trade | 98.75%/day: +10.0 .. +30.0 bp |" in sleeve
+    assert "+20.0 bp/day" in sleeve and "+5.0 bp/day" in sleeve
+    for row in (rule, sleeve):
+        wave2.append_ledger_row(ledger, row)
+    rows = parse_ledger(ledger)
+    assert [r.ci_low_bp for r in rows] == [10.0, 10.0] and all(r.signal == "sleeve" for r in rows)
+
+
+def test_pbo_matrix_marks_idle_days_nan(tmp_path):
+    on = np.array([True, False] * 30)
+    series = np.where(on, 0.01, 0.0)
+    fold = FoldResult(series, np.zeros(60), series[on], series, active=on)
+    s = write_variant(
+        tmp_path,
+        "m",
+        {"q": 1},
+        {2019: fold},
+        series,
+        np.array([f"2019-{i:03d}" for i in range(60)]),
+    )
+    matrix = wave2.pbo_matrix(tmp_path, [s["variant"]])
+    assert np.isnan(matrix[~on, 0]).all() and (matrix[on, 0] == 0.01).all()
+
+
+def test_summarize_recomputes_the_meta_control_gain_at_the_final_count(tmp_path):
+    s = _write(tmp_path, "meta-ml-tau0.55", {"universe": "ml", "tau": 0.55}, 0.003, 1)
+    path = tmp_path / s["variant"] / "summary.json"
+    data = json.loads(path.read_text())
+    data.update(
+        control_sharpe=data["mean_sharpe"] + 5,
+        control_days=data["days"],
+        base_passed=True,
+        control_dsr_gain=1.0,
+    )
+    path.write_text(json.dumps(data))
+    out = wave2_summarize(tmp_path, method="meta", expected=1, ledger=tmp_path / "l.md")
+    v = out["variants"][s["variant"]]
+    assert v["control_dsr_gain"] <= 0 and not v["passed"] and not v["control_passed_gate"]
+
+
+def test_json_writes_are_atomic(tmp_path, monkeypatch):
+    """A crash between the temp write and the replace leaves the previous good file."""
+    import json
+    import os
+
+    from hft.ml import wave2
+
+    target = tmp_path / "summary.json"
+    wave2.write_json_atomic(target, {"ok": 1})
+
+    def crash(src, dst):
+        raise OSError("preempted")
+
+    monkeypatch.setattr(os, "replace", crash)
+    import pytest
+
+    with pytest.raises(OSError):
+        wave2.write_json_atomic(target, {"ok": 2, "big": list(range(1000))})
+    assert json.loads(target.read_text()) == {"ok": 1}
+    assert [p.name for p in tmp_path.iterdir()] == ["summary.json"]  # temp file removed
+
+
+def test_excess_is_pooled_over_active_days_with_fold_means_as_information(tmp_path):
+    a, b = np.full(30, 0.02), np.full(90, 0.01)
+    folds = {
+        2019: FoldResult(a, np.zeros(30), a, a),
+        2020: FoldResult(b, np.zeros(90), b, b),
+    }
+    dates = np.array([f"{2019 + (i >= 30)}-{i:03d}" for i in range(120)])
+    s = write_variant(tmp_path, "e", {"x": 1}, folds, np.concatenate([a, b]), dates)
+    assert s["excess_bp"] == pytest.approx((30 * 200 + 90 * 100) / 120)
+    assert s["mean_daily_difference"] == pytest.approx(s["excess_bp"] / 1e4)
+    assert s["fold_excess_bp"] == pytest.approx({"2019": 200.0, "2020": 100.0})

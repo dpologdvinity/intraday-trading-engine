@@ -435,16 +435,29 @@ def _evaluate_daily(env, data, mask, cost, policies, baselines, seed):
     return out
 
 
-def pbo(matrix, blocks=16):
+def pbo(matrix, blocks=16, *, nan_aware=False):
     """Probability of backtest overfitting (CSCV, Bailey et al.): `matrix` is (days,
-    configurations) of daily returns over the selection period."""
+    configurations) of daily returns over the selection period.
+
+    With `nan_aware`, NaN cells (a configuration's idle days) are left out of that
+    configuration's mean and std; a column with no finite value in a part scores 0.
+    Without NaNs both paths give the same result.
+    """
     matrix = np.asarray(matrix, float)
     parts = np.array_split(np.arange(len(matrix)), blocks)
     n = matrix.shape[1]
 
     def sharpe(rows):
         x = matrix[rows]
-        return x.mean(0) / (x.std(0) + 1e-12)
+        if not nan_aware:
+            return x.mean(0) / (x.std(0) + 1e-12)
+        finite = np.isfinite(x)
+        count = finite.sum(0)
+        safe = np.where(finite, x, 0.0)
+        mean = np.divide(safe.sum(0), count, out=np.zeros(n), where=count > 0)
+        dev = np.where(finite, x - mean, 0.0)
+        std = np.sqrt(np.divide((dev**2).sum(0), count, out=np.zeros(n), where=count > 0))
+        return mean / (std + 1e-12)
 
     below = total = 0
     for chosen in itertools.combinations(range(blocks), blocks // 2):

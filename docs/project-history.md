@@ -417,3 +417,20 @@ holding; best `momentum 126/21 top 10`: +339.9 bp/trade, excess +198.4 bp, Sharp
 The 68-name spec had DSR 0.67, so breadth did not raise the deflated Sharpe. **Decision.** Fails
 the allocator gate (DSR < 0.9); the "more breadth" lever is closed; the 68-name sleeve stays in
 probation; nothing frozen; holdout not spent. Details: docs/broad-universe-momentum-results.md.
+
+## 2026-12-27: research wave 2 on daily bars (CPU methods)
+
+**Idea.** Three untested levers on momentum: a meta-labelling filter on entries (A), cross-sectional
+LightGBM ranking instead of per-name regression (B), volatility-managed exposure (C); a
+cross-sectional GPU net (D) is separate. **Method.** Pre-registered
+(docs/specs/2026-12-27-research-wave-2-design.md), development years 2016-2022 on the 68-name and
+493-name universes, hold 21, walk-forward 2019-2022, gross holding benchmark, 6 + 8 + 2 variants
+at 318/326/328 trials, PBO over 16 blocks. **Result.** All fail. A: best DSR gain over the
+unfiltered control +0.009 (ml tau 0.55), tau 0.65 loses 0.17 (ml) and 0.31 (broad), PBO 0.64.
+B: excess over holding +6.5 to +47.7 bp/trade, Sharpe 0.57 to 0.91, DSR 0.04 to 0.13, every CI low
+negative, lambdarank no better than L2, PBO 0.47. C: scaling to 10% and 15% vol gives 3.3 and 5.0
+bp/day against 10.6 unscaled, Sharpe 0.74 and 0.76 against 0.89, excess -4.8 and -3.0 bp/day, PBO
+0.05; the unscaled control's CI includes zero. **Decision.** The meta-labelling, ranking and
+vol-managed levers are closed under these costs; nothing frozen or deployed; holdout and test
+years unopened; method D waits for its Kaggle and Colab runs. Details:
+docs/research-wave-2-results.md.

@@ -107,3 +107,8 @@ def test_summary_redeflates_the_sharpe_and_scopes_the_pass_to_the_expected_confi
     assert scoped["passes"] == (all(scoped["checks"].values()))
     with pytest.raises(ValueError, match="expected"):
         rl_train.summarize(tmp_path, expected=0)
+
+
+def test_pbo_nan_aware_matches_the_plain_path_without_nans():
+    matrix = np.random.default_rng(3).normal(0, 0.01, (160, 4))
+    assert pbo(matrix, blocks=8, nan_aware=True) == pbo(matrix, blocks=8)

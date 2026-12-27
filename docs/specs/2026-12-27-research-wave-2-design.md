@@ -29,6 +29,8 @@ gaps remain cheap to test on CPU, and one needs a GPU:
   ML universe use the 5 bp default half-spread; 3x stress multiplies both sides. Daily series
   = mean over that day's entries (cohort) of net trade returns, as the idea harness does;
   holding = equal-weight universe return over the same 21-session hold.
+  Clarification (2026-12-27, implementation): holding = equal-weight universe return over
+  the same 21-session hold, before costs (gross; stricter).
 - Statistics: moving-block bootstrap CI (98.75%), deflated Sharpe at the trial count at run
   time, CSCV PBO (16 blocks) over each method's variant set. Listing rule: CI low > 0 and
   3x net > 0 and excess over holding > 0 ("pass"). Allocator candidate: DSR >= 0.9 and
@@ -38,6 +40,9 @@ gaps remain cheap to test on CPU, and one needs a GPU:
 - Ledger: one row per variant (sleeve-row convention for series-based methods C and D;
   rule-row convention for A and B, with the signal cell naming the method), marker
   ` [broad:sp500-2026-12-26]` where the broad universe is used.
+  Implementation note (Task 1): A and B rows also use the signal cell `sleeve` (the ledger
+  parser accepts only harness signals or `sleeve`); the idea cell starts with the method
+  (`meta <variant> <name>`, `rank ...`).
 
 ## A. Meta-labelled momentum
 
@@ -89,6 +94,13 @@ gaps remain cheap to test on CPU, and one needs a GPU:
   (8 runs); results uploaded as a new version of the private Kaggle dataset
   `kaitlynbassford/hft-colab-results` so they are collected from here. Scored together
   with the Kaggle runs; a seed-stable pass is required for a candidate.
+- Correction (2026-12-27): the Colab heavy run is executed by the agent through the official
+  `colab` CLI (`colab run`/`colab exec` of `scripts/xsec_colab.py`, then `colab download`;
+  see `docs/research/colab-runbook.md`), not by the owner with "Run all". Its variants land
+  directly in `artifacts/wave2/xsec/` next to the Kaggle base grid (config field `source`:
+  `kaggle` or `colab`) and are scored in one pooled summary and PBO matrix of 12 variants. No
+  `kaitlynbassford/hft-colab-results` Kaggle dataset is used. Parameters and trial count are
+  unchanged.
 
 ## Trials and order
 

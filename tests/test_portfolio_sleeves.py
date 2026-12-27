@@ -227,3 +227,53 @@ def test_edge_gate_floor_uses_traded_price():
         bars._replace(factors=None), [_Claim(claim.expected_edge_bps)], fallback, spreads, config
     )
     assert np.all(unadjusted.sleeve_daily["claim"] == 0.0)
+
+
+def _vol_setup():
+    rows = 420
+    rng = np.random.default_rng(3)
+    closes = 100 * np.cumprod(1 + rng.normal(0.001, 0.02, (rows, 12)), axis=0)
+    bars = _bars(closes)
+    return bars, max(_first_rows_of_month(bars.dates))
+
+
+def test_vol_target_none_is_byte_identical():
+    bars, row = _vol_setup()
+    assert MomentumSleeve(top=4, vol_target=None).targets(SleeveView(bars, row)) == MomentumSleeve(
+        top=4
+    ).targets(SleeveView(bars, row))
+
+
+def test_vol_scale_uses_returns_through_the_decision_row_only():
+    bars, row = _vol_setup()
+    sleeve = MomentumSleeve(top=4, vol_target=0.05)
+    base = sleeve.targets(SleeveView(bars, row))
+    assert 0 < sum(t.weight for t in base) < 1.0  # high vol: scaled down
+    after = bars.closes.copy()
+    after[row + 1 :] *= 3.0
+    assert (
+        MomentumSleeve(top=4, vol_target=0.05).targets(SleeveView(bars._replace(closes=after), row))
+        == base
+    )
+    now = bars.closes.copy()
+    now[row] *= 1.2
+    changed = MomentumSleeve(top=4, vol_target=0.05).targets(
+        SleeveView(bars._replace(closes=now), row)
+    )
+    assert sum(t.weight for t in changed) != pytest.approx(sum(t.weight for t in base))
+
+
+def test_vol_weights_sum_to_scale_and_cap_at_one():
+    bars, row = _vol_setup()
+    sleeve = MomentumSleeve(top=4, vol_target=0.05)
+    targets = sleeve.targets(SleeveView(bars, row))
+    scale = sleeve.scales[str(bars.dates[row])[:10]]
+    assert sum(t.weight for t in targets) == pytest.approx(scale) and scale < 1.0
+    big = MomentumSleeve(top=4, vol_target=50.0).targets(SleeveView(bars, row))
+    assert sum(t.weight for t in big) == pytest.approx(1.0)
+
+
+def test_vol_scale_is_one_with_short_history():
+    bars, row = _vol_setup()
+    sleeve = MomentumSleeve(top=4, vol_target=0.05, vol_window=10_000)
+    assert sum(t.weight for t in sleeve.targets(SleeveView(bars, row))) == pytest.approx(1.0)
