@@ -199,3 +199,8 @@ def test_both_objectives_share_the_tree_settings(monkeypatch):
     a, b = ({k: v for k, v in p.items() if k not in drop} for p in seen)
     assert a == b and a["feature_fraction"] == 0.8 and a["lambda_l2"] == 1.0
     assert seen[0]["objective"] == "lambdarank" and seen[1]["objective"] == "regression"
+
+
+def test_half_spread_default_is_the_broad_five_bp():
+    args = rank_train.build_parser().parse_args(["--out", "x"])
+    assert args.half_spread_default == 5.0

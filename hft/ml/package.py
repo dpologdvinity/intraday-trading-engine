@@ -46,12 +46,23 @@ def _data_files(root: Path) -> list[tuple[Path, Path]]:
     ]
 
 
+EXTRA_LAST_YEAR = 2022  # extra roots ship development years only
+
+
+def _development_only(relative: Path) -> bool:
+    """False for a year file (`<year>.parquet`/`.json`) after `EXTRA_LAST_YEAR`."""
+    stem = relative.stem
+    return not (stem.isdigit() and len(stem) == 4 and int(stem) > EXTRA_LAST_YEAR)
+
+
 def package_data(data, target, extra_roots: Sequence[Path] = ()) -> Path:
     """Zip `data` (and each extra root under its basename) into `target/hft-ml-data/`.
 
     `data/manifest.json` is rewritten for `data` alone, so the local copy keeps verifying;
     inside the zip the top manifest also lists every extra root's files under its basename
     and each extra root gets its own `manifest.json` (no file in an extra root is written).
+    Extra roots ship only year files through `EXTRA_LAST_YEAR` (development years); the
+    main root is packaged whole, as before, because its own loaders guard later years.
     """
     data = Path(data)
     extras = [Path(e) for e in extra_roots]
@@ -69,10 +80,10 @@ def package_data(data, target, extra_roots: Sequence[Path] = ()) -> Path:
             if relative != Path("manifest.json"):
                 archive.write(path, prefix / relative)
         for extra in extras:
-            inner = data_manifest(extra)
+            inner = {k: v for k, v in data_manifest(extra).items() if _development_only(Path(k))}
             top.update({f"{extra.name}/{k}": v for k, v in inner.items() if k != "calendar.json"})
             for path, relative in _data_files(extra):
-                if relative != Path("manifest.json"):
+                if relative != Path("manifest.json") and _development_only(relative):
                     archive.write(path, prefix / extra.name / relative)
             text = json.dumps(inner, indent=1, sort_keys=True) + "\n"
             archive.writestr(str(prefix / extra.name / "manifest.json"), text)

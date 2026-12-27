@@ -277,3 +277,16 @@ def test_json_writes_are_atomic(tmp_path, monkeypatch):
         wave2.write_json_atomic(target, {"ok": 2, "big": list(range(1000))})
     assert json.loads(target.read_text()) == {"ok": 1}
     assert [p.name for p in tmp_path.iterdir()] == ["summary.json"]  # temp file removed
+
+
+def test_excess_is_pooled_over_active_days_with_fold_means_as_information(tmp_path):
+    a, b = np.full(30, 0.02), np.full(90, 0.01)
+    folds = {
+        2019: FoldResult(a, np.zeros(30), a, a),
+        2020: FoldResult(b, np.zeros(90), b, b),
+    }
+    dates = np.array([f"{2019 + (i >= 30)}-{i:03d}" for i in range(120)])
+    s = write_variant(tmp_path, "e", {"x": 1}, folds, np.concatenate([a, b]), dates)
+    assert s["excess_bp"] == pytest.approx((30 * 200 + 90 * 100) / 120)
+    assert s["mean_daily_difference"] == pytest.approx(s["excess_bp"] / 1e4)
+    assert s["fold_excess_bp"] == pytest.approx({"2019": 200.0, "2020": 100.0})

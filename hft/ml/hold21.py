@@ -100,7 +100,9 @@ def fold_rows(
     `train`: sessions before `year`, minus the last `embargo` sessions before the year's
     first session, so no training label (which reads opens up to 21 sessions ahead)
     overlaps validation prices. `stop`: the last `1 - stop_fraction` of those sessions by
-    date, for early stopping; `train` excludes them. `valid`: every session of `year`.
+    date, for early stopping. `train` excludes them and also the last `embargo` sessions
+    before the first stop session, so no training label reads opens inside the stop set.
+    `valid`: every session of `year`.
     Validation exits may read opens in `year + 1`, which is still development data for
     validation years before 2022; development bars end in 2022, so the last 21 sessions of
     2022 have no label (NaN) and are never traded.
@@ -112,7 +114,7 @@ def fold_rows(
     if valid.size and embargo:
         before = before[before < valid[0] - embargo]
     cut = int(np.floor(len(before) * stop_fraction))
-    return before[:cut], before[cut:], valid
+    return before[: max(cut - embargo, 0)], before[cut:], valid
 
 
 def broad_market_check(root: Path) -> None:

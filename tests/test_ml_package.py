@@ -119,3 +119,29 @@ def test_extra_root_without_calendar_is_refused(tmp_path):
     (tmp_path / "broad").mkdir()
     with pytest.raises(ValueError, match="calendar"):
         package_data(data, tmp_path / "d.zip", extra_roots=[tmp_path / "broad"])
+
+
+def test_extra_root_ships_development_years_only(tmp_path):
+    """A 2023 (holdout) year file in an extra root never enters the zip or its manifest."""
+    from hft.ml.datasets import data_fingerprint
+
+    data = tmp_path / "ml"
+    (data / "1Day" / "NVDA").mkdir(parents=True)
+    (data / "1Day" / "NVDA" / "2020.parquet").write_bytes(b"ml")
+    (data / "calendar.json").write_text("[]")
+    broad = tmp_path / "ml-broad"
+    (broad / "1Day" / "SPY").mkdir(parents=True)
+    for year in (2022, 2023):
+        (broad / "1Day" / "SPY" / f"{year}.parquet").write_bytes(str(year).encode())
+        (broad / "1Day" / "SPY" / f"{year}.json").write_text("{}")
+    (broad / "calendar.json").write_text("[]")
+    target = package_data(data, tmp_path / "data.zip", extra_roots=[broad])
+    with zipfile.ZipFile(target) as archive:
+        names = archive.namelist()
+        top = json.loads(archive.read("hft-ml-data/manifest.json"))
+        inner = json.loads(archive.read("hft-ml-data/ml-broad/manifest.json"))
+    assert "hft-ml-data/ml-broad/1Day/SPY/2022.parquet" in names
+    assert not any("2023" in n for n in names)
+    assert not any("2023" in k for k in (*top, *inner))
+    zipfile.ZipFile(target).extractall(tmp_path / "unpacked")
+    data_fingerprint(tmp_path / "unpacked" / "hft-ml-data" / "ml-broad")

@@ -40,7 +40,7 @@ from .evaluate import deflated_sharpe
 from .features import DAILY_FEATURES, DailyFrame
 from .hold21 import cohort_series, fold_rows, hold21_matrices, holding_series
 from .meta_label import _frame_rows
-from .wave2 import FoldResult, variant_id, wave2_summarize, write_variant
+from .wave2 import FoldResult, variant_id, wave2_summarize, write_json_atomic, write_variant
 from .xsec_features import rank_normalise
 
 YEARS = (2019, 2020, 2021, 2022)
@@ -316,7 +316,7 @@ def run_rank(
     count = int(trials)
     summary["dsr"] = deflated_sharpe(summary["mean_sharpe"], count, summary["days"])
     summary["dsr_trials"] = count
-    (Path(out) / summary["variant"] / "summary.json").write_text(json.dumps(summary, indent=2))
+    write_json_atomic(Path(out) / summary["variant"] / "summary.json", summary, indent=2)
     return summary
 
 
@@ -326,7 +326,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", type=Path, default=Path("data/ml"))
     parser.add_argument("--universe", choices=("ml", "broad"), default="ml")
     parser.add_argument("--symbols-file", type=Path, help="tickers, one per line")
-    parser.add_argument("--half-spread-default", type=float, help="bp for unknown names")
+    parser.add_argument(
+        "--half-spread-default",
+        type=float,
+        default=5.0,
+        help="bp for names outside the research universe (default 5, the spec's broad default)",
+    )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--variants", type=int, nargs="*", help="GRID indices to run")
     parser.add_argument("--smoke", action="store_true", help="12 symbols, 2021-2022, 20 rounds")

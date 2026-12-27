@@ -159,7 +159,7 @@ def write_variant(
             "at_3x": at_3x,
         }
         metrics = {**fold_out, "hold": hold, **fold.extra}
-        (target / f"fold-{year}-metrics.json").write_text(json.dumps(metrics, indent=2))
+        write_json_atomic(target / f"fold-{year}-metrics.json", metrics, indent=2)
         fold_summary[str(year)] = fold_out
     holding = np.concatenate([np.asarray(folds[y].holding, float) for y in sorted(folds)])
     daily = np.asarray(daily, float)
@@ -175,7 +175,10 @@ def write_variant(
     values = list(fold_summary.values())
     zero = [y for y, f in fold_summary.items() if f["days"] == 0]
     used = [f for f in values if f["days"] > 0]
-    mean_diff = float(np.mean([f["daily_difference"] for f in used])) if used else float("nan")
+    # Pooled over all active days, as `run_idea`'s excess; per-fold means are information.
+    diff = (daily - holding)[mask]
+    mean_diff = float(diff.mean()) if diff.size else float("nan")
+    fold_excess = {y: f["daily_difference"] * 1e4 for y, f in fold_summary.items() if f["days"]}
     pooled = cohort_sharpe(daily[mask], hold)
     ci_low, ci_high = block_interval(
         (daily - holding)[mask], np.random.default_rng(0), block=max(3, hold), level=LEVEL
@@ -198,6 +201,7 @@ def write_variant(
         "hold": hold,
         "net_bp": float(daily[mask].mean() * 1e4) if mask.any() else 0.0,
         "excess_bp": mean_diff * 1e4,
+        "fold_excess_bp": fold_excess,
         "net_bp_3x": (
             float(np.nanmean([f["at_3x"]["mean_bp"] for f in used])) if used else float("nan")
         ),

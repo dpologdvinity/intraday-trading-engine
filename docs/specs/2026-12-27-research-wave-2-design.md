@@ -29,6 +29,8 @@ gaps remain cheap to test on CPU, and one needs a GPU:
   ML universe use the 5 bp default half-spread; 3x stress multiplies both sides. Daily series
   = mean over that day's entries (cohort) of net trade returns, as the idea harness does;
   holding = equal-weight universe return over the same 21-session hold.
+  Clarification (2026-12-27, implementation): holding = equal-weight universe return over
+  the same 21-session hold, before costs (gross; stricter).
 - Statistics: moving-block bootstrap CI (98.75%), deflated Sharpe at the trial count at run
   time, CSCV PBO (16 blocks) over each method's variant set. Listing rule: CI low > 0 and
   3x net > 0 and excess over holding > 0 ("pass"). Allocator candidate: DSR >= 0.9 and

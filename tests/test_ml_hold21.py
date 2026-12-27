@@ -76,9 +76,11 @@ def test_fold_rows_embargo_and_stop_set_by_session():
     assert (years[valid] == 2019).all() and len(valid) == 50
     first = valid[0]
     used = np.concatenate([train, stop])
-    assert used.max() == first - 22 and len(used) == 100 - 21  # 21-session embargo
-    assert len(stop) == len(used) - int(np.floor(len(used) * 0.85))
+    assert used.max() == first - 22 and len(used) == 100 - 21 - 21  # both embargoes
+    pool = 100 - 21
+    assert len(stop) == pool - int(np.floor(pool * 0.85))
     assert train.max() < stop.min()  # stop set is the latest training sessions
+    assert stop.min() - train.max() == 22  # 21 sessions embargoed before the stop set
     assert not np.intersect1d(train, stop).size
 
 

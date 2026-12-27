@@ -223,3 +223,9 @@ def test_cli_guards(tmp_path):
         meta_label.main(["--universe", "broad", "--out", str(tmp_path)])
     with pytest.raises(SystemExit):
         meta_label.main(["--universe", "ml", "--variants", "3", "--out", str(tmp_path)])
+
+
+def test_half_spread_default_is_the_broad_five_bp():
+    from hft.ml import meta_label
+
+    assert meta_label.build_parser().parse_args(["--out", "x"]).half_spread_default == 5.0

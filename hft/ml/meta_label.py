@@ -39,7 +39,14 @@ from ..ideas.signals import _lookback_return, momentum
 from .evaluate import deflated_sharpe
 from .features import DailyFrame
 from .hold21 import Hold21, cohort_series, fold_rows, hold21_matrices, holding_series
-from .wave2 import FoldResult, cohort_sharpe, variant_id, wave2_summarize, write_variant
+from .wave2 import (
+    FoldResult,
+    cohort_sharpe,
+    variant_id,
+    wave2_summarize,
+    write_json_atomic,
+    write_variant,
+)
 from .xsec_features import rank_normalise
 
 PRIMARY = {"lookback": 126, "skip": 21, "top": 10}
@@ -298,7 +305,7 @@ def run_meta(
     summary["control_passed_gate"] = bool(summary["control_dsr_gain"] > 0)
     summary["passed"] = bool(summary["passed"] and summary["control_passed_gate"])
     path = Path(out) / summary["variant"] / "summary.json"
-    path.write_text(json.dumps(summary, indent=2))
+    write_json_atomic(path, summary, indent=2)
     return summary
 
 
@@ -308,7 +315,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", type=Path, default=Path("data/ml"))
     parser.add_argument("--universe", choices=("ml", "broad"), default="ml")
     parser.add_argument("--symbols-file", type=Path, help="tickers, one per line")
-    parser.add_argument("--half-spread-default", type=float, help="bp for unknown names")
+    parser.add_argument(
+        "--half-spread-default",
+        type=float,
+        default=5.0,
+        help="bp for names outside the research universe (default 5, the spec's broad default)",
+    )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--variants", type=int, nargs="*", help="GRID indices to run")
     parser.add_argument("--smoke", action="store_true", help="12 symbols, 2021-2022, 20 rounds")
