@@ -118,12 +118,23 @@ def write_variant(
     return summary
 
 
-def _variants(out: Path) -> list[str]:
-    return sorted(
-        p.name
-        for p in Path(out).iterdir()
-        if p.is_dir() and (p / "summary.json").exists() and (p / "config.json").exists()
-    )
+def _variants(out: Path, method: str | None = None) -> list[str]:
+    """Variant folders under `out`; with `method`, only configs whose `method` matches.
+
+    Configs without a `method` key always count, so other methods are unaffected. A
+    control written with a different method key (e.g. `volmom-control`) is skipped.
+    """
+    names = []
+    for p in sorted(Path(out).iterdir()):
+        if not (p.is_dir() and (p / "summary.json").exists() and (p / "config.json").exists()):
+            continue
+        if (
+            method is not None
+            and json.loads((p / "config.json").read_text()).get("method", method) != method
+        ):
+            continue
+        names.append(p.name)
+    return names
 
 
 def ledger_row(method: str, summary: dict, config: dict, trials: int, day: date) -> str:
@@ -178,7 +189,7 @@ def wave2_summarize(
     out = Path(out)
     ledger = LEDGER if ledger is None else Path(ledger)
     count = max(trials or 0, ledger_trials(ledger) + expected)
-    names = _variants(out)
+    names = _variants(out, method)
     summaries = {v: json.loads((out / v / "summary.json").read_text()) for v in names}
     configs = {v: json.loads((out / v / "config.json").read_text()) for v in names}
     value = None

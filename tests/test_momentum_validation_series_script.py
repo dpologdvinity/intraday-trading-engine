@@ -1,12 +1,14 @@
 """Tests for scripts/momentum_validation_series.py (synthetic bars, no real data)."""
 
 import importlib.util
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from hft.ideas.signals import Bars
+from hft.ml.wave2 import wave2_summarize
 from hft.portfolio.backtest import BacktestConfig, simulate
 from hft.portfolio.sleeves.fallback import FallbackSleeve
 from hft.portfolio.sleeves.momentum import MomentumSleeve
@@ -80,3 +82,48 @@ def test_a_sleeve_that_never_trades_is_refused():
     short = Bars(*(a[:200] if isinstance(a, np.ndarray) else a for a in bars))
     with pytest.raises(ValueError, match="never traded"):
         script.momentum_series(short, {s: 1.5 for s in bars.symbols})
+
+
+def test_vol_targets_write_wave2_layout_with_control(monkeypatch, tmp_path):
+    script = _module()
+    days = np.arange(np.datetime64("2016-01-01"), np.datetime64("2023-01-01"))
+    days = days[np.is_busday(days)]
+    rng = np.random.default_rng(9)
+    drift = np.linspace(-0.0005, 0.0015, SYMBOLS)
+    closes = 100.0 * np.cumprod(1.0 + rng.normal(drift, 0.01, (len(days), SYMBOLS)), axis=0)
+    opens = np.vstack([closes[:1], closes[:-1]])
+    bars = Bars(
+        days.astype(str), opens, np.maximum(opens, closes), np.minimum(opens, closes), closes,
+        np.full_like(closes, 1e6), tuple(f"S{i}" for i in range(SYMBOLS)),
+    )  # fmt: skip
+    monkeypatch.setattr(script, "load_bars", lambda root, symbols, split: bars)
+    spreads = {s: 1.5 for s in bars.symbols}
+    root = tmp_path / "volmom"
+    for target in (0.10, 0.15, None):
+        summary = script.volmom_variant(bars, spreads, root, target)
+        assert set(summary["folds"]) == {"2019", "2020", "2021", "2022"}
+    names = sorted(json.loads((p / "summary.json").read_text())["name"] for p in root.iterdir())
+    assert names == ["volmom-t10", "volmom-t15", "volmom-unscaled"]
+    result = wave2_summarize(root, method="volmom", expected=2, ledger=tmp_path / "l.md")
+    assert result["complete"] and sorted(v["name"] for v in result["variants"].values()) == [
+        "volmom-t10",
+        "volmom-t15",
+    ]
+    fold = json.loads(next(root.glob("*/fold-2019-metrics.json")).read_text())
+    assert "scale_mean" in fold and fold["at_3x"]["total"] is not None
+
+
+def test_main_without_vol_target_keeps_default_and_with_it_writes_wave2(monkeypatch, tmp_path):
+    script = _module()
+    seen = []
+    monkeypatch.setattr(
+        script,
+        "volmom_variant",
+        lambda bars, spreads, root, target: (
+            seen.append((root, target)) or {"name": "x", "variant": "v", "passed": False}
+        ),
+    )
+    monkeypatch.setattr(script, "load_bars", lambda *a: _bars())
+    args = ["--root", str(tmp_path), "--vol-target", "0.1", "--out-root", str(tmp_path / "w")]
+    assert script.main(args) == 0
+    assert seen == [(tmp_path / "w", 0.1), (tmp_path / "w", None)]

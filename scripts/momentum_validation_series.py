@@ -25,6 +25,14 @@ session's close and fills at the next open, one session later. Momentum picks ar
 identical; the fallback trend check sees one more close in the backtest.
 
     .venv/bin/python scripts/momentum_validation_series.py --root data/ml
+
+Wave 2 method C (volatility-managed momentum, docs/specs/2026-12-27-research-wave-2-design.md):
+`--vol-target 0.10 --vol-target 0.15` (repeatable, annualised) writes, instead of the
+default series, wave-2 variants `volmom-t10` and `volmom-t15` plus the unscaled control
+`volmom-unscaled` (config method `volmom-control`, which `wave2_summarize` ignores) under
+`--out-root` (default `artifacts/wave2/volmom`). Each variant's folds are the development
+series sliced by validation year 2019-2022; holding is the backtester's equal-weight
+universe open-to-open return, and the 3x-cost total comes from a second backtest run.
 """
 
 import argparse
@@ -40,17 +48,34 @@ sys.path.insert(0, str(ROOT))
 from hft.ideas.harness import load_bars
 from hft.ideas.signals import Bars
 from hft.ml.universe import UNIVERSE
+from hft.ml.wave2 import FoldResult, write_variant
 from hft.portfolio.backtest import BacktestConfig, simulate
 from hft.portfolio.sleeves.fallback import FallbackSleeve
 from hft.portfolio.sleeves.momentum import MomentumSleeve
 
 OUT = ROOT / "artifacts" / "portfolio" / "momentum-oos"
+WAVE2_OUT = ROOT / "artifacts" / "wave2" / "volmom"
+YEARS = (2019, 2020, 2021, 2022)  # validation years; earlier rows are momentum's warmup
 SPLIT = "development"
 TOP = 10
 
 
+def _run(
+    bars: Bars,
+    half_spreads: dict[str, float],
+    top: int,
+    vol_target: float | None,
+    cost_multiple: float = 1.0,
+):
+    """Backtest the (optionally vol-managed) momentum sleeve; returns (sleeve, result)."""
+    sleeve = MomentumSleeve(top=top, vol_target=vol_target)
+    fallback = FallbackSleeve(half_spreads=half_spreads)
+    config = BacktestConfig(cost_multiple=cost_multiple)
+    return sleeve, simulate(bars, [sleeve], fallback, half_spreads, config)
+
+
 def momentum_series(
-    bars: Bars, half_spreads: dict[str, float], top: int = TOP
+    bars: Bars, half_spreads: dict[str, float], top: int = TOP, vol_target: float | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
     """(dates, daily) of the momentum sleeve in the nested backtest, from its first fill.
 
@@ -58,15 +83,67 @@ def momentum_series(
     itself pays the entry cost, so the first non-zero entry is where evidence starts.
     Raises `ValueError` when the sleeve never trades on these bars.
     """
-    sleeve = MomentumSleeve(top=top)
-    fallback = FallbackSleeve(half_spreads=half_spreads)
-    result = simulate(bars, [sleeve], fallback, half_spreads, BacktestConfig())
+    sleeve, result = _run(bars, half_spreads, top, vol_target)
     daily = result.sleeve_daily[sleeve.name]
     traded = np.flatnonzero(daily != 0.0)
     if not len(traded):
         raise ValueError("the momentum sleeve never traded on these bars")
     first = int(traded[0])
     return np.asarray(result.dates[first:]).astype(str), np.asarray(daily[first:], float)
+
+
+def volmom_variant(
+    bars: Bars,
+    half_spreads: dict[str, float],
+    out_root: Path,
+    vol_target: float | None,
+    top: int = TOP,
+) -> dict:
+    """Write one wave-2 variant (`vol_target=None` is the control); returns its summary.
+
+    Folds are the years 2019-2022 of the sleeve's series (rows from its first fill); the
+    holding series is the backtester's equal-weight open-to-open return on the same rows.
+    """
+    sleeve, result = _run(bars, half_spreads, top, vol_target)
+    _, stress = _run(bars, half_spreads, top, vol_target, cost_multiple=3.0)
+    series = result.sleeve_daily[sleeve.name]
+    traded = np.flatnonzero(series != 0.0)
+    if not len(traded):
+        raise ValueError("the momentum sleeve never traded on these bars")
+    dates = np.asarray(result.dates).astype(str)
+    years = np.array([int(d[:4]) for d in dates])
+    live = np.arange(len(dates)) >= traded[0]
+    folds: dict[int, FoldResult] = {}
+    for year in YEARS:
+        rows = live & (years == year)
+        if not rows.any():
+            continue
+        decisions = [s for d, s in sleeve.scales.items() if d.startswith(str(year))]
+        months = np.array([d[:7] for d in dates[rows]])
+        # One "trade" is one monthly holding: the sleeve's compounded return that month.
+        monthly = np.array(
+            [np.prod(1 + series[rows][months == m]) - 1 for m in dict.fromkeys(months)]
+        )
+        folds[year] = FoldResult(
+            daily=series[rows],
+            holding=np.asarray(result.holding_daily)[rows],
+            trades=monthly,
+            at_3x_total=float(np.prod(1 + stress.sleeve_daily[sleeve.name][rows]) - 1),
+            extra={"scale_mean": float(np.mean(decisions)) if decisions else 1.0},
+        )
+    if not folds:
+        raise ValueError("no validation-year rows (2019-2022) after the first fill")
+    keep = live & np.isin(years, list(folds))
+    name = "volmom-unscaled" if vol_target is None else f"volmom-t{round(vol_target * 100)}"
+    config = {
+        "method": "volmom-control" if vol_target is None else "volmom",
+        "vol_target": vol_target,
+        "vol_window": 63,
+        "top": top,
+        "hold": 21,
+        "universe": "ml",
+    }
+    return write_variant(out_root, name, config, folds, series[keep], dates[keep])
 
 
 def write_series(folder: Path, dates: np.ndarray, daily: np.ndarray, top: int = TOP) -> None:
@@ -95,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--root", type=Path, default=ROOT / "data" / "ml")
     parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument("--vol-target", type=float, action="append", default=None)
+    parser.add_argument("--out-root", type=Path, default=WAVE2_OUT)
     args = parser.parse_args(argv)
     symbols = [s.ticker for s in UNIVERSE if not s.trade_only]
     spreads = {s.ticker: float(s.half_spread_bps) for s in UNIVERSE if not s.trade_only}
@@ -102,6 +181,11 @@ def main(argv: list[str] | None = None) -> int:
         bars = load_bars(args.root, symbols, SPLIT)
     except FileNotFoundError as error:
         parser.exit(2, f"error: {error}\n")
+    if args.vol_target:
+        for target in [*args.vol_target, None]:  # None: the unscaled control
+            summary = volmom_variant(bars, spreads, args.out_root, target)
+            print(f"{summary['name']} {summary['variant']}: passed={summary['passed']}")
+        return 0
     dates, daily = momentum_series(bars, spreads)
     write_series(args.out, dates, daily)
     total = float(np.prod(1 + daily) - 1)
