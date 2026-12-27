@@ -16,6 +16,14 @@ Entry features at entry day d use data through d-1 plus the day's open:
 
     python -m hft.ml.meta_label --root data/ml --universe ml --out artifacts/wave2/meta
     python -m hft.ml.meta_label --out artifacts/wave2/meta --summarize --expected 6
+
+Pass rule: the wave-2 rule (`hft.ml.wave2`) AND `control_dsr_gain > 0` (the spec's "higher
+DSR than the unfiltered momentum"); `control_passed_gate` records the second part.
+
+Notes: the early-stopping set (last 15% of training sessions) is not embargoed from the
+training sessions, so overlapping labels there only affect the number of boosting rounds,
+never validation. For size-by-p, per-trade and hit-rate figures are unweighted over the
+taken entries (the daily series is weighted by p).
 """
 
 import argparse
@@ -205,13 +213,17 @@ def run_meta(
     rounds: int = ROUNDS,
     threads: int = 4,
     trials: int | None = None,
+    allow_empty: bool = False,
+    log=print,
 ) -> dict:
     """Walk-forward meta-labelling for `spec`; write the sleeve layout; return the summary.
 
     Per fold (`fold_rows`): train on entries of train sessions, stop early on entries of
     stop sessions, score entries of the validation year. The summary also gets
-    `control_dsr_gain` = DSR(filtered) - DSR(control) at `trials` (default: the grid size)
-    and the variant's day count.
+    `control_dsr_gain` = DSR(filtered) - DSR(control) at `trials` (default: the grid size;
+    pass the ledger count so it matches the ledger), `dsr_trials`, and `passed` also requires
+    with `control_dsr_gain > 0`. A fold with no train, stop or validation entry raises
+    `ValueError` unless `allow_empty` (smoke runs), which logs and skips it.
     """
     seed = spec.seed if seed is None else seed
     shape = np.asarray(bars.opens).shape
@@ -226,6 +238,9 @@ def run_meta(
         train, stop, valid = fold_rows(bars.dates, year)
         sel = [np.isin(day_index, part) for part in (train, stop, valid)]
         if not all(m.any() for m in sel) or len(valid) == 0:
+            if not allow_empty:
+                raise ValueError(f"fold {year}: empty train, stop or validation entry set")
+            log(f"{spec.name}: fold {year} skipped (empty train, stop or validation set)")
             continue
         p = _fit_predict(
             x[sel[0]], y[sel[0]], x[sel[1]], y[sel[1]], x[sel[2]], seed, rounds, threads
@@ -265,6 +280,9 @@ def run_meta(
     summary["control_dsr_gain"] = deflated_sharpe(
         summary["mean_sharpe"], count, summary["days"]
     ) - deflated_sharpe(control_sharpe, count, summary["days"])
+    summary["dsr_trials"] = count
+    summary["control_passed_gate"] = bool(summary["control_dsr_gain"] > 0)
+    summary["passed"] = bool(summary["passed"] and summary["control_passed_gate"])
     path = Path(out) / summary["variant"] / "summary.json"
     path.write_text(json.dumps(summary, indent=2))
     return summary
@@ -283,13 +301,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--summarize", action="store_true")
     parser.add_argument("--expected", type=int, default=len(GRID))
+    parser.add_argument(
+        "--trials", type=int, help="DSR trials for the control gain (default: ledger + 6)"
+    )
     parser.add_argument("--record", type=Path, metavar="LEDGER", help="append ledger rows")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     """Run the selected variants of the universe, or summarize `--out`."""
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.summarize:
         result = wave2_summarize(
             args.out,
@@ -300,10 +322,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps({"trials": result["trials"], "pbo": result["pbo"]}))
         return 0
+    from ..ideas.harness import ledger_trials
     from .hold21 import broad_market_check
-    from .sleeve_search import load_development, universe_symbols
+    from .sleeve_search import LEDGER, load_development, universe_symbols
     from .universe import read_symbol_file
 
+    if args.universe == "broad" and not args.symbols_file:
+        parser.error("--universe broad needs --symbols-file")
+    chosen = [s for s in GRID if s.universe == args.universe]
+    if args.variants:
+        if any(not 0 <= i < len(GRID) for i in args.variants):
+            parser.error(f"--variants must be GRID indices 0..{len(GRID) - 1}")
+        chosen = [GRID[i] for i in args.variants]
+        if any(s.universe != args.universe for s in chosen):
+            parser.error(f"--variants must all be {args.universe!r} variants")
+    trials = args.trials if args.trials is not None else ledger_trials(LEDGER) + len(GRID)
     if args.universe == "broad":
         broad_market_check(args.root)
     symbols = list(read_symbol_file(args.symbols_file)) if args.symbols_file else universe_symbols()
@@ -313,9 +346,6 @@ def main(argv: list[str] | None = None) -> int:
     bars, frame, spreads = load_development(
         args.root, symbols, default_bps=args.half_spread_default
     )
-    chosen = [s for s in GRID if s.universe == args.universe]
-    if args.variants:
-        chosen = [GRID[i] for i in args.variants]
     for spec in chosen:
         s = run_meta(
             spec,
@@ -326,6 +356,8 @@ def main(argv: list[str] | None = None) -> int:
             years=years,
             rounds=rounds,
             threads=args.threads,
+            trials=trials,
+            allow_empty=args.smoke,
         )
         print(f"{spec.name} {s['variant']} passed={s['passed']} gain={s['control_dsr_gain']:+.3f}")
     return 0

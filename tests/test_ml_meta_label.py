@@ -170,3 +170,56 @@ def test_run_meta_writes_sleeve_layout_and_control_gain(tmp_path):
     m = json.loads((target / "fold-2019-metrics.json").read_text())
     assert {"control_sharpe", "control_daily_difference", "taken", "entries", "auc"} <= set(m)
     assert len(np.load(target / "oos-dates.npy")) == len(np.load(target / "oos-daily.npy"))
+
+
+def test_control_gate_blocks_a_pass_without_dsr_gain(tmp_path, monkeypatch):
+    bars, frame, spreads = _data()
+    real = meta_label.write_variant
+
+    def always_pass(*a, **k):
+        summary = real(*a, **k)
+        summary["passed"] = True
+        return summary
+
+    monkeypatch.setattr(meta_label, "write_variant", always_pass)
+    # tau 0 takes every entry, so the filtered series is the control: gain 0
+    s = run_meta(
+        MetaSpec("ml", 0.0, False),
+        bars,
+        frame,
+        spreads,
+        out=tmp_path,
+        years=(2020,),
+        rounds=20,
+        trials=40,
+    )
+    assert s["control_dsr_gain"] == pytest.approx(0.0, abs=1e-9)
+    assert s["control_passed_gate"] is False and s["passed"] is False
+    saved = json.loads((tmp_path / s["variant"] / "summary.json").read_text())
+    assert saved["passed"] is False and saved["dsr_trials"] == 40
+
+
+def test_empty_fold_raises_unless_allowed(tmp_path):
+    bars, frame, spreads = _data()
+    with pytest.raises(ValueError, match="fold 2016"):
+        run_meta(GRID[0], bars, frame, spreads, out=tmp_path, years=(2016,), rounds=20)
+    logs = []
+    run_meta(
+        GRID[0],
+        bars,
+        frame,
+        spreads,
+        out=tmp_path,
+        years=(2016, 2020),
+        rounds=20,
+        allow_empty=True,
+        log=logs.append,
+    )
+    assert any("2016" in line for line in logs)
+
+
+def test_cli_guards(tmp_path):
+    with pytest.raises(SystemExit):
+        meta_label.main(["--universe", "broad", "--out", str(tmp_path)])
+    with pytest.raises(SystemExit):
+        meta_label.main(["--universe", "ml", "--variants", "3", "--out", str(tmp_path)])
