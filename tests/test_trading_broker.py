@@ -1,6 +1,7 @@
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -851,3 +852,54 @@ def test_a_split_that_leaves_a_sleeve_a_non_terminating_quantity_is_refused(tmp_
         assert saved["b/NVDA"]["account"]["position"] == "2"
     finally:
         broker.close()
+
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def _resave(tmp_path, fixture, exchange):
+    """Write `fixture` as a checksummed state file, restore, reconcile, save; the new state."""
+    import hashlib
+
+    from hft.state import AccountStateStore
+
+    store = AccountStateStore("paper-1", "broker-paper", root=tmp_path)
+    body = json.dumps(fixture, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    store.path.write_text(
+        json.dumps({"state": fixture, "sha256": hashlib.sha256(body.encode()).hexdigest()})
+    )
+    broker = portfolio(tmp_path, exchange)
+    try:
+        assert broker.reconcile()
+        broker.save()
+        return broker, json.loads(store.path.read_text())["state"]
+    finally:
+        broker.close()
+
+
+def test_checked_in_state_in_the_live_bots_format_round_trips_exactly(tmp_path):
+    """The layout the legacy bots save today: plain symbol keys, booked `split_ids` and a
+    populated `extra` (account guard, guard session, a runner key). Restore, reconcile and
+    save must give the same JSON; the exchange still reports the booked split rows."""
+    current = json.loads((FIXTURES / "portfolio-broker-state.json").read_text())
+    assert set(current["books"]) == {"NVDA", "AAPL"} and current["split_ids"]
+    assert {"guard", "guard_session", "momentum"} <= current["extra"].keys()
+    exchange = Exchange(cash="845.229200")
+    exchange.positions["NVDA"] = Decimal("12.381664")
+    exchange.activities = SPLIT  # already booked: must not be applied a second time
+    broker, saved = _resave(tmp_path, current, exchange)
+    assert broker.book("NVDA").account.position == Decimal("12.381664")
+    assert saved == current
+
+
+def test_checked_in_pre_split_ids_state_migrates_by_adding_split_ids(tmp_path):
+    """An older layout without `split_ids` (and an empty `extra`) restores, reconciles and
+    re-saves unchanged except for the `split_ids` list the broker now always writes."""
+    legacy = json.loads((FIXTURES / "portfolio-broker-legacy-state.json").read_text())
+    assert "split_ids" not in legacy and set(legacy["books"]) == {"NVDA", "AAPL"}
+    exchange = Exchange(cash="700.030000")
+    exchange.positions["NVDA"] = Decimal("2.999700")
+    broker, saved = _resave(tmp_path, legacy, exchange)
+    assert broker.book("NVDA").account.position == Decimal("2.999700")
+    assert saved == {**legacy, "split_ids": []}

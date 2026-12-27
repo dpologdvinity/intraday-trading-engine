@@ -325,13 +325,14 @@ def test_allocator_sees_only_completed_sessions(tmp_path, monkeypatch):
     broker, runner, _ = make(tmp_path, clock, Exchange(clock, quotes))
     run(broker, runner, clock.now + 2 * MINUTE)
     (evidence,) = seen
-    assert evidence["momentum"].paper_daily == pytest.approx([0.1])  # (210 - 200) / 100
-    assert evidence["momentum"].tracked_daily == pytest.approx([0.1])
+    # Denominator max(capital, held value) at the first mark: (210 - 200) / max(100, 200).
+    assert evidence["momentum"].paper_daily == pytest.approx([0.05])
+    assert evidence["momentum"].tracked_daily == pytest.approx([0.05])
     assert len(evidence["momentum"].validation_daily) == 0
     assert "fallback" not in evidence  # the fallback takes the remainder
     # Once the session is over, its mark counts.
     later = runner.paper_daily("momentum", before="2025-01-07")
-    assert later == pytest.approx([0.1, 0.5])  # (260 - 210) / 100
+    assert later == pytest.approx([0.05, 50 / 210])  # (260 - 210) / max(100, 210)
 
 
 def test_restart_mid_session_does_not_resend_attempted_entries(tmp_path):
@@ -813,3 +814,193 @@ def test_an_overnight_book_still_refuses_a_buy_while_long(tmp_path):
     decision = book.submit_order("buy", Decimal(1), "day", LIVE["AAPL"], clock(), limit=Decimal(76))
     assert (decision.allowed, decision.reason) == (False, "already_long")
     broker.close()
+
+
+def _marks(tmp_path, sleeve, symbol):
+    return [r for r in rows(tmp_path, sleeve, symbol) if r["event"] == "equity" and "session" in r]
+
+
+def test_a_defunded_sleeve_writes_one_closing_mark_after_its_exit_fill(tmp_path):
+    """The exit link (with its costs) enters `paper_daily`; nothing is marked afterwards."""
+    clock, exchange = _bought_on_day_one(tmp_path)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.state["weights"]["momentum"] = 0.0
+    run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    marks = _marks(tmp_path, "momentum", "AAPL")
+    assert [(m["session"], Decimal(m["position"]) > 0) for m in marks] == [
+        ("2025-01-06", False),  # marked before the buy filled
+        ("2025-01-07", True),  # the session's mark, before the exit filled
+        ("2025-01-07", False),  # the closing mark after the fill
+    ]
+    closing = marks[-1]
+    account = broker.book("momentum", "AAPL").account
+    assert Decimal(closing["equity"]) == account.cash and Decimal(closing["sleeve_capital"]) == 0
+    assert "momentum" not in runner.state.get("closing", {})
+    assert closing["session"] == "2025-01-07"
+    daily = runner.paper_daily("momentum", before="2025-01-08")
+    first = sum(Decimal(m["equity"]) for m in marks[:1]) + sum(
+        Decimal(_marks(tmp_path, "momentum", s)[0]["equity"]) for s in ("AMD", "BAC")
+    )
+    total = account.cash + sum(broker.book("momentum", s).account.cash for s in ("AMD", "BAC"))
+    capital = Decimal(marks[0]["sleeve_capital"])
+    assert len(daily) == 1 and daily[0] == pytest.approx(float((total - first) / capital))
+    before = len(_marks(tmp_path, "momentum", "AAPL"))
+    runner._closing_marks(DAY2.open_ns + 40 * MINUTE)  # no second closing mark
+    assert len(_marks(tmp_path, "momentum", "AAPL")) == before
+
+
+def test_a_closing_mark_in_a_later_session_is_measured_on_the_last_capital(tmp_path):
+    """Links divide by max(capital, held value) at their first mark (the sleeve_return rule):
+    a capital-0 mark that still held is measured on what it held; a flat one starts none."""
+    marks = {  # session -> symbol -> (equity, held value)
+        "2025-01-06": {"AAPL": (100.0, 100.0)},
+        "2025-01-07": {"AAPL": (110.0, 110.0)},
+        "2025-01-08": {"AAPL": (105.0, 0.0)},
+        "2025-02-03": {"AAPL": (105.0, 0.0)},  # refunded weeks later: no link across the gap
+    }
+    capital = {"2025-01-06": 200.0, "2025-01-07": 0.0, "2025-01-08": 0.0, "2025-02-03": 200.0}
+    returns = PortfolioRunner._paper_returns(marks, capital)
+    assert returns == {"2025-01-07": pytest.approx(0.05), "2025-01-08": pytest.approx(-5 / 110)}
+    held_more = PortfolioRunner._paper_returns(
+        {"a": {"X": (300.0, 300.0)}, "b": {"X": (330.0, 330.0)}}, {"a": 200.0, "b": 200.0}
+    )
+    assert held_more == {"b": pytest.approx(0.1)}  # held 300 above capital 200
+
+
+def test_the_shadow_broker_client_reaches_no_mutating_endpoint(tmp_path):
+    """Only GET requests pass; every other method and any other helper raises."""
+    from hft.trading.portfolio_runner import ReadOnlyClient, ShadowOrderError
+
+    class Spy:
+        mode = "broker-paper"
+
+        def __init__(self):
+            self.seen = []
+
+        def request(self, method, path, body=None):
+            self.seen.append((method, path))
+            return {"is_open": False}
+
+        def submit_order(self, *args):  # a mutation helper a richer client might have
+            self.seen.append(("submit", args))
+
+    spy = Spy()
+    broker = ShadowBroker(
+        spy,
+        {("momentum", "AAPL"): Decimal(100)},
+        Costs(0, 0),
+        run_dir=tmp_path,
+        identity="run",
+        clock=lambda: 0,
+    )
+    try:
+        assert isinstance(broker.client, ReadOnlyClient)
+        broker.refresh()
+        assert broker.client.request("GET", "/v2/calendar") == {"is_open": False}
+        for method in ("POST", "DELETE", "PATCH", "PUT", "get"):
+            with pytest.raises(ShadowOrderError):
+                broker.client.request(method, "/v2/orders", {"symbol": "AAPL"})
+        with pytest.raises(ShadowOrderError):
+            broker.client.request("GET", "/v2/orders", {"symbol": "AAPL"})  # a body: not a read
+        with pytest.raises(ShadowOrderError):
+            broker.client.submit_order("AAPL")
+        assert broker.client.mode == "broker-paper"
+        assert spy.seen == [("GET", "/v2/clock"), ("GET", "/v2/calendar")]
+    finally:
+        broker.close()
+
+
+def test_a_crash_between_the_allocator_row_and_the_save_leaves_one_row(tmp_path):
+    """On restart the allocation is made again (no weights were saved) but not re-logged."""
+    write_series(tmp_path, PROBATION_SERIES)
+    clock = Clock(PRE_OPEN)
+    exchange = Exchange(clock, quotes)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.session_id = DAY1.session_id
+
+    def crash():
+        raise Crash
+
+    broker.save = crash
+    with pytest.raises(Crash):
+        runner._allocate(DAY1.session_id)
+    broker.close()
+    assert [r["session"] for r in allocator_rows(tmp_path)] == ["2025-01-06"]
+    clock.now += MINUTE
+    broker, runner, _ = make(tmp_path, clock, exchange)  # restarted the same morning
+    assert not runner.state["weights"]  # the crash lost the applied weights
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    assert runner.state["weights"] and runner.state["allocation"]["session"] == "2025-01-06"
+    assert [r["session"] for r in allocator_rows(tmp_path)] == ["2025-01-06"]
+
+
+def test_an_allocator_row_after_a_torn_line_starts_on_its_own_line(tmp_path):
+    from hft.portfolio.allocator import Allocation, AllocatorLog
+
+    path = tmp_path / "allocator.jsonl"
+    path.write_text('{"session": "2025-01-06"}\n{"sess')  # the process died mid-write
+    log = AllocatorLog(path)
+    assert log.sessions() == {"2025-01-06"}
+    log.append("2025-01-13", Allocation({}, 1.0, {}), {})
+    lines = path.read_text().splitlines()
+    assert lines[1] == '{"sess' and json.loads(lines[2])["session"] == "2025-01-13"
+    assert log.sessions() == {"2025-01-06", "2025-01-13"}
+
+
+def test_an_unpriced_mark_refetches_and_notes_at_most_on_the_retry_cadence(tmp_path):
+    """Ticking every second for two minutes with a failing quote fetch: the mark asks for a
+    price once per PRICE_RETRY_NS, and the fetch error is noted at most once a minute."""
+    from hft.trading.portfolio_runner import PRICE_RETRY_NS
+
+    clock, exchange = _bought_on_day_one(tmp_path)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.state["weights"]["momentum"] = 0.05
+    runner.state["marked"] = None
+    runner.today_session = runner.bars_session = "2025-01-07"
+    runner.today = history("2025-01-06")
+    runner.last_prices = {}
+    calls = []
+
+    def failing(symbols):
+        calls.append(clock())
+        raise OSError("rate limited")
+
+    runner.prices = failing
+    start = DAY2.open_ns + MINUTE
+    for second in range(120):
+        clock.now = start + second * NS
+        runner._mark(DAY2, clock.now)
+    broker.close()
+    assert runner.state.get("marked") is None
+    assert len(calls) == 120 * NS // PRICE_RETRY_NS
+    quality = [r["reason"] for r in rows(tmp_path, "momentum", "AAPL") if r["event"] == "quality"]
+    assert sum(r.startswith("price: rate limited") for r in quality) == 2
+    assert sum("no trade price for held AAPL" in r for r in quality) == 1
+
+
+def test_a_restart_between_the_exit_fill_and_the_closing_mark_keeps_its_session(tmp_path):
+    """The flag carries the exit's session: the mark lands there even before the next window."""
+    clock, exchange = _bought_on_day_one(tmp_path)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    runner.state["weights"]["momentum"] = 0.0
+    runner._closing_marks = lambda now: None  # dies before the closing mark is written
+    run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    assert runner.state["closing"] == {"momentum": "2025-01-07"}
+    clock.now = DAY2.close_ns + 60 * MINUTE  # restarted after the close: no window, no session
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    assert runner.session_id is None
+    runner._closing_marks(clock.now)
+    broker.close()
+    closing = [m for m in _marks(tmp_path, "momentum", "AAPL") if m.get("closing")]
+    assert [m["session"] for m in closing] == ["2025-01-07"]
+    assert runner.state["closing"] == {}
+
+
+def test_a_stray_jsonl_file_does_not_decide_the_run_kind(tmp_path):
+    from hft.trading.command import check_run_kind
+
+    logs = tmp_path / "logs"
+    (logs / "momentum").mkdir(parents=True)
+    backup = EventLog(logs / "momentum" / "AAPL-backup.jsonl", clock=lambda: 1)
+    backup.write("start", event_ns=1, metadata={"shadow_only": True})
+    check_run_kind(tmp_path / "none", logs, shadow_only=False)  # not a journal: ignored

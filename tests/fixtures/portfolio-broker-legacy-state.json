@@ -1,0 +1,98 @@
+{
+  "account_id": "paper-1",
+  "books": {
+    "AAPL": {
+      "account": {
+        "cash": "200",
+        "cash_flows": [],
+        "costs": {
+          "commission": 0,
+          "slippage_bps": 0
+        },
+        "entry_fees": "0",
+        "entry_price": "0",
+        "execution_ids": [],
+        "fills": [],
+        "income": [],
+        "initial_cash": "200",
+        "opened": 0,
+        "opening_notional": "0",
+        "position": "0",
+        "realized_pnl": "0",
+        "roundtrip_pnl": "0",
+        "session_start_equity": "200",
+        "splits": [],
+        "trades": []
+      },
+      "pending": null,
+      "risk": {
+        "breaker_until": 0,
+        "day": null,
+        "day_start": null,
+        "halted": null,
+        "last_session_open": -1,
+        "order_times": [],
+        "peak": null,
+        "permanent_halt": false
+      }
+    },
+    "NVDA": {
+      "account": {
+        "cash": "0.030000",
+        "cash_flows": [],
+        "costs": {
+          "commission": 0,
+          "slippage_bps": 0
+        },
+        "entry_fees": "0",
+        "entry_price": "100",
+        "execution_ids": [
+          "hft-18383f12a6b14902874865839d32ea9b:2.999700"
+        ],
+        "fills": [
+          {
+            "client_order_id": "hft-18383f12a6b14902874865839d32ea9b",
+            "execution_id": "hft-18383f12a6b14902874865839d32ea9b:2.999700",
+            "fee": "0",
+            "price": "100",
+            "signed_quantity": "2.999700",
+            "timestamp_ns": 1735830000000000000
+          }
+        ],
+        "income": [],
+        "initial_cash": "300",
+        "opened": 1735830000000000000,
+        "opening_notional": "299.970000",
+        "position": "2.999700",
+        "realized_pnl": "0",
+        "roundtrip_pnl": "0",
+        "session_start_equity": "300",
+        "splits": [],
+        "trades": []
+      },
+      "pending": null,
+      "risk": {
+        "breaker_until": 0,
+        "day": "2025-01-02",
+        "day_start": "300.00",
+        "halted": null,
+        "last_session_open": 1735829999000000000,
+        "order_times": [
+          1735830000000000000
+        ],
+        "peak": "300.00",
+        "permanent_halt": false
+      }
+    }
+  },
+  "cash_anchor": {
+    "broker": "700.030000",
+    "fills": 1,
+    "ledger": "200.030000"
+  },
+  "extra": {},
+  "identity": "run-a",
+  "income_ids": [],
+  "mode": "broker-paper",
+  "remote_initial_cash": "1000"
+}

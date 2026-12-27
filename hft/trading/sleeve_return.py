@@ -21,8 +21,10 @@ index stand still while a sleeve has neither capital nor holdings.
 
 Limits, all reported as unavailable (`None`) rather than as zero: fewer than two marks, no
 link with a positive denominator, or consecutive marks over different sets of books. A
-sleeve that is defunded and flat writes no mark, so profit made after its last mark (the
-exit) is not measured until it marks again.
+defunded sleeve writes one closing mark once its exits have filled (`closing: true`, in the
+session of the last exit send), so its exit link and costs are measured; after that it is
+flat and unfunded, writes no mark, and its index stands still until it is funded again.
+`PortfolioRunner._paper_returns` uses the same denominator for the allocator's evidence.
 
 Several sleeves (the portfolio): each sleeve's links end at the session of their later mark;
 the portfolio return of a session is the summed profit of the links ending there over their

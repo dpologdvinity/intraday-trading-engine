@@ -10,6 +10,7 @@ saved state and journals; an unknown value is `None`, never zero.
 """
 
 import json
+import logging
 import math
 import re
 from decimal import Decimal
@@ -17,6 +18,39 @@ from pathlib import Path
 
 # A sleeve folder is a plain name (same rule as `hft.trading.broker.SLEEVE_NAME`).
 SLEEVE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+# A journal is named <SYMBOL>-<run start ns>.jsonl (replays: <SYMBOL>-<YYYY-MM-DD>.jsonl);
+# any other *.jsonl in a run folder (a backup, an export, `allocator.jsonl`) is not a
+# journal and is skipped by every reader.
+JOURNAL_NAME = re.compile(
+    r"(?P<symbol>[A-Za-z0-9.]+)-(?P<start>[0-9]+|[0-9]{4}-[0-9]{2}-[0-9]{2})\.jsonl"
+)
+LOG = logging.getLogger(__name__)
+
+
+def journal_symbol(path: Path) -> str:
+    """The symbol of a journal named by `JOURNAL_NAME` (ValueError for any other name)."""
+    match = JOURNAL_NAME.fullmatch(Path(path).name)
+    if match is None:
+        raise ValueError(f"not a journal name: {Path(path).name}")
+    return match["symbol"]
+
+
+def journal_paths(folder: Path, symbol: str | None = None, *, warn=None) -> list[Path]:
+    """The journals directly in `folder` (of `symbol` only when given), sorted by name.
+
+    Files that do not match `JOURNAL_NAME` are skipped; `warn(path)` is called for each
+    (default: a log warning), except `allocator.jsonl`, the runner's known plain log.
+    """
+    found = []
+    for path in sorted(Path(folder).glob("*.jsonl")):
+        match = JOURNAL_NAME.fullmatch(path.name)
+        if match is None:
+            if path.name != "allocator.jsonl":
+                (warn or (lambda p: LOG.warning("skipped non-journal file %s", p.name)))(path)
+            continue
+        if symbol is None or match["symbol"] == symbol:
+            found.append(path)
+    return found
 
 
 def _journals(log_dir: Path, symbol: str, sleeve: str | None = None):
@@ -25,7 +59,7 @@ def _journals(log_dir: Path, symbol: str, sleeve: str | None = None):
     `sleeve` is None for the legacy layout (journals directly in the run directory).
     """
     folder = log_dir if sleeve is None else log_dir / sleeve
-    return sorted(folder.glob(f"{symbol}-*.jsonl"), key=lambda p: p.stat().st_mtime)[::-1]
+    return sorted(journal_paths(folder, symbol), key=lambda p: p.stat().st_mtime)[::-1]
 
 
 def _last_equity_row(journals, tail):
@@ -149,7 +183,7 @@ def _mark_rows(log_dir: Path, sleeve: str):
     short by a write in progress is skipped.
     """
     rows = []
-    for path in sorted((log_dir / sleeve).glob("*.jsonl")):
+    for path in journal_paths(log_dir / sleeve):
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:

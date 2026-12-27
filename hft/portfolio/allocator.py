@@ -235,6 +235,20 @@ class AllocatorLog:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
 
+    def sessions(self) -> set[str]:
+        """Session ids of the rows already written; torn or foreign lines are skipped."""
+        if not self.path.is_file():
+            return set()
+        found = set()
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and isinstance(row.get("session"), str):
+                found.add(row["session"])
+        return found
+
     def append(
         self, session_id: str, allocation: Allocation, evidence_summary: dict[str, object]
     ) -> None:
@@ -247,5 +261,11 @@ class AllocatorLog:
             "evidence": evidence_summary,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # A line torn by a crash mid-write must not swallow this row: start a new line.
+        torn = False
+        if self.path.is_file() and self.path.stat().st_size:
+            with self.path.open("rb") as existing:
+                existing.seek(-1, 2)
+                torn = existing.read(1) != b"\n"
         with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
+            handle.write(("\n" if torn else "") + json.dumps(record, sort_keys=True) + "\n")

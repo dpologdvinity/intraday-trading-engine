@@ -78,7 +78,7 @@ def test_markdown_lists_picks_fill_prices_and_cumulative_results(tmp_path):
 
 def test_markdown_lists_market_days_without_journal_rows_as_not_running(tmp_path):
     days = {"2025-10-06": 1_759_757_400, "2025-10-08": 1_759_930_200}  # 09:30 ET
-    for name, day in (("A", "2025-10-06"), ("B", "2025-10-08")):
+    for name, day in (("1", "2025-10-06"), ("2", "2025-10-08")):
         log = EventLog(tmp_path / f"KO-{name}.jsonl", clock=lambda d=day: days[d] * NS)
         log.write("start", event_ns=1)
         log.write("picks", event_ns=1, session=day, picks=[], picked=False)
@@ -584,3 +584,41 @@ def test_portfolio_markdown_shows_a_multi_day_halt_from_the_saved_state(tmp_path
         "index -10.00% vs peak |"
     ) in text
     assert "| momentum | 0 | +0.00 | - | - | 0 | - | no halt |" in text
+
+
+def _write_strays(tmp_path):
+    """Non-journal JSON-lines files an owner might leave in a run folder."""
+    stray = json.dumps(
+        {
+            "event": "equity",
+            "session": "2025-10-09",
+            "symbol": "KO",
+            "equity": "999",
+            "sleeve_capital": "1",
+            "position": "0",
+        }
+    )
+    (tmp_path / "notes.jsonl").write_text("not json\n")
+    (tmp_path / "momentum" / "KO-backup.jsonl").write_text(stray + "\n")
+    (tmp_path / "momentum" / "export.jsonl").write_text(stray + "\n")
+
+
+def test_stray_non_journal_jsonl_files_are_skipped(tmp_path, capsys):
+    from hft.trading.status import _journals, _mark_rows
+
+    _write_portfolio_run(tmp_path)
+    _write_strays(tmp_path)
+    module = _module()
+    names = {p.name for _, _, p in module.journal_files(tmp_path)}
+    assert not names & {"notes.jsonl", "KO-backup.jsonl", "export.jsonl"}
+    assert "skipped" in capsys.readouterr().err
+    assert len(module.load_trades(tmp_path)) == 3
+    module.load_sessions(tmp_path)
+    module.load_open_lots(tmp_path)
+    marks = module.load_marks(tmp_path)
+    assert [(m.session, m.equity) for m in marks["momentum"]] == [
+        ("2025-10-08", 100),
+        ("2025-10-09", 99),
+    ]
+    assert {p.name for p in _journals(tmp_path, "KO", "momentum")} == {"KO-1.jsonl", "KO-3.jsonl"}
+    assert {r["equity"] for r in _mark_rows(tmp_path, "momentum")} == {"100", "99"}
