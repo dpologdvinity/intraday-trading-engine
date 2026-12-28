@@ -19,8 +19,8 @@ Artifacts are in `artifacts/tranche/`. The holdout (2023-2024) and test years we
   tranche starts every session, each at 1/hold of the sleeve.
 - Three variants: tranche momentum (126/21, top 10, hold 21), tranche accruals (top 25, hold 63)
   and an equal blend of the two.
-- Aligned monthly controls come from a second simulate on the same bars, so the comparison does not
-  mix data or cost bases.
+- Monthly controls come from a second simulate on the same bars, so the comparison does not mix data
+  or cost bases; they are compared on the aligned window (see Controls).
 - Series 2016-08-04 to 2022-12-30: 1,614 sessions. Blends use the sleeve sub-portfolio series at
   full notional. Excess is net return minus the gross equal-weight holding return of the same
   names; intervals are 98.75% shared moving-block bootstrap intervals of the mean excess; DSR is at
@@ -38,15 +38,24 @@ PBO is not estimable from three variants and is recorded as None; a missing PBO 
 
 ## Controls (reported, not trials)
 
-| Control | Excess bp/day | Sharpe |
-| --- | ---: | ---: |
-| Monthly momentum | +6.35 | 0.63 |
-| Monthly accruals | +4.92 | 0.86 |
-| Fallback sleeve | +2.47 | 0.31 |
+The monthly momentum control cannot trade until its first fill on 2017-02-02: the live 12-1 score
+needs the M-13 month-end close, so the full-window control carried 125 zero sessions that understated
+it (Sharpe 0.63 against 0.72 once aligned). The comparison therefore uses the aligned window
+(1,489 sessions from 2017-02-02), where all series cover the same dates.
 
-Harness reference Sharpes (momentum 1.30, accruals 1.37) are on the cohort basis and are not
-directly comparable with daily-series Sharpes. The earlier monthly blend scored Sharpe 0.88 and DSR
-0.21 over a shorter series (1,489 sessions from 2017-02-02).
+| Series (aligned, 1,489 sessions) | Excess bp/day | Sharpe | 3x bp/day |
+| --- | ---: | ---: | ---: |
+| Tranche momentum | +10.03 | 1.02 | +9.45 |
+| Monthly momentum | +7.61 | 0.72 | n/a |
+| Tranche accruals | +5.65 | 1.01 | +5.41 |
+| Monthly accruals | +4.80 | 0.82 | n/a |
+| Tranche equal blend | +7.84 | 1.16 | +7.43 |
+
+The fallback sleeve control scored +2.47 bp/day, Sharpe 0.31 on the full window. Harness reference
+Sharpes (momentum 1.30, accruals 1.37) are on the cohort basis and are not directly comparable with
+daily-series Sharpes. The earlier monthly blend scored Sharpe 0.88 and DSR 0.21 over a shorter series
+(1,489 sessions from 2017-02-02). The variant table above is unchanged (pre-registered window,
+1,614 sessions).
 
 ## Excess by year (bp per year)
 
@@ -62,35 +71,49 @@ directly comparable with daily-series Sharpes. The earlier monthly blend scored 
 
 ## Turnover
 
-Tranche momentum turns over 3.70% of sleeve capital per session and tranche accruals 0.60%. These
-are target turnover figures. Traded notional is slightly higher because held names are re-weighted
-to their target each session (about 0.5% per day extra in a synthetic check), unlike the harness's
-buy-and-hold cohorts.
+Averaged from the series start, tranche momentum turns over 4.03% of sleeve capital per session and
+tranche accruals 0.57%. These are target turnover figures. Traded notional is slightly higher because
+held names are re-weighted to their target each session, unlike the harness's buy-and-hold cohorts.
 
 ## What this means
 
-- Entry-date diversification lifts the momentum book's daily Sharpe by +0.39 (0.63 to 1.02) and
-  the 3x figure stays positive (+9.29 bp/day). That meets the spec's rule of +0.2 with 3x above zero.
-- Accruals improves by +0.17 (0.86 to 1.03), below the margin.
-- The equal blend reaches Sharpe 1.17 and DSR 0.50, against 0.88 and 0.21 for the monthly blend.
+- On the aligned window, tranche momentum scores Sharpe 1.02 against 0.72 for the monthly control
+  (+0.30), with 3x still positive (+9.45 bp/day). Tranche accruals scores 1.01 against 0.82 (+0.19).
+- The equal blend reaches Sharpe 1.16 (3x +7.43 bp/day).
 - No variant clears the 0.9 DSR gate, and PBO is not estimable.
-- Caveat: the tranche momentum signal is the harness's 126/21 daily lookback, while the monthly
-  control uses month-end M-2/M-13 closes. Part of the lift may come from the signal definition
-  rather than entry-date diversification alone. A clean control (a monthly sleeve on the 126/21
-  definition) is the follow-up to run before any live switch.
+- The pre-registered comparison confounds structure with signal: the tranche sleeve uses the
+  harness 126/21 score, the monthly control the trading module's 12-1 month-end score.
+
+### Post-hoc check (not pre-registered)
+
+The final code reviewer ran a read-only 2x2 on the same development bars at 1x costs, aligned from
+2017-02-02, crossing signal definition with structure. Monthly 12-1 (month-end M-13..M-2 closes, the
+live sleeve's definition): Sharpe 0.72. Tranche 12-1: 0.78. Monthly 6-1 (the harness 126/21
+lookback): 0.88. Tranche 6-1: 1.02. Entry-date diversification therefore adds +0.06 to +0.14 and the
+signal definition adds +0.16 to +0.24. This was an unregistered look at development data only (never
+holdout or test); nothing was recorded from it. It is reported so the reader can weigh the
+pre-registered comparison correctly. The figures are the reviewer's and are not in `summary.json`.
 
 ## Decision
 
-Per the spec, the momentum sleeve should move to daily tranches in a separate plan (runner tranche
-mode and a fresh validation series for the allocator; the funding tiers are unchanged). Accruals
-stays monthly. The real portfolio run starting 2026-12-29 begins on the monthly sleeve as
-scheduled. Nothing is frozen or deployed; holdout and test years are unopened.
+The pre-registered comparison confounded structure with signal. Structure alone adds +0.06 to +0.14,
+below the spec's +0.2 bar, so the live momentum sleeve does not move to tranches and accruals stays
+monthly. All three variants pass the ledger rule; none clears the 0.9 gate. The real portfolio run
+starting 2026-12-29 begins on the monthly sleeves as scheduled. Nothing is frozen or deployed;
+holdout and test years are unopened.
+
+Follow-up, an owner decision item (not done): the live MomentumSleeve trades the 12-1 month-end
+signal while the ledger's validated lead is momentum 126/21. Aligning the live sleeve to the ledger
+definition needs its own pre-registration (a monthly 126/21 validation series for the allocator). A
+tranche re-test with the signal held fixed would be the clean structural test.
 
 ## Disclosures
 
 - Survivorship: current constituents are applied back to 2016. Statistics are excess over
   equal-weight holding of the same names.
 - Names are re-weighted daily, and gated names enter late.
+- Expired tranches: found in the final review, the sleeves now sell expired names when no tranche
+  is live (zero-weight targets for one row). It was not triggered in the real run.
 - Sleeve-row ledger layout as in the two-sleeve combination results.
 - Intervals use the shared block bootstrap.
 - `--record` was run once; never run it again. To reproduce, use the two commands above.

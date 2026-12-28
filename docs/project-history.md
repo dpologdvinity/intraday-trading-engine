@@ -556,10 +556,13 @@ recover part of the gap. The spec's prior: Sharpe 1.0 to 1.2, about 3x the risk,
 **Method.** Spec `docs/specs/2026-12-28-tranche-sleeves-preregistration.md`. Tranche timing r /
 r+1 / r+hold+1; three variants (momentum hold 21, accruals hold 63, equal blend); aligned monthly
 controls from a second simulate on the same bars; 1,614 sessions 2016-08-04 to 2022-12-30; 373 trials.
-**Result.** All three pass the ledger rule, none clears the gate. Momentum Sharpe 0.63 to 1.02
-(+0.39, 3x +9.29 bp/day), accruals 0.86 to 1.03 (+0.17), equal blend 1.17 with DSR 0.50 (monthly
-blend 0.88, 0.21). PBO not estimable. Caveat: the tranche signal uses the 126/21 daily lookback and
-the monthly control month-end closes, so some lift may be the signal definition.
-**Decision.** Momentum should move to daily tranches in a separate plan, after a monthly control
-on the 126/21 definition; accruals stays monthly; the real run starts on the monthly sleeve.
+**Result.** All three pass the ledger rule, none clears the gate (pre-registered window unchanged).
+On the aligned window (1,489 sessions from 2017-02-02; the monthly control's first fill): momentum
+Sharpe 0.72 to 1.02 (+0.30, 3x +9.45 bp/day), accruals 0.82 to 1.01 (+0.19), equal blend 1.16. PBO not
+estimable. Turnover 4.03% and 0.57% of sleeve capital per session.
+**Post-hoc (reviewer, unregistered, development data only).** 2x2 of signal x structure: monthly 12-1
+0.72, tranche 12-1 0.78, monthly 6-1 0.88, tranche 6-1 1.02: structure +0.06..+0.14, signal +0.16..+0.24.
+**Decision (corrected).** The comparison confounded structure with signal; structure alone is below
+the +0.2 bar, so the live momentum sleeve stays monthly, as does accruals. Owner item: align the live
+12-1 sleeve to the ledger's 126/21 (needs a pre-registration) and re-test tranches with the signal fixed.
 Nothing frozen, holdout and test unread. Results: `docs/tranche-sleeves-results.md`.
