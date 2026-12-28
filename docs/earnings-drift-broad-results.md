@@ -33,9 +33,17 @@ Artifacts are in `artifacts/earnings-broad/`. The holdout (2023-2024) and test y
 **Reproduction.** Experiment 22's hold-5 rule on its 60 ML stocks gave +14.6 bp per trade
 (777 trades) against +14.9, inside the 5 bp trigger. The code reproduces the predecessor.
 
+The two bases differ. The +14.6 bp is experiment 22's per-trade statistic: every trade counts
+equally, net minus the gross equal-weight benchmark. It is the pre-registered trigger
+comparator. The matching control variant's summary shows +8.4 bp on the wave-2 per-entry-day
+cohort basis, where each entry day's cohort mean counts once. That basis is used by every
+scored table below. Days with many simultaneous events count once on the cohort basis and
+many times per trade, so the two means differ.
+
 ## Ten variants
 
-Trades are at 1x costs. Intervals are the ledger's 98.75% bootstrap interval on excess bp per trade. Every variant fails the
+Trades are at 1x costs. Intervals are the 98.75% moving-block bootstrap interval of the pooled excess over holding on
+the cohort basis (`hft/ml/wave2.py`). Every variant fails the
 pre-registered rule and the DSR gate (trial count 350, PBO 0.45).
 
 | Variant | Hold | Trades | Net bp | Interval | 3x net | Excess | Sharpe | DSR |
@@ -107,7 +115,7 @@ deployed, and the holdout and test years remain unread.
 - **Companyfacts manifest** covers the latest full-universe call. One symbol had no file.
 - **52/53-week filers** can create duplicate quarter keys. Counting seasonal differences per
   CIK and quarter-end year gives more than four in 15 name-years (15 of 490 files) in
-  2016-2022. That is about 15 of roughly 3,400 name-years, a small share.
+  2016-2022. The count is approximate. That is about 15 of roughly 3,400 name-years, a small share.
 - **Ledger rows** carry signal `sleeve` with an idea cell starting `earnings` and the broad
   marker; the ledger parser accepts only registered signals.
 - **Calendar.** `data/ml/calendar.json` was checked identical to the broad root's calendar.
