@@ -15,6 +15,7 @@ Three pieces:
   `1DayRaw` series, reusing `hft.ml.download` (no new HTTP code). It never touches `1Min`.
 """
 
+import time
 from collections.abc import Callable, Sequence
 from datetime import date
 from functools import partial
@@ -23,6 +24,7 @@ from typing import Any
 
 import numpy as np
 
+from ..history import HistoryError
 from ..ideas.signals import Bars
 from ..ml.download import (
     REFRESH_LOCK_TIMEOUT,
@@ -36,6 +38,8 @@ from ..ml.features import _day
 from ..ml.prices import adjustment_factors
 from ..ml.universe import DATA_START, UNIVERSE
 
+PACED_ABOVE = 100  # symbol sets up to this size keep the unpaced behaviour
+PACE_SECONDS = 0.35  # about 170 requests a minute, under the 200/min data limit
 BENCHMARKS = ("SPY", "QQQ")  # the sleeves use these as benchmarks, so they are always kept
 
 
@@ -116,6 +120,8 @@ def refresh_daily(
     client: Any = None,
     log: Callable[..., Any] = print,
     lock_timeout: float = REFRESH_LOCK_TIMEOUT,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], Any] = time.sleep,
 ) -> None:
     """Download `1Day` and `1DayRaw` through `end` for `symbols` plus SPY and QQQ.
 
@@ -125,6 +131,13 @@ def refresh_daily(
     exists. Never touches `1Min`. Holds `hft.ml.download.refresh_lock` throughout; when
     another refresh holds it longer than `lock_timeout` seconds, one warning is logged and
     the refresh is skipped, so the runner trades on the data already on disk.
+
+    A `HistoryError` for one symbol (retries exhausted) is logged and the remaining
+    symbols are still refreshed; one `HistoryError` naming every failed symbol is raised
+    at the end, after the manifest rewrite, so the runner's retry still triggers while the
+    other files are current. Above `PACED_ABOVE` symbols, download calls start at least
+    `PACE_SECONDS` apart (a refresh fetches about one request per call: only the last
+    stored year), keeping a 493-name refresh under Alpaca's 200 requests a minute.
     """
     root = Path(root)
     wanted = sorted({*symbols, *BENCHMARKS})
@@ -134,10 +147,35 @@ def refresh_daily(
         if not locked:
             log(f"warning: refresh lock busy for {lock_timeout:.0f} s; using the data on disk")
             return
+        paced = len(wanted) > PACED_ABOVE
+        last_call = [None]
+
+        def pace() -> None:
+            if paced and last_call[0] is not None:
+                wait = PACE_SECONDS - (clock() - last_call[0])
+                if wait > 0:
+                    sleep(wait)
+            last_call[0] = clock()
+
+        failed: list[str] = []
         for symbol in wanted:
-            # An empty window list is enough: only minute bars are cut at session closes.
-            download_bars(
-                symbol, "1Day", starts.get(symbol, DATA_START), end, root, client=client, windows=[]
-            )
-        download_raw_daily(root, wanted, client=client, log=partial(log), end=end)
+            try:
+                pace()
+                # An empty window list is enough: only minute bars are cut at session closes.
+                download_bars(
+                    symbol,
+                    "1Day",
+                    starts.get(symbol, DATA_START),
+                    end,
+                    root,
+                    client=client,
+                    windows=[],
+                )
+                pace()
+                download_raw_daily(root, [symbol], client=client, log=partial(log), end=end)
+            except HistoryError as error:
+                log(f"{symbol:<6} refresh failed: {error}; continuing with the others")
+                failed.append(symbol)
         _refresh_manifest(root)
+        if failed:
+            raise HistoryError(f"daily refresh failed for {len(failed)} symbols: {failed}")

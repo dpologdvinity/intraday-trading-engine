@@ -220,3 +220,87 @@ def test_refreshers_skip_the_refresh_when_the_lock_stays_busy(tmp_path, monkeypa
     assert calls == []  # nothing downloaded: both use the data on disk
     assert len(logged) == 1 and "refresh lock busy" in logged[0]
     assert capsys.readouterr().out.count("refresh lock busy") == 1
+
+
+class _FailingClient(_Client):
+    """`_Client` whose requests for one symbol exhaust their retries."""
+
+    def __init__(self, bad: str) -> None:
+        super().__init__()
+        self.bad = bad
+
+    def get(self, url: str, params: dict) -> dict:
+        if f"/stocks/{self.bad}/" in url:
+            from hft.history import HistoryError
+
+            raise HistoryError("history GET failed after bounded retries")
+        return super().get(url, params)
+
+
+def test_one_failing_symbol_does_not_stop_the_others(tmp_path):
+    from hft.history import HistoryError
+
+    (tmp_path / "manifest.json").write_text("{}\n")
+    logged: list[str] = []
+    with pytest.raises(HistoryError, match="BBB"):
+        refresh_daily(
+            tmp_path,
+            ["AAA", "BBB", "CCC"],
+            end=date(2024, 1, 4),
+            client=_FailingClient("BBB"),
+            log=logged.append,
+        )
+    for symbol in ("AAA", "CCC", "SPY", "QQQ"):
+        for folder in ("1Day", "1DayRaw"):
+            assert (tmp_path / folder / symbol / "2024.parquet").exists(), (folder, symbol)
+    assert any("BBB" in line and "refresh failed" in line for line in logged)
+    assert "1Day/CCC/2024.parquet" in json.loads((tmp_path / "manifest.json").read_text())
+
+
+class _FakeTime:
+    def __init__(self) -> None:
+        self.now, self.slept = 0.0, []
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+@pytest.mark.parametrize(("count", "paced"), [(98, False), (101, True)])
+def test_pacing_only_above_100_symbols(tmp_path, monkeypatch, count, paced):
+    from hft.portfolio import live_bars
+
+    calls = []
+    monkeypatch.setattr(live_bars, "download_bars", lambda *a, **k: calls.append(a[0]))
+    monkeypatch.setattr(live_bars, "download_raw_daily", lambda *a, **k: None)
+    monkeypatch.setattr(live_bars, "_refresh_manifest", lambda root: None)
+    fake = _FakeTime()
+    symbols = [f"S{i:03d}" for i in range(count)]  # plus SPY and QQQ
+    refresh_daily(
+        tmp_path,
+        symbols,
+        end=date(2024, 1, 4),
+        log=lambda *a: None,
+        clock=fake.clock,
+        sleep=fake.sleep,
+    )
+    assert len(calls) == count + 2
+    if paced:
+        assert len(fake.slept) == 2 * (count + 2) - 1
+        assert all(abs(s - live_bars.PACE_SECONDS) < 1e-9 for s in fake.slept)
+    else:
+        assert fake.slept == []
+
+
+def test_load_live_bars_tolerates_a_raw_file_one_session_stale(tmp_path):
+    days = ["2024-01-02", "2024-01-03", "2024-01-04"]
+    for symbol in ("AAA", "BBB"):
+        _write(tmp_path, "1Day", symbol, [(d, 50.0) for d in days])
+    _write(tmp_path, "1DayRaw", "AAA", [(d, 100.0) for d in days])
+    _write(tmp_path, "1DayRaw", "BBB", [(d, 100.0) for d in days[:2]])  # one session stale
+    bars = load_live_bars(tmp_path, ["AAA", "BBB"], through="2024-01-04")
+    assert bars.factors is not None and bars.factors[-1, 0] == 2.0
+    assert bars.factors[:, 1].tolist() == [2.0, 2.0, 2.0]  # last known factor carried
