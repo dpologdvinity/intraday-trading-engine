@@ -75,3 +75,13 @@ variants and both controls.
 $0; two backtests over 493 names and seven years (minutes on CPU). Artifacts
 `artifacts/combo/` (git-ignored); results `docs/two-sleeve-combination-results.md`; history
 entry; ledger rows. Nothing frozen or deployed by this spec.
+
+## Amendment (2026-12-28, before any run)
+
+Ledger rows use the sleeve-row layout (per-day units: mean net in bp/day, a "98.75%/day: a .. b
+bp" interval, 3x and excess in bp/day), not the rule-row layout: the variants are daily return
+series, not entry cohorts, and per-trade units would mislabel them. `combo` is registered in
+`hft.ml.wave2.SLEEVE_METHODS` for that purpose. The bootstrap interval is computed by the shared
+`hft.ml.rule_tests.block_interval` (block 21, 98.75%, 10,000 resamples, seed 0) so the numbers
+match every other ledger row's convention. Parameters, variants, pass rule and trial count are
+unchanged.
