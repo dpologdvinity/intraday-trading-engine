@@ -531,3 +531,19 @@ filters are negative. Controls: any Form 4 -6.5 bp, sales -6.8 bp.
 **Decision.** The insider lever is closed for long-only daily execution under these costs.
 Nothing frozen or deployed, holdout and test years unread. Results:
 `docs/insider-purchases-results.md`.
+
+## 2026-12-28: two-sleeve combination (momentum + low accruals)
+
+**Idea.** Broad-universe momentum (DSR 0.64) and low accruals (DSR 0.73) each pass the ledger rule
+but miss the 0.9 gate. Blending two sleeves with excess correlation rho scales Sharpe by about
+sqrt(2/(1+rho)), so the blend might clear the gate. The spec's prior was DSR about 0.8, expected to fail.
+**Method.** Spec `docs/specs/2026-12-28-two-sleeve-combination-preregistration.md`. One plan-1
+backtest per cost multiple with both sleeves and the fallback; series 2017-02-02 to 2022-12-30
+(1,489 sessions); equal and inverse-volatility blends of the full-notional sleeve series, not the
+allocator's probation weights. 370 trials.
+**Result.** Both blends pass the ledger rule (equal +6.20 bp/day excess, interval +0.27 to +12.40,
+3x +5.96, Sharpe 0.88, DSR 0.21; inverse-vol +6.15, Sharpe 0.92, DSR 0.23). Excess correlation is
++0.437. The backtested sleeve Sharpes (0.72, 0.82) are far below the ledger's cohort-basis 1.30
+and 1.37. PBO is not estimable from two variants (None, never funds).
+**Decision.** No combined-funding proposal; the combination lever is closed. Nothing frozen or
+deployed, holdout and test years unread. Results: `docs/two-sleeve-combination-results.md`.
