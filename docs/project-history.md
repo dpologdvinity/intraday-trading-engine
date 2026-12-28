@@ -495,3 +495,20 @@ daily-bar fundamentals lever is closed, nothing frozen or deployed, holdout and 
 Survivorship of 2026 constituents may flatter quality factors. A forward-evidence probation
 sleeve for low accruals would be a separate owner decision. Results:
 `docs/fundamentals-factors-results.md`.
+
+## 2026-12-28: accruals probation sleeve (shadow pre-check)
+
+**Idea.** The fundamentals result left low accruals as the best daily-bar factor in the
+ledger (DSR 0.73, below the 0.9 gate). Run it as a forward-evidence probation sleeve.
+**Method.** Spec `docs/specs/2026-12-28-accruals-sleeve-design.md`: a factor source reads
+the companyfacts cache, the sleeve ranks at least 5 names and rebalances monthly to
+approximate the hold-63 evidence (edge 121.2 bp per session, the +363.6 bp per 63-session
+trade divided by 3). The runner gained `data_root`, `half_spread_default_bps` and
+`symbols_file`, `--check-assets`, a 600-symbol cap and a weekly fundamentals refresh.
+**Result.** Validation series 2016-02-02 to 2022-12-30, 1,742 sessions: mean +12.60 bp per
+session (+12.48 at 3x costs), realised excess +110.8 bp per 21 sessions, PBO 0.576. The
+allocator therefore gives it probation weight only, never funding from research.
+**Decision.** The guard limit is 10% (amendment in the guard pre-registration). After the
+merge a shadow run `portfolio-accruals` starts as a pre-check of the plumbing; its sessions
+are not paper evidence. Promoting the sleeve to real paper orders is a separate owner
+decision under a new run name.

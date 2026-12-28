@@ -150,7 +150,7 @@ the same engine, strategy, sizing and risk limits with simulated quote-level fil
 shows what the bot would have done, not broker results.
 
 `--strategy portfolio:<config>` (for example `configs/portfolio-paper.toml`) runs the
-momentum and fallback sleeves of the portfolio core on one paper account, each sleeve with
+momentum, fallback and (shadow pre-check) accruals sleeves of the portfolio core on one paper account, each sleeve with
 its own books and its own drawdown guard, sized every Monday by the evidence-based
 allocator. `--shadow-only` runs everything except orders. Honest state: no sleeve has
 passed the funding evidence, so the allocation starts fallback-heavy (95% fallback basket,
