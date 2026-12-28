@@ -177,3 +177,36 @@ def test_controls_use_all_rows_and_sales():
         "c",
     ]
     assert [e.accession for e in control_sales(_table(rows), acc, CIKS, s, counters={})] == ["b"]
+
+
+def test_own_filing_trade_not_in_history():
+    trades = _trades(
+        [
+            ("h", 100, 1, "S", "2016-12-01"),
+            ("h", 100, 1, "S", "2017-12-01"),
+            ("e", 100, 1, "P", "2018-12-20"),
+        ]
+    )
+    event = _event("e", 5, owners=(1,), filed="2019-01-10")
+    assert routine_counts([event], trades)["unclassifiable"] == 1
+
+
+def test_window_anchors_on_purchase_year():
+    # Own P dated 2018-12-20, filed 2019-01-10: window is 2015-2017, month December.
+    trades = _trades(
+        [(f"h{y}", 100, 1, "S", f"{y}-12-01") for y in (2015, 2016, 2017)]
+        + [("e", 100, 1, "P", "2018-12-20")]
+    )
+    event = _event("e", 5, owners=(1,), filed="2019-01-10")
+    assert routine_counts([event], trades)["routine"] == 1
+
+
+def test_window_needs_the_three_preceding_years():
+    trades = _trades([(f"h{y}", 100, 1, "S", f"{y}-06-01") for y in (2015, 2016, 2017)])
+    event = _event("e", 5, owners=(1,), filed="2019-06-10")
+    assert routine_counts([event], trades)["unclassifiable"] == 1
+
+
+def test_joint_then_solo_filing_clusters():
+    events = [_event("a", 10, owners=(1, 2)), _event("b", 12, owners=(1,))]
+    assert [e.accession for e in rule_c_cluster(events)] == ["b"]

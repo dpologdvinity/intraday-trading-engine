@@ -16,23 +16,26 @@ Rules:
 * **A**: every qualifying purchase filing (`has_purchase`).
 * **B** (Cohen-Malloy-Pomorski): each qualifying owner of the filing is classified at the
   same issuer from P or S trades whose `trans_date` parses and is strictly before the
-  event's `filing_date`. Let Y = the filing's calendar year. The owner is *classifiable*
+  event's `filing_date`, excluding the event's own filing (accession). Let Y = the
+  purchase's calendar year (same proxy as the month below). The owner is *classifiable*
   iff they traded in each of Y-3, Y-2 and Y-1; *routine* iff in each of those years they
   traded in the purchase's transaction month; else *opportunistic*. Transaction month:
   the month of the earliest parseable `trans_date` among the filing's own P lines for
-  that owner (same accession and owner in `trades`); if none exists, the filing month is
-  the proxy. Unclassifiable owners are excluded; a filing is in B iff at least one of its
+  that owner (same accession and owner in `trades`); if none exists, the filing date is
+  the proxy for both month and year. Unclassifiable owners are excluded; a filing is in B iff at least one of its
   owners is opportunistic.
 * **C-value**: A events with filing purchase value (already summed per filing) >= $100,000.
 * **C-cluster**: A events; two filings (distinct accessions) of the same issuer whose
   day 1 values differ by at most `window` sessions and whose owner sets together hold at
   least two distinct owner CIKs form a cluster. The later filing's day 1 is the entry;
-  one event per (issuer, day 1). A single joint filing never clusters on its own. No
-  value threshold.
+  one event per (issuer, day 1). A single joint filing never clusters on its own, but a
+  joint filing by owners 1 and 2 plus a later filing by owner 1 alone does cluster (the
+  spec's literal rule: >= 2 distinct owner CIKs across >= 2 filings). No value threshold.
 
 Controls (reported, not trials): every original Form 4 row of the events table
 (`control_any4`; note the table holds only filings with an Officer/Director owner) and
-the rows with `has_sale` (`control_sales`), at the same timing.
+the rows with `has_sale` (`control_sales`), at the same timing. Pass each control its own `counters` dict (they default to a fresh
+one) so the purchase-rule counts are never mixed with control counts.
 
 Picks: `picks_matrix` marks each event's day 1, so same-issuer events on one day collapse.
 """
@@ -130,10 +133,10 @@ def control_any4(
     cik_to_symbol: dict[int, str],
     sessions: Sessions,
     *,
-    counters: dict,
+    counters: dict | None = None,
 ) -> list[Event]:
     """Every original Form 4 row (purchase or not) as one event at its day 1."""
-    return _timed(events_all, None, acceptance, cik_to_symbol, sessions, counters)
+    return _timed(events_all, None, acceptance, cik_to_symbol, sessions, counters or {})
 
 
 def control_sales(
@@ -142,10 +145,10 @@ def control_sales(
     cik_to_symbol: dict[int, str],
     sessions: Sessions,
     *,
-    counters: dict,
+    counters: dict | None = None,
 ) -> list[Event]:
     """Filings with an open-market sale (`has_sale`) at their day 1."""
-    return _timed(events_all, "has_sale", acceptance, cik_to_symbol, sessions, counters)
+    return _timed(events_all, "has_sale", acceptance, cik_to_symbol, sessions, counters or {})
 
 
 def rule_a(events: list[Event]) -> list[Event]:
@@ -164,7 +167,7 @@ class _TradeIndex:
     """Trades by (issuer, owner) and the own P lines by (accession, owner)."""
 
     def __init__(self, trades: pa.Table) -> None:
-        self.history: dict[tuple[int, int], list[date]] = defaultdict(list)
+        self.history: dict[tuple[int, int], list[tuple[date, str]]] = defaultdict(list)
         self.own_p: dict[tuple[str, int], date] = {}
         t = trades.to_pydict()
         for acc, issuer, owner, code, raw in zip(
@@ -178,7 +181,7 @@ class _TradeIndex:
             day = _parse(raw)
             if day is None or code not in ("P", "S"):
                 continue
-            self.history[(int(issuer), int(owner))].append(day)
+            self.history[(int(issuer), int(owner))].append((day, acc))
             if code == "P":
                 key = (acc, int(owner))
                 if key not in self.own_p or day < self.own_p[key]:
@@ -188,9 +191,14 @@ class _TradeIndex:
         """'unclassifiable', 'routine' or 'opportunistic' for one owner of `event`."""
         filed = date.fromisoformat(event.filing_date)
         own = self.own_p.get((event.accession, owner))
-        month = own.month if own is not None else filed.month
-        years = (filed.year - 3, filed.year - 2, filed.year - 1)
-        prior = [d for d in self.history.get((event.issuer_cik, owner), ()) if d < filed]
+        anchor = own if own is not None else filed
+        month, year = anchor.month, anchor.year
+        years = (year - 3, year - 2, year - 1)
+        prior = [
+            d
+            for d, acc in self.history.get((event.issuer_cik, owner), ())
+            if d < filed and acc != event.accession
+        ]
         if not all(any(d.year == y for d in prior) for y in years):
             return "unclassifiable"
         if all(any(d.year == y and d.month == month for d in prior) for y in years):
