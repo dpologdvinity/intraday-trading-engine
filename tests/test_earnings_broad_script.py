@@ -406,3 +406,39 @@ def test_summarize_excludes_controls_from_trials(monkeypatch, tmp_path, capsys):
     assert ledger.read_text().count("| earnings ") == 10  # controls never reach the ledger
     text = capsys.readouterr().out
     assert "Controls (not trials)" in text and "terciles" in text.lower()
+
+
+def _write_calendar(root, sessions, close_shift=0):
+    root.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"session_id": str(d), "open_ns": int(o), "close_ns": int(c) + close_shift}
+        for d, o, c in zip(sessions.dates, sessions.open_ns, sessions.close_ns, strict=True)
+    ]
+    (root / "calendar.json").write_text(json.dumps(rows))
+
+
+def test_run_calendar_root_defaults_to_data_ml():
+    args = earnings_broad.build_parser().parse_args(["run", "--symbols-file", "s.txt"])
+    assert args.calendar_root == Path("data/ml")
+
+
+def test_resolve_sessions_accepts_identical_calendars_and_rejects_a_mismatch(tmp_path):
+    sessions = _sessions(30)
+    bars = _bars(sessions)
+    _write_calendar(tmp_path / "ml", sessions)
+    _write_calendar(tmp_path / "broad", sessions)
+    resolved = earnings_broad.resolve_sessions(tmp_path / "ml", tmp_path / "broad", bars)
+    assert list(resolved.dates) == list(sessions.dates)
+    _write_calendar(tmp_path / "broad", sessions, close_shift=1)
+    with pytest.raises(ValueError, match="calendar mismatch"):
+        earnings_broad.resolve_sessions(tmp_path / "ml", tmp_path / "broad", bars)
+    (tmp_path / "broad" / "calendar.json").unlink()  # no second calendar: nothing to compare
+    earnings_broad.resolve_sessions(tmp_path / "ml", tmp_path / "broad", bars)
+
+
+def test_run_records_the_calendar_root_in_counters(monkeypatch, tmp_path):
+    code, out, _ = _run(
+        monkeypatch, tmp_path, "--rule-b-entry", "8k", "--variants", "earnings-A-t0-h5"
+    )
+    assert code == 0
+    assert json.loads((out / "counters.json").read_text())["calendar_root"] == "data/ml"

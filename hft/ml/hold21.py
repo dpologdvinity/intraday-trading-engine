@@ -2,9 +2,10 @@
 
 Every wave-2 method (docs/specs/2026-12-27-research-wave-2-design.md) scores the same
 trade: enter at `opens[d]`, exit at `opens[d + hold]`, paying `per_row_costs` on both
-sides. `HOLD` (21) is the wave-2 default; `hold_matrices` takes any hold (the earnings-drift
-study uses 5, 21 and 42), and `hold21_matrices` is the hold-21 wrapper. These are the matrix form of `hft.ml.rule_tests.drift`: a trade with a missing
-open at either end, or whose exit falls past the last session, is not taken (NaN).
+sides. `HOLD` (21) is the wave-2 default; `hold_matrices` takes any hold (the
+earnings-drift study uses 5, 21 and 42), and `hold21_matrices` is the hold-21 wrapper.
+These are the matrix form of `hft.ml.rule_tests.drift`: a trade with a missing open at
+either end, or whose exit falls past the last session, is not taken (NaN).
 """
 
 from dataclasses import dataclass

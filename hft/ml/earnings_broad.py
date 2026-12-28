@@ -198,8 +198,8 @@ def evaluate_variant(
     series and dates. Entries are rows of the year; exits may read the next year's opens.
 
     Raises ValueError unless `bars` end by 2022-12-31 (development bars only), so no exit
-    reads a reserved open. `active` marks rows with a pick that has a finite net. `extra` holds `trades`,
-    `late_exits` (picks whose exit open falls past the last session) and `untradable`
+    reads a reserved open. `active` marks rows with a pick that has a finite net. `extra`
+    holds `trades`, `late_exits` (picks whose exit open falls past the last session) and `untradable`
     (other picks with a missing open or cost).
     """
     if len(bars.dates) and str(bars.dates[-1]) > DEV_END:

@@ -132,3 +132,17 @@ window skipping fourth-quarter gaps; the per-session-held PBO basis across holds
 for both rules; the gross equal-weight benchmark; the day 0 / day 1 definition for mid-session
 and after-close filings; the reproduction check running first with a 5 bp investigation trigger;
 first-filed by acceptance time then accession. Nothing is left to be decided after results exist.
+
+## Correction recorded before recording results (2026-12-28)
+
+Appended before any result exists; the pre-registered text above is unchanged. Parameters,
+grid, pass rule and trial count are unchanged.
+
+- Ledger rows carry the signal `sleeve`, not `earnings_drift`: the ledger parser accepts only
+  registered harness signals, and `earnings_drift` must not be registered for a rule that is
+  not a harness rule. The idea cell starts with `earnings`.
+- The session calendar comes from `data/ml/calendar.json` (`run --calendar-root`), checked
+  identical to the broad root's calendar over the bars' dates when that file exists.
+- The rule-B 8-K match is the first Item 2.02 8-K accepted after the quarter end. A
+  preliminary-results 8-K could match ahead of the actual release; the pre-set audit covers it.
+- `summarize --record` runs exactly once, after the final scoring.

@@ -4,6 +4,8 @@ import json
 import statistics
 from datetime import UTC, date, datetime
 
+import pytest
+
 from hft.ml.earnings import TICKERS_URL, EdgarClient
 from hft.ml.earnings_sue import (
     SeasonalDiff,
@@ -159,3 +161,44 @@ def test_http_error_is_skipped(tmp_path):
     download_companyfacts(["AAA"], tmp_path, client)
     manifest = json.loads((tmp_path / "companyfacts.manifest.json").read_text())
     assert manifest["skipped"] == ["AAA"]
+
+
+class FakeClient:
+    """Serves the ticker map and one companyfacts document (AAPL)."""
+
+    def get(self, url):
+        if url == TICKERS_URL:
+            return {"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple"}}
+        if url.endswith("CIK0000320193.json"):
+            return _payload([_fact("2020-10-01", "2020-12-31", 1.0, "2021-01-30", "a")])
+        raise AssertionError(url)
+
+
+def test_read_companyfacts_verifies_the_manifest_checksum(tmp_path):
+    client = FakeClient()
+    download_companyfacts(["AAPL"], tmp_path, client)
+    assert read_companyfacts(tmp_path, 320193)["facts"]
+    file = tmp_path / "companyfacts" / "CIK0000320193.json.gz"
+    file.write_bytes(file.read_bytes() + b"x")
+    with pytest.raises(ValueError, match="checksum"):
+        read_companyfacts(tmp_path, 320193)
+    manifest = tmp_path / "companyfacts.manifest.json"
+    data = json.loads(manifest.read_text())
+    data["sha256"] = {}
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="not listed"):
+        read_companyfacts(tmp_path, 320193)
+    manifest.unlink()
+    with pytest.raises(ValueError, match="manifest"):
+        read_companyfacts(tmp_path, 320193)
+    with pytest.raises(FileNotFoundError):
+        read_companyfacts(tmp_path, 999)
+
+
+def test_download_merges_the_manifest_with_an_existing_one(tmp_path):
+    client = FakeClient()
+    download_companyfacts(["AAPL"], tmp_path, client)
+    download_companyfacts(["ZZZZ"], tmp_path, client)  # a partial call must not drop AAPL
+    manifest = json.loads((tmp_path / "companyfacts.manifest.json").read_text())
+    assert "CIK0000320193.json.gz" in manifest["sha256"] and manifest["skipped"] == ["ZZZZ"]
+    assert read_companyfacts(tmp_path, 320193)["facts"]

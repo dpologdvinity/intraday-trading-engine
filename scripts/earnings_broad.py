@@ -195,6 +195,16 @@ def _match_8k(rows, event: SueEvent):
     return next((r for r in rows if start < r[0] < stop), None)
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Write `text` via a temp file and `os.replace`, so a crash leaves no truncated file."""
+    temp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        temp.write_text(text)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def _ensure_dir(path: Path) -> Path:
     """Create `path` (and parents) if missing; returns it."""
     path.mkdir(parents=True, exist_ok=True)
@@ -272,7 +282,7 @@ def audit_event(client, docs_dir: Path, symbol: str, cik: int, accession: str, v
                 raw = client.get_text(f"{folder}/{name}")
             except EdgarError:
                 continue
-            path.write_text(raw)
+            _write_text_atomic(path, raw)
         read += 1
         hit = hit or eps_near_diluted(document_text(raw), value)
     if read == 0:
@@ -347,6 +357,26 @@ def audit(args: argparse.Namespace, client=None) -> int:
 
 
 # reproduce -------------------------------------------------------------------------------
+
+
+def resolve_sessions(calendar_root: Path, root: Path, bars):
+    """Sessions from `calendar_root` (the spec's `data/ml/calendar.json`).
+
+    When `root` has its own calendar.json, the two must agree on every date of `bars`
+    (dates, opens and closes); otherwise ValueError names the first difference.
+    """
+    sessions = load_sessions(calendar_root, bars)
+    if (root / "calendar.json").exists() and root.resolve() != calendar_root.resolve():
+        other = load_sessions(root, bars)
+        for field in sessions._fields:
+            a, b = getattr(sessions, field), getattr(other, field)
+            if not np.array_equal(a, b):
+                first = int(np.flatnonzero(a != b)[0])
+                raise ValueError(
+                    f"calendar mismatch between {calendar_root} and {root} in {field} at "
+                    f"{sessions.dates[first]}: {a[first]} != {b[first]}"
+                )
+    return sessions
 
 
 def _variant_name(rule: str, level: float, hold: int) -> str:
@@ -431,6 +461,8 @@ def sue_cells(sue, filings, bars, sessions, entry: str):
         if symbol not in column:
             continue
         mine = filings.filter(pc.equal(filings.column("symbol"), symbol))
+        # Intentional one-name view: `rule_b_picks` reads only `bars.dates` and
+        # `bars.symbols`, so the price arrays need not be sliced.
         one = bars._replace(symbols=(symbol,))
         for event in events:
             picks = rule_b_picks({symbol: [event]}, mine, one, sessions, float("-inf"), entry=entry)
@@ -496,10 +528,10 @@ def run(args: argparse.Namespace) -> int:
     _ensure_dir(args.out)
     symbols = read_symbol_file(args.symbols_file)
     bars = load_bars(args.root, symbols, "development")
-    sessions = load_sessions(args.root, bars)
+    sessions = resolve_sessions(args.calendar_root, args.root, bars)
     spreads = universe_half_spreads(bars.symbols, args.half_spread_default)
     filings = read_filings(args.earnings_root, _file_name(args.name))
-    counters: dict[str, dict] = {"announcement": {}}
+    counters: dict = {"announcement": {}, "calendar_root": str(args.calendar_root)}
     ann = announcement_returns(filings, bars, sessions, counters["announcement"])
     sue = load_sue(args.earnings_root, filings, bars.symbols)[0] if needs_b else {}
     for name, config in _variant_plan(entry):
@@ -617,6 +649,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd = command("run", run)
     run_cmd.add_argument("--root", type=Path, default=Path("data/ml-broad"))
     run_cmd.add_argument("--symbols-file", type=Path, required=True)
+    run_cmd.add_argument("--calendar-root", type=Path, default=Path("data/ml"))
     run_cmd.add_argument("--half-spread-default", type=float, default=5.0)
     run_cmd.add_argument("--out", type=Path, default=artifacts)
     run_cmd.add_argument("--rule-b-entry", choices=("8k", "10q"))
