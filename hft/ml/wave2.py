@@ -272,8 +272,8 @@ def ledger_row(method: str, summary: dict, config: dict, trials: int, day: date)
     `sleeve` rows: per-trade net (bp/trade), "<level>%/day: a .. b bp" interval, 3x and
     excess per active day (bp/day). Methods A and B (`meta`, `rank`) use the rule-row
     layout: cohort net, 3x and excess in bp/trade and an "a to b" interval; method
-    `earnings` does too. Values that
-    are not finite (a zero-active fold) print "n/a", never "+nan".
+    `earnings` does too. Values that are not finite (a zero-active fold) print "n/a",
+    never "+nan".
     """
     broad = BROAD_MARKER if config.get("universe") == "broad" else ""
     params = ", ".join(f"{k}={config[k]}" for k in sorted(config)) or "-"
@@ -309,11 +309,22 @@ def ledger_row(method: str, summary: dict, config: dict, trials: int, day: date)
     return "| " + " | ".join(str(c).replace("|", "\\|") for c in cells) + " |"
 
 
+def _recorded_hold(folder: Path) -> int:
+    """Sessions per value for a variant: summary.json's `hold`, else config.json's."""
+    for name in ("summary.json", "config.json"):
+        path = folder / name
+        if path.exists():
+            hold = json.loads(path.read_text()).get("hold")
+            if hold:
+                return int(hold)
+    raise ValueError(f"variant {folder.name} records no hold; cannot score per session")
+
+
 def pbo_matrix(out: Path, variants: list[str], *, per_session: bool = False) -> np.ndarray:
     """(days, variants) PBO matrix on the pooled calendar, idle and missing days NaN.
 
-    With `per_session`, each variant's cohort series is divided by the `hold` in its
-    config.json (a missing hold counts as `HOLD`) before alignment.
+    With `per_session`, each variant's cohort series is divided by its recorded `hold`
+    (summary.json, else config.json) before alignment; ValueError when neither has one.
 
     Uses `oos-active.npy` when present (older artifacts without it count every day).
     """
@@ -323,7 +334,7 @@ def pbo_matrix(out: Path, variants: list[str], *, per_session: bool = False) -> 
     for column, (v, day) in enumerate(zip(variants, dates, strict=True)):
         value = np.load(out / v / "oos-daily.npy").astype(float)
         if per_session:
-            value = value / json.loads((out / v / "config.json").read_text()).get("hold", HOLD)
+            value = value / _recorded_hold(out / v)
         path = out / v / "oos-active.npy"
         if path.exists():
             value = np.where(np.load(path), value, np.nan)
@@ -408,6 +419,11 @@ def wave2_summarize(
     return result
 
 
+def _nan(value: float | None) -> float:
+    """`value`, or NaN when it is missing."""
+    return float("nan") if value is None else float(value)
+
+
 def controls_table(result: dict) -> str:
     """Markdown table of a summary's control variants, or "" when it has none."""
     rows = result.get("controls") or []
@@ -417,7 +433,7 @@ def controls_table(result: dict) -> str:
     lines.append("| --- | --- | --- | --- | --- |")
     for c in rows:
         lines.append(
-            f"| {c['id']} | {c['name']} | {c['passed']} | {_num(c['net_bp'], '+.1f', '')}"
-            f" | {_num(c['excess_bp'], '+.1f', '')} |"
+            f"| {c['id']} | {c['name']} | {c['passed']} | {_num(_nan(c.get('net_bp')), '+.1f', '')}"
+            f" | {_num(_nan(c.get('excess_bp')), '+.1f', '')} |"
         )
     return "\n".join(lines)

@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from hft.ideas.proposer import parse_ledger
+from hft.ideas.signals import REGISTRY
 from hft.ml import sleeve_search, wave2
 from hft.ml.evaluate import report
 from hft.ml.wave2 import FoldResult, variant_id, wave2_summarize, write_variant
@@ -300,7 +301,7 @@ def test_pooled_3x_rule_when_per_fold_disabled(tmp_path):
     """One fold loses at 3x but the pool is positive: passes only without the per-fold rule."""
     rng = np.random.default_rng(3)
     folds, daily, dates = {}, [], []
-    for year, shift in ((2019, 0.0), (2020, 0.0)):
+    for year in (2019, 2020):
         hold = rng.normal(0.0, 0.002, 100)
         series = hold + 0.004 + rng.normal(0, 0.0005, 100)
         net3 = series - (0.006 if year == 2019 else 0.0)  # 2019 negative at 3x, pool positive
@@ -358,7 +359,11 @@ def test_earnings_ledger_row_parses_and_marks_broad(tmp_path):
     before = wave2.ledger_trials(ledger)
     wave2.append_ledger_row(ledger, row)
     (parsed,) = parse_ledger(ledger)
-    assert parsed.broad and parsed.signal == "sleeve" and parsed.ci_low_bp == 10.0
+    assert (
+        parsed.broad
+        and parsed.signal == ("earnings_drift" if "earnings_drift" in REGISTRY else "sleeve")
+        and parsed.ci_low_bp == 10.0
+    )
     assert wave2.ledger_trials(ledger) == before + 1
 
 
@@ -377,3 +382,24 @@ def test_controls_excluded_from_trials_and_pbo(tmp_path, capsys):
     )
     assert len(parse_ledger(ledger)) == 2
     assert result["trials"] == wave2.ledger_trials(tmp_path / "none.md") + 2
+
+
+def test_per_session_pbo_reads_summary_hold_and_refuses_a_missing_one(tmp_path):
+    on = np.array([True, False] * 30)
+    series = np.where(on, 0.021, 0.0)
+    fold = FoldResult(series, np.zeros(60), series[on], series, active=on)
+    dates = np.array([f"2019-{i:03d}" for i in range(60)])
+    s = write_variant(tmp_path, "m", {"q": 1}, {2019: fold}, series, dates, hold=7)
+    matrix = wave2.pbo_matrix(tmp_path, [s["variant"]], per_session=True)
+    assert np.allclose(matrix[on, 0], 0.021 / 7)  # the summary's hold, config has none
+    path = tmp_path / s["variant"] / "summary.json"
+    path.write_text(json.dumps({k: v for k, v in s.items() if k != "hold"}))
+    with pytest.raises(ValueError, match="no hold"):
+        wave2.pbo_matrix(tmp_path, [s["variant"]], per_session=True)
+
+
+def test_controls_table_tolerates_missing_numbers():
+    text = wave2.controls_table(
+        {"controls": [{"id": "x", "name": "c", "passed": False, "net_bp": None}]}
+    )
+    assert "n/a" in text
