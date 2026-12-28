@@ -11,7 +11,7 @@ are in the [idea ledger](research/idea-ledger.md) (dated 2026-12-27; names start
 Three cheap CPU levers were still untested on daily bars: a second model that filters momentum
 entries (A), a cross-sectional ranking model instead of per-name regression (B), and scaling the
 momentum sleeve's exposure by realised volatility (C). Method D (a cross-sectional transformer
-on GPU) is still running, see Pending.
+over the names of each day, run on GPU) is reported in its own section.
 
 ## Status
 
@@ -20,7 +20,7 @@ on GPU) is still running, see Pending.
 | A. Meta-labelled momentum | 6 | all fail the wave-2 rule and the funding gate |
 | B. Cross-sectional LightGBM ranking | 8 | all fail the wave-2 rule and the funding gate |
 | C. Volatility-managed momentum | 2 + unscaled control | both fail; control fails too |
-| D. Cross-sectional daily net | 4 Kaggle + 8 Colab | pending |
+| D. Cross-sectional daily net | 4 Kaggle + 8 Colab | all 12 fail; PBO 0.92 |
 
 Nothing reached the allocator candidate bar (DSR 0.9 and PBO below 0.5), so no seed re-run was
 started and nothing was frozen or deployed.
@@ -84,26 +84,55 @@ Scaling to 10% or 15% lowers both return and Sharpe and turns the excess over ho
 The unscaled control itself fails: its CI includes zero. PBO over the two variants: 0.05, which
 only says the two targets behave alike.
 
-## Pending: D. Cross-sectional daily net
+## D. Cross-sectional daily net (12 variants)
 
-The Kaggle base grid (4 variants, kernel `kaitlynbassford/hft-xsec-search`) and the Colab heavy
-grid (8 variants, `scripts/xsec_colab.py` through the `colab` CLI) are running. Collection and
-the pooled 12-variant score follow [docs/research/colab-runbook.md](research/colab-runbook.md):
+A GRU encoder per name plus transformer layers attending across the names of each day, 493-name
+universe, hold 21, scored against gross equal-weight holding of the same universe. The ListMLE
+variants have an L2 twin of the same architecture.
 
-```bash
-scripts/collect_kaggle.sh --summarizer hft.ml.xsec_train --expected 12 \
-    kaitlynbassford/hft-xsec-search artifacts/wave2/xsec
-# copy finished Colab variant folders into artifacts/wave2/xsec/, then:
-.venv/bin/python -m hft.ml.xsec_train --out artifacts/wave2/xsec --summarize --record docs/research/idea-ledger.md
-```
+**Runs.** A first Kaggle and Colab attempt failed before training on a feature-width mismatch (21
+features expected, 23 supplied) and produced no result. After the fix (PR #45, feature count tied
+to the daily feature list) both grids completed on the fixed code. Provenance:
 
-| variant | source | trades | net bp/trade | 98.75% CI bp | 3x net | excess bp | Sharpe | DSR |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| to be filled after collection | | | | | | | | |
+- Kaggle kernel `kaitlynbassford/hft-xsec-search` version 2 (T4, width 64, seed 0, 12 epochs, 4
+  variants, 145 to 541 s each), code dataset v8, data dataset v5.
+- Colab session `hft-xsec` through the `colab` CLI (`colab run`, `colab download`, as in
+  [docs/research/colab-runbook.md](research/colab-runbook.md)): a T4, because A100 and L4 requests
+  returned 503. Width 128, seeds 1 and 2, 24 epochs, 8 variants, about 30 minutes in total;
+  torch 2.14.1 with CUDA.
+- Pooled scoring of all 12 with `python -m hft.ml.xsec_train --out artifacts/wave2/xsec
+  --summarize --expected 12 --record docs/research/idea-ledger.md`; the 12 rows are in the ledger
+  dated 2026-12-28.
+
+| variant | source | width | seed | trades | net bp/trade | 98.75% CI bp | 3x net | excess bp | Sharpe | DSR (340 trials) | verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| l2 top 10 | kaggle | 64 | 0 | 9870 | +144.8 | -103.6 to +73.4 | +119.3 | -14.4 | 0.77 | 0.08 | fail |
+| l2 top 10 | colab | 128 | 1 | 9870 | +154.1 | -89.9 to +81.7 | +128.7 | -5.1 | 0.82 | 0.10 | fail |
+| l2 top 10 | colab | 128 | 2 | 9870 | +154.6 | -91.0 to +83.6 | +129.2 | -4.7 | 0.83 | 0.10 | fail |
+| l2 top 25 | kaggle | 64 | 0 | 24675 | +135.5 | -70.6 to +26.1 | +108.4 | -23.8 | 0.77 | 0.08 | fail |
+| l2 top 25 | colab | 128 | 1 | 24675 | +132.0 | -77.8 to +26.4 | +105.1 | -27.3 | 0.76 | 0.08 | fail |
+| l2 top 25 | colab | 128 | 2 | 24675 | +142.7 | -64.6 to +33.9 | +116.4 | -16.5 | 0.80 | 0.09 | fail |
+| listmle top 10 | kaggle | 64 | 0 | 9870 | +109.8 | -141.4 to +44.0 | +66.4 | -49.5 | 0.62 | 0.04 | fail |
+| listmle top 10 | colab | 128 | 1 | 9870 | +111.2 | -176.1 to +112.2 | +35.5 | -48.0 | 0.61 | 0.04 | fail |
+| listmle top 10 | colab | 128 | 2 | 9870 | +115.4 | -183.8 to +121.6 | +39.0 | -43.8 | 0.64 | 0.05 | fail |
+| listmle top 25 | kaggle | 64 | 0 | 24675 | +132.0 | -100.3 to +47.3 | +99.9 | -27.2 | 0.80 | 0.09 | fail |
+| listmle top 25 | colab | 128 | 1 | 24675 | +115.5 | -125.7 to +38.6 | +70.9 | -43.7 | 0.73 | 0.07 | fail |
+| listmle top 25 | colab | 128 | 2 | 24675 | +121.5 | -127.1 to +50.3 | +76.2 | -37.8 | 0.77 | 0.08 | fail |
+
+- **Excess is negative everywhere.** All 12 variants earn a positive net per trade and stay
+  positive at 3x costs, but every one trails gross holding (-4.7 to -49.5 bp/trade), every CI
+  includes zero, Sharpe is 0.61 to 0.83 and DSR is 0.04 to 0.10.
+- **Seed stability.** The same verdict holds for every seed and both widths. Between the two width-128
+  seeds the net differs by 0.4 and 10.7 bp for L2 (top 10, top 25) and by 4.2 and 6.0 bp for ListMLE.
+- **ListMLE is not better than its L2 twin.** It has lower net and lower excess in all six
+  pairs and lower DSR in five (the width-64 top 25 pair is 0.09 against 0.08), so the listwise
+  loss did not help.
+- **PBO 0.92.** Selecting the best of the 12 in-sample would pick a below-median variant out of
+  sample about nine times in ten, so variant choice within D is essentially noise.
 
 ## Disclosures
 
-- Trial counts at recording time (ledger plus variants): 318 (A), 326 (B), 328 (C). The summary
+- Trial counts at recording time (ledger plus variants): 318 (A), 326 (B), 328 (C), 340 (D). The summary
   commands now print 334, 336 and 330 because the 16 rows were appended afterwards; the
   deflated Sharpe in the ledger uses the recording-time counts.
 - Development years 2016-2022 only. Holdout 2023-2024 and the test years were not read.
@@ -122,8 +151,8 @@ scripts/collect_kaggle.sh --summarizer hft.ml.xsec_train --expected 12 \
 
 ## What this means
 
-The three CPU levers do not add to plain momentum under these costs. The filter and the ranker
-leave a positive but statistically indistinguishable edge over holding, with DSR far below the
-0.9 gate, and volatility scaling cuts return more than it cuts risk. The meta-labelling,
-learning-to-rank and volatility-managed levers are closed. The cross-sectional net verdict waits
-for the GPU runs.
+None of the four wave-2 methods adds to plain momentum under these costs. The filter and the
+ranker leave a positive but statistically indistinguishable edge, volatility scaling cuts return
+more than risk, and the cross-sectional net trails holding at every setting with a PBO of 0.92.
+All four are closed under these costs. Nothing was frozen or deployed, the holdout and test years
+are unread, and the choice of the next research idea is open.

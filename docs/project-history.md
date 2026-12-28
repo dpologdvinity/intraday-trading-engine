@@ -434,3 +434,11 @@ bp/day against 10.6 unscaled, Sharpe 0.74 and 0.76 against 0.89, excess -4.8 and
 vol-managed levers are closed under these costs; nothing frozen or deployed; holdout and test
 years unopened; method D waits for its Kaggle and Colab runs. Details:
 docs/research-wave-2-results.md.
+
+Update 2026-12-28 (method D). **Method.** Cross-sectional GRU plus set-attention net, ListMLE and
+L2 twins, top 10/25, hold 21, 493 names; Kaggle T4 (width 64, seed 0) and Colab T4 (width 128,
+seeds 1 and 2, via the `colab` CLI) on the code fixed in PR #45 after a first attempt failed
+before training on a 21-vs-23 feature mismatch. **Result.** 12 of 12 fail at 340 trials: net
++110 to +155 bp/trade, excess over gross holding -4.7 to -49.5 bp, every CI includes zero, DSR 0.04
+to 0.10, PBO 0.92; seeds agree and ListMLE has lower net and excess than L2 in all six pairs. **Decision.** All
+four wave-2 methods are closed under these costs; nothing frozen; holdout and test unread.
