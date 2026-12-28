@@ -4,7 +4,9 @@
 
     total_budget = 5000            # dollars the whole portfolio sizes against
     k = 2.0                        # edge gate: claimed edge >= k x round-trip cost
-    universe = "ml"                # or: symbols = ["AAPL", "MSFT", ...]
+    universe = "ml"                # or: symbols = ["AAPL", ...] or symbols_file = "x.txt"
+    data_root = "data/ml"          # daily bars root (default data/ml)
+    half_spread_default_bps = 5.0  # optional: half-spread of names outside the ML universe
     refresh_time = "08:55"         # New York time of the daily bar refresh
     trade_window = ["09:31", "10:30"]
     allocate_weekday = 0           # Monday: the weekly allocator step, before the open
@@ -53,6 +55,17 @@ Semantics:
   empty (the sleeve cannot be funded through the deflated Sharpe; the paper route works).
 - `pbo` (optional, per sleeve) is the sleeve's estimated probability of backtest
   overfitting. Without it the deflated Sharpe cannot fund the sleeve.
+- `symbols_file` (one ticker per line, `hft.ml.universe.read_symbol_file`) is the third way
+  to name the symbols. Its contents enter the identity through the book budgets, which
+  are keyed by every `(sleeve, symbol)` book.
+- `data_root` (default `data/ml`) is where the runner refreshes and loads daily bars.
+  `half_spread_default_bps` (default none) prices names outside the ML universe in the
+  edge gate; without it such names have no half-spread, as before.
+- The fallback sleeve trades only ML-universe names (its documented default), so its
+  books cover `symbols` that are in `hft.ml.universe.UNIVERSE`; other traded sleeves get
+  a book for every symbol.
+- `accruals` sleeves (`top`, default 25) hold the lowest-accruals names
+  (`hft.portfolio.sleeves.accruals`).
 - `series` sleeves are validation series only: they have no live trader and no books.
 - `multiday_drawdown` is parsed and validated here and REQUIRED for every traded sleeve
   (momentum, fallback), because the account's 5% latch is off for multi-day sleeves and
@@ -74,13 +87,14 @@ from .broker import SLEEVE_NAME, BookKey
 from .multiday_guard import MULTIDAY_KINDS
 
 ROOT = Path(__file__).resolve().parents[2]
-SleeveKind = Literal["momentum", "fallback", "series"]
-KINDS: tuple[str, ...] = ("momentum", "fallback", "series")
-TRADED_KINDS = frozenset({"momentum", "fallback"})
+SleeveKind = Literal["momentum", "fallback", "accruals", "series"]
+KINDS: tuple[str, ...] = ("momentum", "fallback", "accruals", "series")
+TRADED_KINDS = frozenset({"momentum", "fallback", "accruals"})
 # Per-kind parameters and their defaults; `fraction` and `pbo` are accepted for every kind.
 KIND_PARAMS: dict[str, dict[str, int]] = {
     "momentum": {"top": 10},
     "fallback": {"names": 5, "trend_window": 200},
+    "accruals": {"top": 25},
     "series": {},
 }
 SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}")
@@ -91,6 +105,9 @@ TOP_LEVEL = frozenset(
         "k",
         "universe",
         "symbols",
+        "symbols_file",
+        "data_root",
+        "half_spread_default_bps",
         "refresh_time",
         "trade_window",
         "allocate_weekday",
@@ -172,7 +189,7 @@ class SleeveConfig:
     @property
     def slots(self) -> int:
         """Most names the sleeve holds at once (0 for series sleeves, which hold none)."""
-        if self.kind == "momentum":
+        if self.kind in ("momentum", "accruals"):
             return self.params["top"]
         if self.kind == "fallback":
             return self.params["names"]
@@ -192,6 +209,8 @@ class PortfolioConfig:
     allocate_weekday: int = 0
     multiday_drawdown: dict[str, float] = field(default_factory=dict)
     symbols: tuple[str, ...] = ()
+    data_root: Path = ROOT / "data" / "ml"
+    half_spread_default_bps: float | None = None
 
     def __post_init__(self) -> None:
         budget = self.total_budget
@@ -242,6 +261,24 @@ class PortfolioConfig:
             if not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol):
                 raise ValueError(f"invalid symbol: {symbol!r}")
 
+        default = self.half_spread_default_bps
+        if default is not None:
+            if isinstance(default, bool) or not isinstance(default, (int, float)):
+                raise TypeError("half_spread_default_bps must be a number")
+            if not (math.isfinite(default) and default > 0):
+                raise ValueError("half_spread_default_bps must be positive")
+        if not self.sleeve_symbols(self.fallback):
+            raise ValueError("the fallback sleeve needs at least one ML-universe symbol")
+
+    def sleeve_symbols(self, sleeve: SleeveConfig) -> tuple[str, ...]:
+        """Symbols the sleeve has books for: ML-universe names for the fallback, else all."""
+        if sleeve.kind != "fallback":
+            return self.symbols
+        from ..ml.universe import UNIVERSE
+
+        universe = {s.ticker for s in UNIVERSE}
+        return tuple(s for s in self.symbols if s in universe)
+
     @property
     def fallback(self) -> SleeveConfig:
         """The fallback sleeve, which receives the allocator's remainder."""
@@ -265,15 +302,24 @@ def book_budgets(config: PortfolioConfig) -> dict[BookKey, Decimal]:
         per_book = per_book.quantize(CENT, ROUND_DOWN)
         if per_book <= 0:
             raise ValueError(f"sleeve {sleeve.name}: book budget rounds to zero")
-        for symbol in config.symbols:
+        for symbol in config.sleeve_symbols(sleeve):
             budgets[(sleeve.name, symbol)] = per_book
     return budgets
 
 
-def _symbols(data: dict) -> tuple[str, ...]:
-    """The explicit `symbols` list, or `universe = "ml"` for the ML universe's tickers."""
-    if ("universe" in data) == ("symbols" in data):
-        raise ValueError('name the symbols with either symbols = [...] or universe = "ml"')
+def _symbols(data: dict, root: Path) -> tuple[str, ...]:
+    """The explicit `symbols` list, a `symbols_file`, or `universe = "ml"` for the ML
+    universe's tickers (exactly one of the three)."""
+    if sum(key in data for key in ("universe", "symbols", "symbols_file")) != 1:
+        raise ValueError(
+            'name the symbols with one of symbols = [...], symbols_file = "..." or universe = "ml"'
+        )
+    if "symbols_file" in data:
+        from ..ml.universe import read_symbol_file
+
+        if not isinstance(data["symbols_file"], str):
+            raise TypeError("symbols_file must be a path string")
+        return read_symbol_file(_resolve(data["symbols_file"], root))
     if "universe" in data:
         if data["universe"] != "ml":
             raise ValueError(f'unknown universe {data["universe"]!r}; use "ml"')
@@ -284,6 +330,12 @@ def _symbols(data: dict) -> tuple[str, ...]:
     if not isinstance(symbols, list):
         raise TypeError("symbols must be a list of tickers")
     return tuple(str(s).strip().upper() for s in symbols)
+
+
+def _resolve(value: str, root: Path) -> Path:
+    """A config path, relative ones against `root`."""
+    path = Path(value)
+    return path if path.is_absolute() else root / path
 
 
 def _sleeve(table: object, root: Path) -> SleeveConfig:
@@ -347,5 +399,13 @@ def load_config(path: Path, *, root: Path | None = None) -> PortfolioConfig:
         trade_window=(window[0], window[1]),
         allocate_weekday=data.get("allocate_weekday", 0),
         multiday_drawdown=dict(drawdown),
-        symbols=_symbols(data),
+        symbols=_symbols(data, root),
+        data_root=_data_root(data.get("data_root", "data/ml"), root),
+        half_spread_default_bps=data.get("half_spread_default_bps"),
     )
+
+
+def _data_root(value: object, root: Path) -> Path:
+    if not isinstance(value, str) or not value:
+        raise TypeError("data_root must be a path string")
+    return _resolve(value, root)

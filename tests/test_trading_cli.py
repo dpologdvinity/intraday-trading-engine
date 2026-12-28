@@ -115,3 +115,67 @@ def test_multiday_status_reports_the_halt_and_the_index_versus_its_peak():
         "fallback": {"halted": None, "index": 1.02, "halt_peak": None, "below_peak_pct": None},
     }
     assert multiday_status(None) == {}
+
+
+def test_portfolio_symbol_cap_600_and_batching(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from hft.trading import command, overnight
+
+    assert command.PORTFOLIO_MAX_SYMBOLS == 600 and command.SCHEDULED_SYMBOLS == 100
+    assert overnight.batched(list(range(250)), 100) == [
+        list(range(100)),
+        list(range(100, 200)),
+        list(range(200, 250)),
+    ]
+    assert overnight.batched([], 100) == []
+    with pytest.raises(ValueError):
+        overnight.batched([1], 0)
+    config = (command.ROOT / "configs" / "portfolio-paper.toml").read_text()
+
+    def budgets_for(count):
+        names = tmp_path / f"n{count}.txt"
+        letters = "BCDEFGHIJK"
+        fake = ("Q" + "".join(letters[int(d)] for d in f"{i:03d}") for i in range(count - 1))
+        names.write_text("AAPL\n" + "".join(f"{name}\n" for name in fake))
+        path = tmp_path / f"p{count}.toml"
+        path.write_text(
+            config.replace('universe = "ml"', f'symbols_file = "{names}"').replace(
+                'kind = "momentum"', 'kind = "accruals"'
+            )
+        )
+        args = SimpleNamespace(symbols=None)
+        return command._portfolio_budgets(args, parse_strategy(f"portfolio:{path}"))
+
+    _, portfolio = budgets_for(600)
+    assert len(portfolio.symbols) == 600
+    with pytest.raises(ValueError, match="at most 600"):
+        budgets_for(601)
+    # Latest trades go out 100 symbols per request.
+    sent = []
+
+    class Client:
+        def get(self, url, params):
+            batch = params["symbols"].split(",")
+            sent.append(len(batch))
+            return {"trades": {s: {"p": 1.0, "t": "2025-01-06T15:00:00Z"} for s in batch}}
+
+    monkeypatch.setattr(overnight, "_DATA_CLIENT", Client())
+    prices = overnight.last_trade_prices(list(portfolio.symbols))
+    assert len(prices) == 600 and sent == [100] * 6
+
+
+def test_no_stream_subscription_for_portfolio_runs():
+    import ast
+
+    from hft.trading import command
+
+    # Portfolio runs are scheduled: handle_trade sends them to the REST-polling overnight
+    # path, never to TradeRunner, the only user of the quote stream.
+    assert parse_strategy("portfolio:configs/portfolio-paper.toml").is_scheduled
+    for module in ("portfolio_runner", "overnight"):
+        tree = ast.parse((command.ROOT / "hft" / "trading" / f"{module}.py").read_text())
+        imported = {
+            node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+        }
+        assert not any("stream" in name for name in imported), module

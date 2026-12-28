@@ -16,7 +16,10 @@ from ..strategies import STRATEGY_VERSION, parse_strategy
 from .budget import budget_gateway, budget_risk_config
 from .stream import MAX_SYMBOLS
 
-SCHEDULED_SYMBOLS = 100
+SCHEDULED_SYMBOLS = 100  # REST batch size; also the cap of non-portfolio scheduled runs
+# Portfolio runs poll REST in batches of 100 (`overnight.batched`) and check assets one
+# symbol at a time, so their hard cap is higher. They never open the quote stream.
+PORTFOLIO_MAX_SYMBOLS = 600
 
 SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}")
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -216,8 +219,8 @@ def _portfolio_budgets(args, strategy):
     if not budgets:
         raise ValueError("the portfolio config has no traded sleeve")
     # The limit counts distinct symbols: several sleeves may hold the same stock.
-    if len({symbol for _, symbol in budgets}) > SCHEDULED_SYMBOLS:
-        raise ValueError(f"a portfolio trades at most {SCHEDULED_SYMBOLS} distinct symbols")
+    if len({symbol for _, symbol in budgets}) > PORTFOLIO_MAX_SYMBOLS:
+        raise ValueError(f"a portfolio trades at most {PORTFOLIO_MAX_SYMBOLS} distinct symbols")
     return budgets, portfolio
 
 
@@ -321,7 +324,7 @@ def _run_overnight(args, name, budgets, strategy, identity, client, calendar, po
                 broker,
                 calendar(),
                 portfolio=portfolio,
-                data_root=ROOT / "data" / "ml",
+                data_root=portfolio.data_root,
                 log_dir=log_dir,
                 calendar_source=calendar,
                 shadow_only=shadow_only,

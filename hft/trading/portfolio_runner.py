@@ -94,7 +94,7 @@ Its client is a `ReadOnlyClient`: any non-GET request or other client helper rai
 The account-wide `AccountGuard` is measured on `total_budget + profit` of all books, not on
 the books' idle cash. Its 2% daily loss halt applies to the whole account. Its 5% peak
 drawdown latch is built for runs that flatten daily and is OFF here whenever every traded
-sleeve is multi-day (`MULTIDAY_KINDS`: momentum and fallback), because it would override
+sleeve is multi-day (`MULTIDAY_KINDS`: momentum, fallback, accruals), because it would override
 the per-sleeve guards with a permanent halt; it would stay on if a traded intraday sleeve
 existed. Instead, each traded multi-day sleeve named in the config's `multiday_drawdown`
 gets a `MultiDayGuard` (`hft/trading/multiday_guard.py`, pre-registered in
@@ -127,6 +127,7 @@ from ..broker import BrokerIntegrityError
 from ..ideas.signals import Bars
 from ..logs import EventLog
 from ..portfolio.allocator import AllocatorLog, SleeveEvidence, allocate
+from ..portfolio.factors import FactorSource
 from ..portfolio.live_bars import load_live_bars, refresh_daily, with_today_open
 from ..portfolio.sleeve import (
     Horizon,
@@ -136,6 +137,7 @@ from ..portfolio.sleeve import (
     edge_gate,
     round_trip_cost_bps,
 )
+from ..portfolio.sleeves.accruals import EDGE_BPS, AccrualsSleeve
 from ..portfolio.sleeves.fallback import FallbackSleeve
 from ..portfolio.sleeves.momentum import MomentumSleeve
 from ..state import AccountStateStore
@@ -156,6 +158,8 @@ from .overnight import (
 from .status import journal_paths
 
 ROOT = Path(__file__).resolve().parents[2]
+EARNINGS_ROOT = ROOT / "data" / "earnings"
+FILINGS = "edgar-8k-broad.parquet"
 IDEA_LEDGER = ROOT / "docs" / "research" / "idea-ledger.md"
 NEW_YORK = ZoneInfo("America/New_York")
 TRIM_BAND = Decimal("0.25")  # on a resizing session, sell down a holding above 125% of target
@@ -228,6 +232,41 @@ def load_validation(folder: Path) -> tuple[np.ndarray, float | None]:
     daily = np.array([series.daily_return(d) for d in series.dates], float)
     pbo = config.get("pbo")
     return daily, None if pbo is None else float(pbo)
+
+
+def filing_ciks(root: Path, file_name: str = FILINGS) -> dict[str, int]:
+    """Most frequent CIK per symbol in the cached EDGAR filings (`hft.ml.earnings`).
+
+    Raises `FileNotFoundError` naming the download step when the cache is missing.
+    """
+    from collections import Counter
+
+    from ..ml.earnings import read_filings
+
+    root = Path(root)
+    if not (root / file_name).is_file():
+        raise FileNotFoundError(
+            f"{root / file_name} is missing: the accruals sleeve maps symbols to CIKs "
+            "through the cached EDGAR filings; download them first"
+        )
+    table = read_filings(root, file_name)
+    counts: dict[str, Counter] = {}
+    for symbol, cik in zip(
+        table.column("symbol").to_pylist(), table.column("cik").to_pylist(), strict=True
+    ):
+        if symbol is not None and cik is not None:
+            counts.setdefault(symbol, Counter())[int(cik)] += 1
+    # Ties go to the smallest CIK, so the choice never depends on row order.
+    return {s: min(c, key=lambda k: (-c[k], k)) for s, c in counts.items()}
+
+
+def validation_edge_bps(folder: Path | None) -> float:
+    """The `edge_bps` a validation series' `config.json` records, else `EDGE_BPS`."""
+    path = None if folder is None else Path(folder) / "config.json"
+    if path is None or not path.is_file():
+        return EDGE_BPS
+    value = json.loads(path.read_text()).get("edge_bps")
+    return EDGE_BPS if value is None else float(value)
 
 
 def traded_closes(bars: Bars, row: int) -> dict[str, float]:
@@ -423,13 +462,26 @@ class PortfolioRunner(OvernightRunner):
             from ..ml.universe import UNIVERSE
 
             half_spreads = {s.ticker: s.half_spread_bps for s in UNIVERSE}
-        self.half_spreads = {
+        # The fallback ranks only names with a known half-spread (the ML universe); the edge
+        # gate also prices other names at `half_spread_default_bps` when the config sets it.
+        self.universe_spreads = {
             s: float(half_spreads[s]) for s in portfolio.symbols if s in half_spreads
+        }
+        default = portfolio.half_spread_default_bps
+        self.half_spreads = {
+            s: self.universe_spreads.get(s, default)
+            for s in portfolio.symbols
+            if s in self.universe_spreads or default is not None
         }
         self.sleeve_configs = {s.name: s for s in portfolio.sleeves}
         self.traders = {s.name: self._make_sleeve(s) for s in portfolio.sleeves if s.traded}
         self.keys: list[BookKey] = sorted(broker.books)
-        expected = {(s, symbol) for s in self.traders for symbol in portfolio.symbols}
+        expected = {
+            (s.name, symbol)
+            for s in portfolio.sleeves
+            if s.traded
+            for symbol in portfolio.sleeve_symbols(s)
+        }
         if set(self.keys) != expected:
             raise ValueError("the broker's books do not match the portfolio's sleeves and symbols")
         if trials is None:
@@ -500,12 +552,25 @@ class PortfolioRunner(OvernightRunner):
 
     def _make_sleeve(self, sleeve_config):
         params = sleeve_config.params
-        if sleeve_config.kind == "momentum":
+        kind = sleeve_config.kind
+        if kind == "momentum":
             sleeve = MomentumSleeve(top=params["top"])
-        else:
+        elif kind == "fallback":
+            symbols = self.portfolio.sleeve_symbols(sleeve_config)
+            spreads = {s: self.universe_spreads[s] for s in symbols if s in self.universe_spreads}
             sleeve = FallbackSleeve(
-                self.half_spreads, names=params["names"], trend_window=params["trend_window"]
+                spreads, names=params["names"], trend_window=params["trend_window"]
             )
+        elif kind == "accruals":
+            sleeve = AccrualsSleeve(
+                FactorSource.from_cache(
+                    EARNINGS_ROOT, self.portfolio.symbols, filing_ciks(EARNINGS_ROOT)
+                ),
+                top=params["top"],
+                edge_bps=validation_edge_bps(sleeve_config.validation_series),
+            )
+        else:
+            raise ValueError(f"sleeve {sleeve_config.name}: no live trader for kind {kind!r}")
         sleeve.name = sleeve_config.name
         return sleeve
 
