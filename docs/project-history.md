@@ -512,3 +512,22 @@ allocator therefore gives it probation weight only, never funding from research.
 merge a shadow run `portfolio-accruals` starts as a pre-check of the plumbing; its sessions
 are not paper evidence. Promoting the sleeve to real paper orders is a separate owner
 decision under a new run name.
+
+## 2026-12-28: insider open-market purchases on the broad universe
+
+**Idea.** Officer and director open-market purchases predict returns over the next one to three
+months in the literature (Lakonishok and Lee 2001; Cohen, Malloy and Pomorski 2012), strongest
+in small caps. It was the last free, event-dated information source left on daily bars.
+**Method.** Spec `docs/specs/2026-12-28-insider-purchases-preregistration.md`, committed before
+any event was joined to a price. SEC Insider Transactions bulk files 2013q1-2022q4, 6,088
+qualifying purchase filings (4,698 in the 2016-2022 entry window) on the 493-name universe,
+timed by EDGAR acceptance (0 missing). Eight variants: any purchase, opportunistic only, value
+of at least $100,000, and clusters, at holds of 21 and 63 sessions. Any-Form-4 and sales
+controls reported. 368 trials, PBO 0.34.
+**Result.** All eight fail: every interval straddles zero. Best excess is any purchase at hold
+63, +148.1 bp per trade (3,215 trades, Sharpe 0.75, DSR 0.11), and +1,230 bp of it is 2022 alone
+(the other six years sum to -125 bp). Opportunistic hold 63 gives +47.0 (DSR 0.01); value
+filters are negative. Controls: any Form 4 -6.5 bp, sales -6.8 bp.
+**Decision.** The insider lever is closed for long-only daily execution under these costs.
+Nothing frozen or deployed, holdout and test years unread. Results:
+`docs/insider-purchases-results.md`.
