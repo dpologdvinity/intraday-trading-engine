@@ -62,7 +62,13 @@ CONFIGS = {
 }
 TURNOVER_NOTE = (
     "target turnover per session (sum of absolute target-weight changes, percent); traded "
-    "notional is slightly higher because held names are re-weighted daily"
+    "notional is slightly higher because held names are re-weighted daily; averaged over the "
+    "sessions from the series start row onward, not the warm-up rows before it"
+)
+TRIALS_NOTE = (
+    "trials = ledger_trials(LEDGER) + 3 counts the three tranche rows on top of any already "
+    "recorded in the ledger, so it double counts them once they are recorded; the recorded "
+    "ledger rows are authoritative"
 )
 
 
@@ -70,6 +76,68 @@ def common_first_row(m, a) -> int | None:
     """First row where both daily series are non-zero, or None if there is none."""
     both = np.flatnonzero((np.asarray(m, float) != 0.0) & (np.asarray(a, float) != 0.0))
     return int(both[0]) if len(both) else None
+
+
+def first_nonzero(x) -> int | None:
+    """Index of the first non-zero entry of a daily series, or None."""
+    hits = np.flatnonzero(np.asarray(x, float) != 0.0)
+    return int(hits[0]) if len(hits) else None
+
+
+def turnover_from(turnover: dict, first: int) -> dict:
+    """Per-sleeve turnover lists cut to the sessions from row `first` onward."""
+    return {k: list(v)[first:] for k, v in turnover.items()}
+
+
+def aligned_block(dates, series: dict[str, np.ndarray], parts: dict, trials: int) -> dict:
+    """Scores on one window that starts where the LAST of the variants and the two monthly
+    controls first trades (the pre-registered window starts when both tranche sleeves do, so
+    a control that starts later is compared over rows it was still in cash)."""
+    dates = np.asarray(dates).astype(str)
+    firsts = {name: first_nonzero(d1) for name, (d1, _) in parts.items()}
+    firsts["monthly_momentum"] = first_nonzero(series["control_momentum"])
+    firsts["monthly_accruals"] = first_nonzero(series["control_accruals"])
+    known = [v for v in firsts.values() if v is not None]
+    start = max(known) if len(known) == len(firsts) else None
+    if start is None or start >= len(dates) - 1:
+        return {"start_row": None, "first_dates": {}, "variants": {}, "controls": {}}
+    cut = {k: np.asarray(v, float)[start:] for k, v in series.items()}
+    window = dates[start:]
+    hold = cut["holding"]
+    out_variants = {}
+    for name, (d1, d3) in parts.items():
+        v = score_series(
+            name,
+            CONFIGS[name],
+            window,
+            np.asarray(d1, float)[start:],
+            np.asarray(d3, float)[start:],
+            hold,
+            cut["holding_3x"],
+            trials,
+        )
+        out_variants[name] = {
+            k: v[k] for k in ("days", "first_date", "excess_bp", "mean_sharpe", "net_bp_3x")
+        } | {"per_year_excess_bp": v["per_year_excess_bp"]}
+    out_controls = {}
+    for key, name in (
+        ("control_momentum", "monthly_momentum"),
+        ("control_accruals", "monthly_accruals"),
+    ):
+        e = cut[key] - hold
+        out_controls[name] = {
+            "days": len(e),
+            "first_date": str(window[0]),
+            "excess_bp": float(e.mean() * 1e4),
+            "mean_sharpe": sharpe(e),
+            "per_year_excess_bp": per_year_bp(window, e),
+        }
+    return {
+        "start_row": int(start),
+        "first_dates": {k: str(dates[v]) for k, v in firsts.items()},
+        "variants": out_variants,
+        "controls": out_controls,
+    }
 
 
 def build_summary(dates, series: dict[str, np.ndarray], trials: int, turnover: dict) -> dict:
@@ -108,6 +176,7 @@ def build_summary(dates, series: dict[str, np.ndarray], trials: int, turnover: d
     return {
         "variants": variants,
         "controls": controls,
+        "aligned": aligned_block(dates, series, parts, trials),
         "turnover": {
             "mean_pct_per_session": {
                 k: float(np.mean(v) * 100.0) if len(v) else 0.0 for k, v in turnover.items()
@@ -115,6 +184,7 @@ def build_summary(dates, series: dict[str, np.ndarray], trials: int, turnover: d
             "note": TURNOVER_NOTE,
         },
         "trials": trials,
+        "trials_note": TRIALS_NOTE,
         "pbo": None,
         "pbo_note": "not estimable from three variants; a missing PBO never funds",
         "harness_sharpe_reference": {"momentum": 1.30, "accruals": 1.37},
@@ -122,7 +192,12 @@ def build_summary(dates, series: dict[str, np.ndarray], trials: int, turnover: d
 
 
 def run(args: argparse.Namespace) -> int:
-    """Simulate tranche sleeves (1x, 3x) and monthly controls (1x); save and summarize."""
+    """Simulate tranche sleeves (1x, 3x) and monthly controls (1x); save and summarize.
+
+    `trials = ledger_trials(LEDGER) + 3` double counts the three tranche rows once they are
+    recorded (re-running after `summarize --record` raises it by 3); the recorded rows are
+    authoritative and `summary.json` carries `trials_note` saying so.
+    """
     symbols = read_symbol_file(args.symbols_file)
     bars = load_bars(args.root, symbols, SPLIT)
     source = FactorSource.from_json(args.fiscal_tables)
@@ -172,7 +247,10 @@ def run(args: argparse.Namespace) -> int:
     dates = np.asarray(r1.dates[first:]).astype(str)
     args.out.mkdir(parents=True, exist_ok=True)
     np.savez(args.out / "series.npz", dates=dates, **series)
-    turnover = {s.name: s.turnover for s in tranche_sleeves[0]}
+    # Mean turnover covers the sessions of the series window, not the warm-up rows before it.
+    turnover = turnover_from({s.name: s.turnover for s in tranche_sleeves[0]}, first)
+    # ledger_trials counts rows already recorded; once the three tranche rows are recorded the
+    # "+ VARIANT_TRIALS" counts them twice. The recorded ledger rows are authoritative.
     trials = ledger_trials(LEDGER) + VARIANT_TRIALS
     write_json_atomic(
         args.out / "summary.json", build_summary(dates, series, trials, turnover), indent=2
@@ -199,6 +277,20 @@ def summarize(out: Path, record: Path | None = None, day: date | None = None) ->
     for k, t in summary["turnover"]["mean_pct_per_session"].items():
         print(f"turnover {k}: {t:.2f}% per session")
     print(summary["turnover"]["note"])
+    aligned = summary.get("aligned") or {}
+    if aligned.get("variants"):
+        print(f"aligned window from row {aligned['start_row']} (latest first non-zero row):")
+        print("name | days | first date | excess bp/day | Sharpe | 3x excess bp/day")
+        for k, v in aligned["variants"].items():
+            print(
+                f"{k} | {v['days']} | {v['first_date']} | {v['excess_bp']:+.2f} | "
+                f"{v['mean_sharpe']:.2f} | {v['net_bp_3x']:+.2f}"
+            )
+        for k, c in aligned["controls"].items():
+            print(
+                f"control {k} | {c['days']} | {c['first_date']} | {c['excess_bp']:+.2f} | "
+                f"{c['mean_sharpe']:.2f} | n/a"
+            )
     if record is not None:
         record = Path(record)
         for vid, v in summary["variants"].items():

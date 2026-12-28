@@ -113,3 +113,40 @@ def test_series_cut_at_common_first_row():
     # every series, controls and holding included, is cut with the same index
     full = np.arange(5.0)
     assert full[first:].tolist() == [3.0, 4.0]
+
+
+def test_aligned_window_starts_at_the_latest_first_nonzero_row():
+    n = 300
+    series = _series(n)
+    series["control_accruals"][:40] = 0.0  # the accruals control trades late
+    summary = ts.build_summary(_dates(n), series, 400, {})
+    aligned = summary["aligned"]
+    assert aligned["start_row"] == 40
+    assert aligned["controls"]["monthly_accruals"]["first_date"] == str(_dates(n)[40])
+    assert all(v["days"] == n - 40 for v in aligned["variants"].values())
+    main = next(v for v in summary["variants"].values() if v["name"] == "tranche-momentum-h21")
+    al = aligned["variants"]["tranche-momentum-h21"]
+    assert main["days"] == n and al["days"] == n - 40  # variants block unchanged
+    assert al["mean_sharpe"] != main["mean_sharpe"]
+    assert set(al) >= {"days", "first_date", "excess_bp", "mean_sharpe", "net_bp_3x"}
+    assert set(al["per_year_excess_bp"]) == {"2020"}
+    assert set(aligned["controls"]) == {"monthly_momentum", "monthly_accruals"}
+    assert "double counts" in summary["trials_note"]
+    json.dumps(summary)
+
+
+def test_turnover_averaged_from_the_series_start_row():
+    cut = ts.turnover_from({"tranche_momentum": [0.0, 0.0, 0.2, 0.4]}, 2)
+    assert cut == {"tranche_momentum": [0.2, 0.4]}
+
+
+def test_summarize_prints_the_aligned_table(tmp_path, capsys):
+    n = 300
+    series = _series(n)
+    series["control_momentum"][:10] = 0.0
+    out = tmp_path / "t"
+    out.mkdir()
+    (out / "summary.json").write_text(json.dumps(ts.build_summary(_dates(n), series, 400, {})))
+    ts.summarize(out)
+    printed = capsys.readouterr().out
+    assert "aligned window from row 10" in printed and "control monthly_momentum |" in printed
