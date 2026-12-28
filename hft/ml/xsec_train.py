@@ -59,7 +59,14 @@ from .evaluate import deflated_sharpe
 from .features import DAILY_FEATURES, DailyFrame
 from .hold21 import cohort_series, fold_rows, hold21_matrices, holding_series
 from .meta_label import _frame_rows
-from .wave2 import FoldResult, variant_id, wave2_summarize, write_json_atomic, write_variant
+from .wave2 import (
+    FoldResult,
+    controls_table,
+    variant_id,
+    wave2_summarize,
+    write_json_atomic,
+    write_variant,
+)
 from .xsec_features import rank_normalise
 
 YEARS = (2019, 2020, 2021, 2022)
@@ -564,7 +571,7 @@ def summary_table(result: dict) -> str:
     for vid, v in sorted(result["variants"].items(), key=lambda kv: kv[1]["name"]):
         dsr = v.get("deflated_sharpe", float("nan"))
         rows.append(f"| {vid} | {v['name']} | {v.get('source', '?')} | {v['passed']} | {dsr:.2f} |")
-    return "\n".join(rows)
+    return "\n".join(rows) + controls_table(result)
 
 
 def build_parser() -> argparse.ArgumentParser:

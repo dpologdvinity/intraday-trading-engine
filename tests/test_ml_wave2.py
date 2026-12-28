@@ -290,3 +290,90 @@ def test_excess_is_pooled_over_active_days_with_fold_means_as_information(tmp_pa
     assert s["excess_bp"] == pytest.approx((30 * 200 + 90 * 100) / 120)
     assert s["mean_daily_difference"] == pytest.approx(s["excess_bp"] / 1e4)
     assert s["fold_excess_bp"] == pytest.approx({"2019": 200.0, "2020": 100.0})
+
+
+def _fold(series, hold, net3):
+    return FoldResult(series, hold, series, net3)
+
+
+def test_pooled_3x_rule_when_per_fold_disabled(tmp_path):
+    """One fold loses at 3x but the pool is positive: passes only without the per-fold rule."""
+    rng = np.random.default_rng(3)
+    folds, daily, dates = {}, [], []
+    for year, shift in ((2019, 0.0), (2020, 0.0)):
+        hold = rng.normal(0.0, 0.002, 100)
+        series = hold + 0.004 + rng.normal(0, 0.0005, 100)
+        net3 = series - (0.006 if year == 2019 else 0.0)  # 2019 negative at 3x, pool positive
+        folds[year] = _fold(series, hold, net3)
+        daily.append(series)
+        dates += [f"{year}-{1 + i // 28:02d}-{1 + i % 28:02d}" for i in range(100)]
+    args = (folds, np.concatenate(daily), np.array(dates))
+    strict = write_variant(tmp_path, "s", {"k": 1}, *args)
+    pooled = write_variant(tmp_path, "p", {"k": 2}, *args, per_fold_3x=False)
+    assert strict["passed"] is False and strict["per_fold_3x"] is True
+    assert pooled["passed"] is True and pooled["per_fold_3x"] is False
+    assert pooled["excess_bp"] > 0 and pooled["ci_low"] > 0
+
+
+def test_pbo_matrix_per_session_divides_by_hold(tmp_path):
+    ids = []
+    for hold, config in ((5, {"hold": 5}), (21, {"hold": 21})):
+        on = np.array([True, False] * 30)
+        series = np.where(on, 0.021, 0.0)
+        fold = FoldResult(series, np.zeros(60), series[on], series, active=on)
+        dates = np.array([f"2019-{i:03d}" for i in range(60)])
+        ids.append(
+            write_variant(tmp_path, "m", config, {2019: fold}, series, dates, hold=hold)["variant"]
+        )
+    cohort = wave2.pbo_matrix(tmp_path, ids)
+    per = wave2.pbo_matrix(tmp_path, ids, per_session=True)
+    assert np.isnan(per[1::2]).all()
+    assert np.allclose(per[::2, 0], 0.021 / 5) and np.allclose(per[::2, 1], 0.021 / 21)
+    assert (cohort[::2] == 0.021).all()
+
+
+def test_earnings_ledger_row_parses_and_marks_broad(tmp_path):
+    ledger = tmp_path / "l.md"
+    summary = {
+        "variant": "abc123abc123",
+        "name": "pead",
+        "hold": 5,
+        "trades": 10,
+        "net_bp": 50.0,
+        "per_trade": 0.004,
+        "ci_low": 0.001,
+        "ci_high": 0.003,
+        "hit_rate": 0.6,
+        "net_bp_3x": 20.0,
+        "excess_bp": 5.0,
+        "mean_sharpe": 1.0,
+        "deflated_sharpe": 0.5,
+        "passed": True,
+    }
+    row = wave2.ledger_row(
+        "earnings", summary, {"universe": "broad", "q": 1}, 9, wave2.date(2026, 12, 28)
+    )
+    assert "| earnings abc123abc123 pead [broad:sp500-2026-12-26] |" in row
+    assert "| +50.0 bp/trade | +10.0 to +30.0 |" in row
+    before = wave2.ledger_trials(ledger)
+    wave2.append_ledger_row(ledger, row)
+    (parsed,) = parse_ledger(ledger)
+    assert parsed.broad and parsed.signal == "sleeve" and parsed.ci_low_bp == 10.0
+    assert wave2.ledger_trials(ledger) == before + 1
+
+
+def test_controls_excluded_from_trials_and_pbo(tmp_path, capsys):
+    for i, (edge, control) in enumerate(((0.002, False), (0.001, False), (0.003, True))):
+        config = {"method": "earnings", "i": i, **({"control": True} if control else {})}
+        _write(tmp_path, f"v{i}", config, edge, i)
+    ledger = tmp_path / "l.md"
+    result = wave2_summarize(
+        tmp_path, method="earnings", expected=2, ledger=ledger, record=True, blocks=4
+    )
+    assert len(result["variants"]) == 2 and result["complete"]
+    assert result["pbo"] is not None
+    assert len(result["controls"]) == 1 and {"name", "id", "passed", "net_bp", "excess_bp"} <= set(
+        result["controls"][0]
+    )
+    assert len(parse_ledger(ledger)) == 2
+    assert result["trials"] == wave2.ledger_trials(tmp_path / "none.md") + 2
