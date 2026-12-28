@@ -73,11 +73,23 @@ def test_top_25_equal_weight_low_accruals_first():
     assert all(t.weight == 1 / 25 and t.expected_edge_bps == 7.0 for t in targets)
 
 
-def test_month_start_never_empty_when_names_exist():
+def test_month_start_ranks_when_at_least_five_names():
     bars = _bars(5)
     targets = AccrualsSleeve(_source(5)).targets(SleeveView(bars, _month_starts(bars)[0]))
     assert len(targets) == 5
     assert abs(sum(t.weight for t in targets) - 1) < 1e-12
+
+
+def test_fewer_than_five_names_falls_back():
+    bars = _bars(30)
+    first, second = _month_starts(bars)[:2]
+    four = FactorSource({f"S{i}": [_year(float(i))] for i in range(4)})
+    # 4 ranked names is below the ranking floor: nothing ranked, no history -> [].
+    assert AccrualsSleeve(four).targets(SleeveView(bars, first)) == []
+    sleeve = AccrualsSleeve(_source(30))
+    kept = sleeve.targets(SleeveView(bars, first))
+    sleeve.replace_source(four)
+    assert sleeve.targets(SleeveView(bars, second)) == kept
 
 
 def test_falls_back_to_previous_month_when_nothing_ranked():
@@ -89,8 +101,7 @@ def test_falls_back_to_previous_month_when_nothing_ranked():
     sleeve = AccrualsSleeve(_source(30))
     kept = sleeve.targets(SleeveView(bars, first))
     assert kept
-    sleeve.source = FactorSource({})
-    sleeve._cache = None
+    sleeve.replace_source(FactorSource({}))
     assert sleeve.targets(SleeveView(bars, second)) == kept
 
 

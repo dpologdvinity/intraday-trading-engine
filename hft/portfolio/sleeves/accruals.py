@@ -35,6 +35,11 @@ class AccrualsSleeve:
         self._previous: list[Target] = []
         self._cache: tuple[tuple, np.ndarray] | None = None
 
+    def replace_source(self, source: FactorSource) -> None:
+        """Swap the factor source and drop the cached matrix."""
+        self.source = source
+        self._cache = None
+
     def _matrix(self, view: SleeveView) -> np.ndarray:
         """Accruals matrix for the view's dates, cached per (rows, last date, symbols)."""
         key = (len(view.dates), str(view.dates[-1]), view.symbols)
@@ -43,7 +48,12 @@ class AccrualsSleeve:
         return self._cache[1]
 
     def targets(self, view: SleeveView) -> list[Target]:
-        """Targets on a month's first row; `[]` elsewhere."""
+        """Targets on a month's first row; `[]` elsewhere.
+
+        Fewer than 5 names with a finite accruals value is below the ranking floor of
+        `factor_percentile`, so nothing is ranked and the previous month's targets are
+        repeated (`[]` when there are none).
+        """
         if not view.is_month_start:
             return []
         row = self._matrix(view)[view.row].reshape(1, -1)
