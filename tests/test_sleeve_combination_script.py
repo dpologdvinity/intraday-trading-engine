@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from hft.ml.rule_tests import block_interval
+from hft.portfolio import series_stats as ss
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location(
@@ -30,7 +31,7 @@ def test_invvol_weights_use_only_past_rows():
     dates = _dates(n)
     m = rng.normal(0, 0.01, n)
     a = rng.normal(0, 0.03, n)
-    w = sc.invvol_weights(m, a, dates, window=window)
+    w = ss.invvol_weights(m, a, dates, window=window)
     assert w.shape == (n, 2) and np.allclose(w.sum(axis=1), 1.0)
     # equal weights until both have `window` rows of history
     assert np.allclose(w[:window], 0.5)
@@ -42,7 +43,7 @@ def test_invvol_weights_use_only_past_rows():
     m2, a2 = m.copy(), a.copy()
     m2[t:] *= 50
     a2[t:] *= 0.01
-    w2 = sc.invvol_weights(m2, a2, dates, window=window)
+    w2 = ss.invvol_weights(m2, a2, dates, window=window)
     assert np.allclose(w[: t + 1], w2[: t + 1])
     assert dates[91] == "2020-04-01"
     assert not np.allclose(w[91], w2[91])  # the mutation is visible after row t
@@ -52,7 +53,7 @@ def test_invvol_weights_use_only_past_rows():
         if month[i] == month[i - 1]:
             assert np.allclose(w[i], w[i - 1])
     # blend uses these weights
-    blend = sc.invvol_blend(m, a, dates, window=window)
+    blend = ss.invvol_blend(m, a, dates, window=window)
     assert np.allclose(blend, w[:, 0] * m + w[:, 1] * a)
 
 
@@ -60,25 +61,25 @@ def test_equal_blend_excess_and_sharpe():
     m = np.array([0.02, 0.00, 0.01, 0.03])
     a = np.array([0.00, 0.02, 0.01, 0.01])
     h = np.array([0.005, 0.005, 0.005, 0.005])
-    blend = sc.equal_blend(m, a)
+    blend = ss.equal_blend(m, a)
     assert np.allclose(blend, [0.01, 0.01, 0.01, 0.02])
     e = blend - h
     assert np.allclose(e, [0.005, 0.005, 0.005, 0.015])
     expected = 0.00750 / np.std(e, ddof=1) * np.sqrt(252)
-    assert np.isclose(sc.sharpe(e), expected)
-    assert sc.sharpe(np.zeros(5)) == 0.0
+    assert np.isclose(ss.sharpe(e), expected)
+    assert ss.sharpe(np.zeros(5)) == 0.0
 
 
 def test_block_bootstrap_interval_contains_mean():
     rng = np.random.default_rng(3)
     small = rng.normal(0.001, 0.01, 250)
-    low, high = sc.block_bootstrap_ci(small)
+    low, high = ss.block_bootstrap_ci(small)
     assert low < small.mean() < high
-    assert (low, high) == sc.block_bootstrap_ci(small)  # seed determinism
+    assert (low, high) == ss.block_bootstrap_ci(small)  # seed determinism
     shared = block_interval(small, np.random.default_rng(0), block=21, level=98.75)
     assert (low, high) == tuple(shared)
     big = rng.normal(0.001, 0.01, 2500)
-    low2, high2 = sc.block_bootstrap_ci(big)
+    low2, high2 = ss.block_bootstrap_ci(big)
     assert low2 < big.mean() < high2
     assert (high2 - low2) < (high - low)
 
@@ -86,7 +87,7 @@ def test_block_bootstrap_interval_contains_mean():
 def test_sharpe_of_constant_series_is_zero_without_warning():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert sc.sharpe(np.full(50, 0.01)) == 0.0
+        assert ss.sharpe(np.full(50, 0.01)) == 0.0
 
 
 def test_summarize_record_appends_two_rows_once(tmp_path, capsys):

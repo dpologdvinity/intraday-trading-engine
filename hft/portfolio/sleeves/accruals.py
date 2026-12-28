@@ -60,13 +60,23 @@ class AccrualsSleeve:
         """
         if not view.is_month_start:
             return []
+        picks = self.picks(view)
+        if len(picks) == 0:
+            return list(self._previous)
+        weight = 1.0 / len(picks)
+        self._previous = [Target(view.symbols[i], weight, self.expected_edge_bps) for i in picks]
+        return list(self._previous)
+
+    def picks(self, view: SleeveView) -> np.ndarray:
+        """Column indices of the `top` lowest-accruals names at `view.row`, best first.
+
+        Empty when fewer than 5 names have a finite accruals value (the ranking floor of
+        `factor_percentile`). Stable sort on -percentile keeps column order among ties.
+        Shared with the daily-tranche accruals sleeve so both rank identically.
+        """
         row = self._matrix(view)[view.row].reshape(1, -1)
         pct = factor_percentile(row, "accruals")[0]
         ranked = np.flatnonzero(np.isfinite(pct))
         if len(ranked) == 0:
-            return list(self._previous)
-        # Stable sort on -percentile keeps column order among ties.
-        picks = ranked[np.argsort(-pct[ranked], kind="stable")][: self.top]
-        weight = 1.0 / len(picks)
-        self._previous = [Target(view.symbols[i], weight, self.expected_edge_bps) for i in picks]
-        return list(self._previous)
+            return ranked
+        return ranked[np.argsort(-pct[ranked], kind="stable")][: self.top]
