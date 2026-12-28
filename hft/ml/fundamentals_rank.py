@@ -6,6 +6,9 @@ and re-ranks that mean over the names that have one, so it is again a percentile
 [0, 1]. Combined variants average the factor percentile with the 126/21 momentum
 percentile and therefore exclude names without momentum history. Picks are the top
 scores per row, with ties broken by column order.
+
+Ranking floor: `rank_normalise` ranks a row only when at least 5 names have a finite value
+(`MIN_NAMES`); a row with fewer is all NaN, so it yields no percentile and no picks.
 """
 
 from __future__ import annotations
@@ -28,7 +31,8 @@ def factor_percentile(matrix: np.ndarray, factor: str) -> np.ndarray:
     """(D, S) percentile of a factor matrix, 1 meaning best.
 
     Low-is-good factors (`GOOD_HIGH[factor]` False) are flipped to `1 - p`. NaN inputs
-    and rows with too few names stay NaN.
+    and rows with fewer than 5 ranked names (the ranking floor) are all NaN, so they
+    produce no picks.
     """
     pct = _rank_rows(matrix)
     return pct if GOOD_HIGH[factor] else 1.0 - pct
@@ -67,7 +71,12 @@ def combined_score(factor_p: np.ndarray, momentum_p: np.ndarray) -> np.ndarray:
 
 
 def top_picks(score: np.ndarray, top: int = 25) -> np.ndarray:
-    """(D, S) bool: the `top` largest finite scores per row, lower column first on ties."""
+    """(D, S) bool: the `top` largest finite scores per row, lower column first on ties.
+
+    Raises ValueError for a negative `top`.
+    """
+    if top < 0:
+        raise ValueError(f"top must be non-negative, got {top}")
     score = np.asarray(score, float)
     picks = np.zeros(score.shape, bool)
     for d in range(score.shape[0]):

@@ -9,7 +9,6 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
-import pytest
 from test_earnings_broad import _sessions
 
 from hft.ideas.harness import PRIOR_TRIALS
@@ -122,7 +121,12 @@ def _setup_run(monkeypatch, tmp_path):
         return bars
 
     monkeypatch.setattr(fundamentals_factors, "load_bars", fake_bars)
-    monkeypatch.setattr(fundamentals_factors, "resolve_sessions", lambda cal, root, b: sessions)
+
+    def fake_resolve(calendar_root, root, b):
+        seen["resolve"] = (calendar_root, root, b)
+        return sessions
+
+    monkeypatch.setattr(fundamentals_factors, "resolve_sessions", fake_resolve)
     out = tmp_path / "out"
     out.mkdir()
     tables = {s: [y._asdict() for y in ys] for s, ys in _fiscal_tables().items()}
@@ -141,6 +145,8 @@ def test_run_writes_ten_variants_and_two_controls_on_synthetic_data(monkeypatch,
     args, out, seen = _setup_run(monkeypatch, tmp_path)
     assert fundamentals_factors.main(args) == 0
     assert seen["split"] == "development"
+    assert seen["resolve"][0] == Path("data/ml") and seen["resolve"][1] == tmp_path
+    assert seen["resolve"][2].symbols == NAMES
     configs = [json.loads(p.read_text()) for p in sorted(out.glob("*/config.json"))]
     assert len(configs) == 12
     controls = [c for c in configs if c.get("control")]
@@ -154,6 +160,24 @@ def test_run_writes_ten_variants_and_two_controls_on_synthetic_data(monkeypatch,
     counters = json.loads((out / "counters.json").read_text())
     assert counters["skipped"] == list(NAMES[-2:]) and counters["calendar_root"] == "data/ml"
     assert counters["ranked"]["roa"]["2016"] == 28
+
+
+def test_momentum_variant_picks_differ_from_the_solo_twin(monkeypatch, tmp_path):
+    args, _, _ = _setup_run(monkeypatch, tmp_path)
+    calls = []
+    real = fundamentals_factors.top_picks
+
+    def recording(score, top=25):
+        calls.append(real(score, top))
+        return calls[-1]
+
+    monkeypatch.setattr(fundamentals_factors, "top_picks", recording)
+    assert (
+        fundamentals_factors.main([*args, "--variants", "fund-roa-solo-h63", "fund-roa-mom-h63"])
+        == 0
+    )
+    solo, mom = calls
+    assert solo.any() and mom.any() and not np.array_equal(solo, mom)
 
 
 def test_run_refuses_a_missing_fiscal_table_file(monkeypatch, tmp_path, capsys):
@@ -188,4 +212,4 @@ def test_variant_plan_names():
     names = [n for n, _ in fundamentals_factors.variant_plan()]
     assert names[0] == "fund-gp_a-solo-h63" and "fund-composite-mom-h63" in names
     assert names[-2:] == ["fund-control-momentum-h63", "fund-control-composite-h21"]
-    assert pytest.approx(len(names)) == 12
+    assert len(names) == 12

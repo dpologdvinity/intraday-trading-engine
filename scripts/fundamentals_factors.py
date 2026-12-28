@@ -189,6 +189,7 @@ def run(args: argparse.Namespace) -> int:
         "skipped": sorted(set(bars.symbols) - set(tables)),
         "ranked": {f: _finite_per_year(p, bars.dates) for f, p in percentiles.items()},
     }
+    counters["ranked"]["momentum"] = _finite_per_year(momentum, bars.dates)
     for name, config in plan:
         if wanted and name not in wanted:
             continue
@@ -229,7 +230,10 @@ def _table(result: dict) -> str:
 
 
 def summarize(args: argparse.Namespace) -> int:
-    """Score the variants (controls are not trials) and print the table and controls."""
+    """Score the variants (controls are not trials) and print the table and controls.
+
+    `--record LEDGER` appends the ledger rows; by procedure it is run exactly once.
+    """
     result = wave2_summarize(
         args.out,
         method="fundamentals",

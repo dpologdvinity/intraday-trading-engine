@@ -1,6 +1,7 @@
 """Tests for fundamentals percentile ranks, the composite, momentum and picks."""
 
 import numpy as np
+import pytest
 
 from hft.ideas.signals import Bars
 from hft.ml.fundamentals_rank import (
@@ -22,6 +23,12 @@ def test_factor_percentile_flips_low_good_factors():
     down = factor_percentile(m, "accruals")
     np.testing.assert_allclose(down[0, :5], [1.0, 0.75, 0.5, 0.25, 0.0])
     assert np.isnan(down[0, 5])
+    # asset_growth is also low-is-good: the smallest growth ranks best
+    growth = factor_percentile(m, "asset_growth")
+    np.testing.assert_allclose(growth[0, :5], [1.0, 0.75, 0.5, 0.25, 0.0])
+    assert np.isnan(growth[0, 5])
+    # below the 5-name floor a row is all NaN
+    assert np.isnan(factor_percentile(np.array([[1.0, 2.0, 3.0, 4.0]]), "gp_a")).all()
 
 
 def test_composite_needs_two_factors_and_reranks():
@@ -77,3 +84,9 @@ def test_top_picks_25_or_fewer():
     assert top_picks(few, top=2).tolist() == [[False, True, False, False, True]]
     ties = np.array([[1.0, 1.0, 1.0, 0.0]])
     assert top_picks(ties, top=2).tolist() == [[True, True, False, False]]
+
+
+def test_top_picks_rejects_negative_top():
+    with pytest.raises(ValueError, match="non-negative"):
+        top_picks(np.array([[1.0, 2.0]]), top=-1)
+    assert not top_picks(np.array([[1.0, 2.0]]), top=0).any()

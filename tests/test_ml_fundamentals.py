@@ -200,6 +200,31 @@ def test_factor_matrix_switches_all_at_once_and_holds_previous():
     assert np.isnan(roa[0, 0]) and list(roa[1:, 0]) == [0.05, 0.05, 0.09, 0.09]
 
 
+def test_late_filed_older_year_never_overrides_a_newer_one():
+    dates = np.array(["2021-02-10", "2021-02-11", "2021-02-12", "2021-02-15", "2021-02-16"])
+    new = _year("2020-12-31", "2021-02-01", assets=100.0, net_income=9.0)
+    old = _year("2019-12-31", "2021-02-11", assets=100.0, net_income=5.0)  # filed late
+    roa = factor_matrix({"AAA": [old, new]}, ("AAA",), dates, "roa")[:, 0]
+    assert np.isnan(roa[0]) and list(roa[1:]) == [0.09, 0.09, 0.09, 0.09]
+
+
+def test_newer_year_with_nan_value_replaces_the_older_finite_value():
+    dates = np.array(["2021-02-10", "2021-02-11", "2021-02-12", "2021-02-15", "2021-02-16"])
+    old = _year("2019-12-31", "2020-02-10", assets=100.0, net_income=5.0)
+    new = _year("2020-12-31", "2021-02-11", assets=100.0)  # net_income missing -> roa NaN
+    roa = factor_matrix({"AAA": [old, new]}, ("AAA",), dates, "roa")[:, 0]
+    assert list(roa[1:3]) == [0.05, 0.05]
+    assert np.isnan(roa[3:]).all()
+
+
+def test_stale_newer_year_does_not_fall_back_to_the_older_one():
+    dates = np.array(["2021-02-10", "2021-02-11", "2022-08-01", "2022-08-02"])
+    old = _year("2019-12-31", "2020-02-10", assets=100.0, net_income=5.0)
+    new = _year("2020-12-31", "2021-02-01", assets=100.0, net_income=9.0)
+    roa = factor_matrix({"AAA": [old, new]}, ("AAA",), dates, "roa")[:, 0]
+    assert roa[1] == 0.09 and np.isnan(roa[2:]).all()  # 2022-08-01 is 578 days past the end
+
+
 def test_stale_values_drop_out():
     dates = np.array(["2021-02-02", "2021-06-30", "2022-06-30", "2022-07-01", "2022-07-02"])
     year = _year("2020-12-31", "2021-02-01", assets=100.0, net_income=10.0)
