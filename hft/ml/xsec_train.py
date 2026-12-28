@@ -56,7 +56,7 @@ from torch import nn
 
 from ..ideas.harness import Bars
 from .evaluate import deflated_sharpe
-from .features import DailyFrame
+from .features import DAILY_FEATURES, DailyFrame
 from .hold21 import cohort_series, fold_rows, hold21_matrices, holding_series
 from .meta_label import _frame_rows
 from .wave2 import FoldResult, variant_id, wave2_summarize, write_json_atomic, write_variant
@@ -74,7 +74,7 @@ VOLUME_WINDOW = 20
 CHANNELS = ("return", "volume", "range", "gap", "body")
 CHANNEL_SCALE = (1e2, 1.0, 1e2, 1e2, 1e2)  # fixed before any run; see the module docstring
 L2_UNIT = 1e4  # the L2 twin regresses the net return in basis points
-FEATURES = 21
+FEATURES = len(DAILY_FEATURES)  # the daily frame's column count, never hard-coded
 SYMBOLS_FILE = Path("configs/sp500-2026-12-26.txt")
 Objective = Literal["listmle", "l2"]
 

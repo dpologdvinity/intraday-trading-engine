@@ -117,3 +117,12 @@ ledger rows, project-history entries. Nothing is frozen or deployed by this spec
 
 $0 (local CPU, Kaggle quota, the owner's Colab Pro). Risk: more negative results, each
 raising the deflated-Sharpe bar slightly for what follows; accepted by the owner.
+
+## Correction recorded after the first GPU run (2026-12-27)
+
+Sections A, B and D say "the 21 daily features of `hft.ml.features`". `DAILY_FEATURES` has 23
+columns (the five weekday one-hots were miscounted). Methods A and B read the width from the
+frame and were unaffected; the cross-sectional net hard-coded 21 and every Kaggle and Colab
+variant failed before training (`could not broadcast (N,23) into (N,21)`). The width now
+follows `DAILY_FEATURES`; no parameter, loss, grid or trial count changed, and no result was
+produced by the failed runs.
