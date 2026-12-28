@@ -442,3 +442,22 @@ before training on a 21-vs-23 feature mismatch. **Result.** 12 of 12 fail at 340
 +110 to +155 bp/trade, excess over gross holding -4.7 to -49.5 bp, every CI includes zero, DSR 0.04
 to 0.10, PBO 0.92; seeds agree and ListMLE has lower net and excess than L2 in all six pairs. **Decision.** All
 four wave-2 methods are closed under these costs; nothing frozen; holdout and test unread.
+
+## 2026-12-28: auction execution as a cost lever (closed before a paper test)
+
+**Idea.** Costs bind every near miss, so execute at the opening/closing auctions (no spread) and
+re-score the ledger's best rows under auction costs, with a 20-session paper test of
+market-on-open/market-on-close fills. **Method.** Recon before pre-registering: Alpaca order
+documentation, the October overnight run's journals, the existing overnight auction evaluation, and
+a cost-sensitivity re-run of the two best ledger rows (`momentum 126/21 top5/top10 hold 21`) with the
+half-spread set to zero (two extra evaluations, not ledgered as rows; the 1 bp slippage term and the
+half-cent floor stayed). **Result.** (1) Overnight drift at auction prices was already tested and
+fails (docs/overnight-auction-results.md: +1.43 bp/night, 95% CI -2.14 to +4.89). (2) Alpaca's
+`opg`/`cls` orders are whole-share only with a "contact sales" footnote; the three on-close orders
+placed in October 2026 never filled on paper, and every October fill was a continuous-session `day`
+order (fills landed -34 to +33 bp from the daily bar prints). (3) Zero half-spread moves momentum
+126/21 top5 from DSR 0.612 to 0.622 (net +326.4 to +329.2 bp/trade) and top10 from 0.582 to 0.596:
+the median universe half-spread is 1.5 bp against a 21-session hold, so costs are not what caps the
+deflated Sharpe. **Decision.** Lever closed on evidence; no spec, no paper test, no third paper
+account. Next lever: new information (post-earnings-announcement drift from SEC EDGAR filings),
+recon in progress.
