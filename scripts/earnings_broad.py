@@ -59,6 +59,7 @@ from hft.ml.earnings_broad import (
     control_picks,
     evaluate_variant,
     load_sessions,
+    resolve_sessions,
     rule_a_picks,
     rule_b_picks,
     tercile_report,
@@ -357,26 +358,6 @@ def audit(args: argparse.Namespace, client=None) -> int:
 
 
 # reproduce -------------------------------------------------------------------------------
-
-
-def resolve_sessions(calendar_root: Path, root: Path, bars):
-    """Sessions from `calendar_root` (the spec's `data/ml/calendar.json`).
-
-    When `root` has its own calendar.json, the two must agree on every date of `bars`
-    (dates, opens and closes); otherwise ValueError names the first difference.
-    """
-    sessions = load_sessions(calendar_root, bars)
-    if (root / "calendar.json").exists() and root.resolve() != calendar_root.resolve():
-        other = load_sessions(root, bars)
-        for field in sessions._fields:
-            a, b = getattr(sessions, field), getattr(other, field)
-            if not np.array_equal(a, b):
-                first = int(np.flatnonzero(a != b)[0])
-                raise ValueError(
-                    f"calendar mismatch between {calendar_root} and {root} in {field} at "
-                    f"{sessions.dates[first]}: {a[first]} != {b[first]}"
-                )
-    return sessions
 
 
 def _variant_name(rule: str, level: float, hold: int) -> str:

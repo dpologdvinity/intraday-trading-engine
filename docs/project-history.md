@@ -477,3 +477,21 @@ every interval includes zero, PBO 0.45. Controls: no-surprise entry +1.3 bp, the
 -11.9 bp. **Decision.** The earnings-drift lever is closed for long-only daily execution under
 these costs; the miss side stays out of scope. Holdout and test years unread, nothing frozen
 or deployed. Results: `docs/earnings-drift-broad-results.md`.
+
+## 2026-12-28: fundamentals factors on the broad universe
+
+**Idea.** Reported fundamentals were the one information source on disk that no ledger row had
+used. Test gross profitability, return on assets, accruals and asset growth, alone and mixed with
+126/21 momentum, on all 493 current S&P 500 names. **Method.** Pre-registered in
+`docs/specs/2026-12-28-fundamentals-factors-preregistration.md` before any factor met a price:
+annual 10-K facts from the companyfacts cache, top 25 by rank, hold 63 sessions, 10 variants plus
+two controls, development years 2016-2022 only. A dated amendment before any run moved alias
+resolution to per filing. **Result.** Two variants pass the ledger rule: accruals solo (+363.6 bp
+excess per trade, interval +144.3 to +664.2, Sharpe 1.37, DSR 0.73, the highest in the ledger) and
+accruals plus momentum (+313.5, DSR 0.63). The other eight fail with negative interval lows.
+Neither passer reaches the 0.9 gate and PBO is 0.58. The momentum-only control earns +306.6 bp, so
+most of accruals plus momentum is momentum. **Decision.** Pass below the gate: recorded, the
+daily-bar fundamentals lever is closed, nothing frozen or deployed, holdout and test years unread.
+Survivorship of 2026 constituents may flatter quality factors. A forward-evidence probation
+sleeve for low accruals would be a separate owner decision. Results:
+`docs/fundamentals-factors-results.md`.

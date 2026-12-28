@@ -1,5 +1,6 @@
 """Earnings-drift event pipeline: day 0/day 1 timing, rules A and B, controls, folds."""
 
+import json
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -15,6 +16,7 @@ from hft.ml.earnings_broad import (
     control_picks,
     day0_index,
     evaluate_variant,
+    resolve_sessions,
     rule_a_picks,
     rule_b_picks,
     tercile_report,
@@ -234,3 +236,26 @@ def test_evaluate_variant_refuses_bars_past_development():
     bars = _bars(s)
     with pytest.raises(ValueError, match="development bars only"):
         evaluate_variant(bars, np.full(len(SYMBOLS), 2.0), np.zeros(bars.opens.shape, bool), hold=5)
+
+
+def _write_calendar(root, sessions, close_shift=0):
+    root.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"session_id": str(d), "open_ns": int(o), "close_ns": int(c) + close_shift}
+        for d, o, c in zip(sessions.dates, sessions.open_ns, sessions.close_ns, strict=True)
+    ]
+    (root / "calendar.json").write_text(json.dumps(rows))
+
+
+def test_resolve_sessions_accepts_identical_calendars_and_rejects_a_mismatch(tmp_path):
+    sessions = _sessions(30)
+    bars = _bars(sessions)
+    _write_calendar(tmp_path / "ml", sessions)
+    _write_calendar(tmp_path / "broad", sessions)
+    resolved = resolve_sessions(tmp_path / "ml", tmp_path / "broad", bars)
+    assert list(resolved.dates) == list(sessions.dates)
+    _write_calendar(tmp_path / "broad", sessions, close_shift=1)
+    with pytest.raises(ValueError, match="calendar mismatch"):
+        resolve_sessions(tmp_path / "ml", tmp_path / "broad", bars)
+    (tmp_path / "broad" / "calendar.json").unlink()  # no second calendar: nothing to compare
+    resolve_sessions(tmp_path / "ml", tmp_path / "broad", bars)
