@@ -88,6 +88,12 @@ def _parser():
         "takes the account's state lock; reads only the broker's trading calendar and clock "
         "and the latest quotes; give it its own --name",
     )
+    trade.add_argument(
+        "--check-assets",
+        action="store_true",
+        help="portfolio runs only: check (read-only) that every symbol of the config is an "
+        "active, tradable, fractionable stock, list every offender and exit non-zero if any",
+    )
     trade.add_argument("--name", help="run name (state and journals are kept per run)")
     trade.add_argument("--daily-loss", type=float, default=0.02)
     trade.add_argument("--max-drawdown", type=float, default=0.05)

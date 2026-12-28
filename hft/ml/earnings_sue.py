@@ -158,15 +158,40 @@ def _sha256(path: Path) -> str:
 
 
 def download_companyfacts(
-    symbols: Sequence[str], root, client: EdgarClient, *, since: date = SINCE
+    symbols: Sequence[str],
+    root,
+    client: EdgarClient,
+    *,
+    since: date = SINCE,
+    refetch: Sequence[str] = (),
+    locked: bool = False,
+    failed: list[str] | None = None,
+    lock_timeout: float = 600.0,
 ) -> Path:
     """Cache each symbol's companyfacts as `root/companyfacts/CIK##########.json.gz`.
 
     Existing files are kept. Tickers without a CIK, or whose document EDGAR refuses, are
     listed under `skipped` in `companyfacts.manifest.json` beside the folder. The manifest
-    is MERGED with an existing one (earlier checksums are kept, a symbol fetched now leaves
-    `skipped`), so a partial call never drops entries. The sha256 is verified on read.
+    is MERGED with an existing one (earlier checksums and unknown keys such as the weekly
+    `refresh_cursor` are kept, a symbol fetched now leaves `skipped`), so a partial call
+    never drops entries. Symbols in `refetch` are downloaded again even when cached (a new
+    10-K was filed); a failed refetch keeps the old file, and a refetch name that fails or
+    has no CIK is appended to `failed` when a list is given (cached or not). The sha256 is verified on read.
+
+    Writers are serialised by `root/.refresh.lock` (`hft.ml.download.refresh_lock`); a
+    caller already holding it (the runner's weekly refresh) passes `locked=True`, since a
+    second `flock` from the same process on a new descriptor would deadlock. Raises
+    `TimeoutError` when the lock is not free within `lock_timeout` seconds.
     """
+    if not locked:
+        from hft.ml.download import refresh_lock
+
+        with refresh_lock(Path(root), lock_timeout) as acquired:
+            if not acquired:
+                raise TimeoutError(f"{root}/.refresh.lock is held by another writer")
+            return download_companyfacts(
+                symbols, root, client, since=since, refetch=refetch, locked=True, failed=failed
+            )
     base = Path(root)
     folder = base / FOLDER
     folder.mkdir(parents=True, exist_ok=True)
@@ -178,21 +203,29 @@ def download_companyfacts(
         cik = lookup_cik(ciks, symbol)
         if cik is None:
             skipped.append(symbol)
+            if symbol in refetch and failed is not None:
+                failed.append(symbol)  # a due name left without a document
             continue
         path = folder / f"CIK{cik:010d}.json.gz"
-        if not path.exists():
+        if not path.exists() or symbol in refetch:
             try:
                 payload = client.get(COMPANYFACTS_URL.format(cik=cik))
             except EdgarError:
-                skipped.append(symbol)
-                continue
-            temporary = path.with_suffix(".gz.tmp")
-            temporary.write_bytes(gzip.compress(json.dumps(payload).encode()))
-            temporary.replace(path)
+                if failed is not None and symbol in refetch:
+                    failed.append(symbol)  # retried later: the caller keeps its cursor
+                if not path.exists():
+                    skipped.append(symbol)
+                    continue
+                payload = None  # a failed refetch keeps the cached document
+            if payload is not None:
+                temporary = path.with_suffix(".gz.tmp")
+                temporary.write_bytes(gzip.compress(json.dumps(payload).encode()))
+                temporary.replace(path)
         files[path.name] = _sha256(path)
         fetched.add(symbol)
     merged_skipped = sorted((set(previous.get("skipped", ())) - fetched) | set(skipped))
     manifest = {
+        **previous,
         "downloaded_at": datetime.now(UTC).isoformat(),
         "source": "https://data.sec.gov/api/xbrl/companyfacts/CIK##########.json",
         "since": since.isoformat(),

@@ -33,7 +33,7 @@ DEFAULT_WINDOW = 60
 
 # Traded sleeve kinds that hold names for days or weeks. Intraday sleeves (none exist in the
 # portfolio runner yet) would be the only ones under the account's 5% peak-drawdown latch.
-MULTIDAY_KINDS = frozenset({"momentum", "fallback"})
+MULTIDAY_KINDS = frozenset({"momentum", "fallback", "accruals"})
 
 
 class MultiDayGuard:

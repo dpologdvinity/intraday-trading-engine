@@ -118,6 +118,7 @@ def make(
     calls=None,
     prices=None,
     refresh_error=None,
+    fundamentals=None,
 ):
     """A broker and runner on the fake exchange; `calls` records refreshes and bar loads.
 
@@ -177,6 +178,7 @@ def make(
         load_bars=load,
         shadow_only=shadow_only,
         trials=1,
+        fundamentals=fundamentals,
     )
     return broker, runner, calls
 
@@ -1004,3 +1006,346 @@ def test_a_stray_jsonl_file_does_not_decide_the_run_kind(tmp_path):
     backup = EventLog(logs / "momentum" / "AAPL-backup.jsonl", clock=lambda: 1)
     backup.write("start", event_ns=1, metadata={"shadow_only": True})
     check_run_kind(tmp_path / "none", logs, shadow_only=False)  # not a journal: ignored
+
+
+# Accruals sleeve wiring (docs/specs/2026-12-28-accruals-sleeve-design.md) -------------
+
+# The second sleeve keeps its name `momentum` (so `write_series` and the drawdown key fit)
+# but becomes an accruals sleeve.
+ACCRUALS = CONFIG.replace('kind = "momentum"', 'kind = "accruals"')
+
+
+def test_accruals_kind_registered_everywhere():
+    from hft.trading.multiday_guard import MULTIDAY_KINDS
+    from hft.trading.portfolio_config import KIND_PARAMS, KINDS, TRADED_KINDS, SleeveConfig
+
+    assert "accruals" in KINDS and "accruals" in TRADED_KINDS and "accruals" in MULTIDAY_KINDS
+    assert KIND_PARAMS["accruals"] == {"top": 25}
+    sleeve = SleeveConfig("accruals", "accruals", {"fraction": 0.4}, None)
+    assert sleeve.traded and sleeve.slots == 25
+
+
+def test_accruals_needs_its_multiday_limit(tmp_path):
+    path = tmp_path / "p.toml"
+    path.write_text(ACCRUALS.replace("momentum = 0.08\n", ""))
+    with pytest.raises(ValueError, match="multiday_drawdown needs a limit"):
+        load_config(path, root=tmp_path)
+
+
+def test_unknown_kind_raises(tmp_path):
+    clock = Clock(PRE_OPEN)
+    broker, runner, _ = make(tmp_path, clock, Exchange(clock, quotes))
+    try:
+        bogus = SimpleNamespace(name="odd", kind="series", params={}, validation_series=None)
+        with pytest.raises(ValueError, match="no live trader"):
+            runner._make_sleeve(bogus)
+    finally:
+        broker.close()
+
+
+def test_accruals_sleeve_built_from_cache_and_validation_edge(tmp_path, monkeypatch):
+    from hft.portfolio.sleeves.accruals import EDGE_BPS, AccrualsSleeve
+    from hft.trading import portfolio_runner
+
+    seen = {}
+
+    def from_cache(root, symbols, ciks):
+        seen.update(root=root, symbols=tuple(symbols), ciks=ciks)
+        return portfolio_runner.FactorSource({})
+
+    monkeypatch.setattr(portfolio_runner.FactorSource, "from_cache", staticmethod(from_cache))
+    monkeypatch.setattr(portfolio_runner, "filing_ciks", lambda root: {"AAPL": 320193})
+    (tmp_path / "portfolio.toml").write_text(ACCRUALS)
+    write_series(tmp_path, PROBATION_SERIES)
+    clock = Clock(PRE_OPEN)
+    broker, runner, _ = make(tmp_path, clock, Exchange(clock, quotes))
+    broker.close()
+    trader = runner.traders["momentum"]  # the sleeve keeps its configured name
+    assert isinstance(trader, AccrualsSleeve) and trader.top == 2
+    assert seen == {
+        "root": portfolio_runner.EARNINGS_ROOT,
+        "symbols": SYMBOLS,
+        "ciks": {"AAPL": 320193},
+    }
+    assert trader.expected_edge_bps == EDGE_BPS  # config.json without edge_bps
+    config = tmp_path / "series" / "momentum" / "config.json"
+    config.write_text(json.dumps({"variant": "accruals", "edge_bps": 99.5}))
+    assert portfolio_runner.validation_edge_bps(config.parent) == 99.5
+    assert portfolio_runner.validation_edge_bps(None) == EDGE_BPS
+
+
+def test_filing_ciks_most_frequent_and_missing_cache(tmp_path, monkeypatch):
+    import pyarrow as pa
+
+    from hft.ml import earnings
+    from hft.trading.portfolio_runner import filing_ciks
+
+    with pytest.raises(FileNotFoundError, match="edgar-8k-broad.parquet is missing"):
+        filing_ciks(tmp_path)
+    (tmp_path / "edgar-8k-broad.parquet").write_bytes(b"")
+    table = pa.table({"symbol": ["A", "A", "A", "B", "B"], "cik": [1, 2, 2, 7, 5]})
+    monkeypatch.setattr(earnings, "read_filings", lambda root, name: table)
+    assert filing_ciks(tmp_path) == {"A": 2, "B": 5}  # ties go to the smallest CIK
+
+
+def test_symbols_file_books_and_identity(tmp_path):
+    from hft.ml.universe import UNIVERSE
+    from hft.trading.command import ROOT, run_identity
+
+    universe = {s.ticker for s in UNIVERSE}
+    sp500 = (ROOT / "configs" / "sp500-2026-12-26.txt").read_text()
+    names = [line for line in sp500.splitlines() if line and not line.startswith("#")]
+    assert len(names) == 493
+    (tmp_path / "names.txt").write_text(sp500)
+    text = ACCRUALS.replace('symbols = ["AAPL", "AMD", "BAC"]', 'symbols_file = "names.txt"')
+    path = tmp_path / "p.toml"
+    path.write_text(text)
+    config = load_config(path, root=tmp_path)
+    budgets = book_budgets(config)
+    accruals = {s for k, s in budgets if k == "momentum"}  # the accruals sleeve's name
+    fallback = {s for k, s in budgets if k == "fallback"}
+    assert len(accruals) == 493 and fallback == {s for s in names if s in universe}
+    strategy = parse_strategy(f"portfolio:{path}")
+    base = {
+        "daily_loss": 0.02,
+        "max_drawdown": 0.05,
+        "max_spread_bps": 10.0,
+        "engine": "python",
+        "engine_version": "1",
+        "feed": "iex",
+    }
+    before = run_identity(budgets, strategy, **base)
+    (tmp_path / "names.txt").write_text(sp500 + "ZZZZ\n")  # the toml bytes are unchanged
+    after = load_config(path, root=tmp_path)
+    assert run_identity(book_budgets(after), strategy, **base) != before
+    for clash in ('symbols = ["AAPL"]', 'universe = "ml"'):
+        path.write_text(clash + "\n" + text)
+        with pytest.raises(ValueError, match="one of"):
+            load_config(path, root=tmp_path)
+
+
+def test_data_root_and_default_spread_flow_to_runner(tmp_path):
+    text = CONFIG.replace(
+        "k = 2.0", 'k = 2.0\ndata_root = "broad"\nhalf_spread_default_bps = 5.0'
+    ).replace('["AAPL", "AMD", "BAC"]', '["AAPL", "AMD", "BAC", "ZZZZ"]')
+    path = tmp_path / "p.toml"
+    path.write_text(text)
+    config = load_config(path, root=tmp_path)
+    assert config.data_root == tmp_path / "broad" and config.half_spread_default_bps == 5.0
+    assert config.sleeve_symbols(config.fallback) == SYMBOLS  # ZZZZ is not an ML name
+    budgets = book_budgets(config)
+    broker = ShadowBroker(
+        Exchange(Clock(PRE_OPEN), quotes),
+        budgets,
+        Costs(0, 0),
+        run_dir=tmp_path / "state",
+        identity="run",
+        clock=Clock(PRE_OPEN),
+    )
+    try:
+        runner = PortfolioRunner(
+            OvernightConfig(
+                "test",
+                config.symbols,
+                budgets,
+                parse_strategy(f"portfolio:{path}"),
+                log_dir=tmp_path / "logs",
+                run_dir=tmp_path / "state",
+            ),
+            broker,
+            [DAY1],
+            portfolio=config,
+            data_root=config.data_root,
+            log_dir=tmp_path / "logs",
+            shadow_only=True,
+            trials=1,
+        )
+    finally:
+        broker.close()
+    assert runner.data_root == tmp_path / "broad"
+    assert runner.half_spreads["ZZZZ"] == 5.0
+    assert set(runner.traders["fallback"].half_spreads) == set(SYMBOLS)
+    # Without the default a non-universe name has no half-spread, as before.
+    path.write_text(text.replace("half_spread_default_bps = 5.0", ""))
+    assert load_config(path, root=tmp_path).half_spread_default_bps is None
+    path.write_text(text.replace("5.0", "-1.0"))
+    with pytest.raises(ValueError, match="half_spread_default_bps"):
+        load_config(path, root=tmp_path)
+
+
+def test_real_run_config_unchanged():
+    from hft.trading.command import ROOT
+
+    paper = load_config(ROOT / "configs" / "portfolio-paper.toml")
+    assert [(s.name, s.kind, s.fraction) for s in paper.sleeves] == [
+        ("fallback", "fallback", 1.0),
+        ("momentum", "momentum", 0.4),
+    ]
+    assert paper.total_budget == Decimal(5000)
+    assert paper.data_root == ROOT / "data" / "ml" and paper.half_spread_default_bps is None
+    budgets = book_budgets(paper)
+    assert {s for k, s in budgets if k == "fallback"} == set(paper.symbols)
+    assert {s for k, s in budgets if k == "momentum"} == set(paper.symbols)
+    assert len(budgets) == 2 * len(paper.symbols) == 136
+
+
+def test_accruals_config_file_parses():
+    from hft.trading.command import ROOT
+
+    config = load_config(ROOT / "configs" / "portfolio-accruals.toml")
+    assert config.data_root == ROOT / "data" / "ml-broad"
+    assert config.half_spread_default_bps == 5.0 and len(config.symbols) == 493
+    accruals = next(s for s in config.sleeves if s.kind == "accruals")
+    assert accruals.params["top"] == 25 and accruals.fraction == 0.4
+    assert accruals.validation_series == ROOT / "artifacts/portfolio/accruals-oos"
+    assert config.multiday_drawdown == {"accruals": 0.10, "fallback": 0.10}
+    assert config.allocate_weekday == 0 and accruals.shadow_when_unfunded
+
+
+@pytest.mark.parametrize("value", [float("nan"), -5.0, 0, "lots", True])
+def test_edge_claim_sanity_falls_back(tmp_path, value):
+    from hft.portfolio.sleeves.accruals import EDGE_BPS
+    from hft.trading.portfolio_runner import validation_edge_bps
+
+    text = json.dumps({"edge_bps": value})  # NaN is written as the JSON extension NaN
+    (tmp_path / "config.json").write_text(text)
+    assert validation_edge_bps(tmp_path) == EDGE_BPS
+
+
+# Weekly fundamentals refresh (Task 4) ------------------------------------------------
+
+
+def _accruals_runner(tmp_path, monkeypatch, fundamentals):
+    """A runner with an accruals sleeve on an empty factor source and a fake refresh."""
+    from hft.trading import portfolio_runner
+
+    sources = []
+
+    def from_cache(root, symbols, ciks):
+        sources.append(root)
+        return portfolio_runner.FactorSource({})
+
+    monkeypatch.setattr(portfolio_runner.FactorSource, "from_cache", staticmethod(from_cache))
+    monkeypatch.setattr(portfolio_runner, "filing_ciks", lambda root: {"AAPL": 320193})
+    monkeypatch.setattr(portfolio_runner, "EARNINGS_ROOT", tmp_path / "earnings")
+    (tmp_path / "portfolio.toml").write_text(ACCRUALS)
+    write_series(tmp_path, PROBATION_SERIES)
+    clock = Clock(PRE_OPEN)
+    broker, runner, calls = make(
+        tmp_path, clock, Exchange(clock, quotes), fundamentals=fundamentals
+    )
+    return clock, broker, runner, calls, sources
+
+
+def _fundamentals_rows(tmp_path):
+    path = tmp_path / "logs" / "fundamentals.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_step_due_once_per_iso_week(tmp_path, monkeypatch):
+    from hft.portfolio.fundamentals_refresh import RefreshReport
+
+    seen = []
+
+    def fundamentals(root, symbols, ciks, *, since, stop):
+        seen.append((root, tuple(symbols), ciks, since))
+        return RefreshReport(1, ["AAPL"], [], "2025-01-06")
+
+    _, broker, runner, calls, sources = _accruals_runner(tmp_path, monkeypatch, fundamentals)
+    run(broker, runner, DAY2.close_ns + 60 * NS)  # DAY1 and DAY2 share ISO week 2025-W02
+    assert seen == [(tmp_path / "earnings", SYMBOLS, {"AAPL": 320193}, None)]
+    (row,) = _fundamentals_rows(tmp_path)
+    assert row["event"] == "fundamentals_refresh" and row["session"] == DAY1.session_id
+    assert row["refreshed"] == ["AAPL"] and row["cursor"] == "2025-01-06" and "error" not in row
+    assert len(sources) == 2  # built once, rebuilt once after the refresh
+    assert runner.state["fundamentals"]["week"] == "2025-W02"
+    assert calls["refresh"]  # the bars refresh still ran first
+
+
+def test_refresh_failure_sets_retry_and_keeps_running(tmp_path, monkeypatch):
+    from hft.portfolio.fundamentals_refresh import RefreshReport
+
+    attempts, decided = [], []
+
+    def fundamentals(root, symbols, ciks, *, since, stop):
+        attempts.append(since)
+        if len(attempts) == 1:
+            raise TimeoutError("lock busy")
+        # DAY2's retry: the trade step already decided on the failure day.
+        decided.append(runner.state["decisions"].get("momentum", {}).get("session"))
+        return RefreshReport(1, [], [], "2025-01-07")
+
+    _, broker, runner, _calls, sources = _accruals_runner(tmp_path, monkeypatch, fundamentals)
+    run(broker, runner, DAY2.close_ns + 60 * NS)
+    first, second = _fundamentals_rows(tmp_path)
+    assert first["session"] == DAY1.session_id and first["error"] == "TimeoutError: lock busy"
+    assert second["session"] == DAY2.session_id and "error" not in second
+    assert len(attempts) == 2 and len(sources) == 2  # the failed run kept the first source
+    assert decided == [DAY1.session_id]  # the trade step ran on the failure day
+
+
+def test_missing_user_agent_names_the_variable(monkeypatch, tmp_path):
+    from hft.ml.earnings import EdgarError
+    from hft.trading import portfolio_runner
+
+    monkeypatch.delenv("SEC_EDGAR_USER_AGENT", raising=False)
+    with pytest.raises(EdgarError, match="SEC_EDGAR_USER_AGENT"):
+        portfolio_runner._edgar_refresh(tmp_path, ["AAPL"], {"AAPL": 1}, since=None)
+
+
+def test_no_accruals_sleeve_no_refresh(tmp_path):
+    def fundamentals(*args, **kwargs):
+        raise AssertionError("no accruals sleeve: never called")
+
+    clock = Clock(PRE_OPEN)
+    broker, runner, _ = make(tmp_path, clock, Exchange(clock, quotes), fundamentals=fundamentals)
+    run(broker, runner, DAY1.close_ns + 60 * NS)
+    assert _fundamentals_rows(tmp_path) == [] and "fundamentals" not in runner.state
+
+
+def test_shutdown_stops_a_running_refresh(tmp_path, monkeypatch):
+    import threading
+
+    started, stops = threading.Event(), []
+
+    def fundamentals(root, symbols, ciks, *, since, stop):
+        started.set()
+        stop.wait(5)
+        stops.append(stop.is_set())
+        raise RuntimeError("stopped")
+
+    _, broker, runner, _calls, _sources = _accruals_runner(tmp_path, monkeypatch, fundamentals)
+    run(broker, runner, DAY1.open_ns)  # pre-open only: the worker is still running at exit
+    assert started.is_set() and runner.refresher is not None
+    assert runner.refresher.thread.daemon
+    runner.refresher.join(5)
+    assert stops == [True]
+
+
+def test_a_partial_refresh_still_loads_bars_and_keeps_retrying(tmp_path):
+    from hft.portfolio.live_bars import PartialRefreshError
+
+    clock = Clock(PRE_OPEN)
+    error = PartialRefreshError("daily refresh failed for 1 symbols: ['BAC']", ["BAC"], 4)
+    broker, runner, calls = make(tmp_path, clock, Exchange(clock, quotes), refresh_error=error)
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    assert len(calls["bars"]) == 1 and runner.bars is not None  # loaded once, not per retry
+    assert runner.bars_session == DAY1.session_id
+    assert len(calls["refresh"]) >= 3  # retried on the 10-minute cadence
+    assert runner.state.get("refreshed") != DAY1.session_id
+    assert not any(r["event"] == "refresh_partial" for r in rows(tmp_path, "momentum", "AAPL"))
+    path = tmp_path / "logs" / "refresh.jsonl"
+    partial = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(partial) == len(calls["refresh"])  # one row per retry, not per book
+    assert partial[0]["session"] == DAY1.session_id and partial[0]["failed"] == ["BAC"]
+    assert partial[0]["succeeded"] == 4 and partial[0]["retry_at"] > partial[0]["event_ns"]
+
+
+def test_a_total_history_failure_leaves_no_bars(tmp_path):
+    from hft.history import HistoryError
+
+    clock = Clock(PRE_OPEN)
+    error = HistoryError("daily refresh failed for 5 symbols")
+    broker, runner, calls = make(tmp_path, clock, Exchange(clock, quotes), refresh_error=error)
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    assert len(calls["refresh"]) >= 3 and calls["bars"] == [] and runner.bars is None

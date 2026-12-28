@@ -22,7 +22,13 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from ..account import Account, decimal
-from ..broker import AlpacaBroker, BrokerIntegrityError, BrokerOrder, cash_tolerance
+from ..broker import (
+    AlpacaBroker,
+    BrokerHTTPError,
+    BrokerIntegrityError,
+    BrokerOrder,
+    cash_tolerance,
+)
 from ..risk import RiskDecision
 from ..state import AccountStateStore
 
@@ -32,6 +38,60 @@ MAX_SPLIT_TERM = 100
 DEFAULT_SLEEVE = "default"
 # Sleeve names become directory names and state-key prefixes, so keep them plain.
 SLEEVE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+# One request lists every active US stock; names missing from it are looked up one by one.
+ASSET_LIST = "/v2/assets?status=active&asset_class=us_equity"
+
+
+def _asset_problem(asset) -> str | None:
+    """Why an Alpaca asset record cannot be traded here, or None when it can."""
+    if not isinstance(asset, dict):
+        return "no asset record"
+    if asset.get("status", "active") != "active":
+        return "inactive"
+    if not asset.get("tradable"):
+        return "not tradable"
+    if not asset.get("fractionable"):
+        return "not fractionable"
+    if asset.get("class", asset.get("asset_class")) != "us_equity":
+        return "not a US stock"
+    return None
+
+
+def asset_problems(client, symbols) -> dict[str, str]:
+    """`{symbol: reason}` for every symbol that is not an active, tradable, fractionable
+    US stock (empty when all are). Read-only: one bulk `GET /v2/assets` call, then a
+    per-symbol GET only for names the bulk list lacks (so a stale or partial list cannot
+    hide a valid name); a 404 there is an offender, other errors propagate."""
+    listed = client.request("GET", ASSET_LIST)
+    index = {}
+    for asset in listed if isinstance(listed, list) else ():
+        if isinstance(asset, dict) and isinstance(asset.get("symbol"), str):
+            index[asset["symbol"]] = asset
+    problems = {}
+    for symbol in sorted(set(symbols)):
+        asset = index.get(symbol)
+        if asset is None:
+            try:
+                asset = client.request("GET", f"/v2/assets/{symbol}")
+            except BrokerHTTPError as error:
+                if error.status != 404:
+                    raise
+                asset = None
+        problem = _asset_problem(asset)
+        if problem is not None:
+            problems[symbol] = problem
+    return problems
+
+
+def check_assets(client, symbols) -> None:
+    """Raise one `ValueError` naming EVERY symbol that cannot be traded (`asset_problems`)."""
+    problems = asset_problems(client, symbols)
+    if problems:
+        listed = ", ".join(f"{s} ({why})" for s, why in problems.items())
+        raise ValueError(
+            f"{len(problems)} symbol(s) must be active, tradable, fractionable stocks: {listed}"
+        )
+
 
 BookKey = tuple[str, str]  # (sleeve, symbol)
 
@@ -130,15 +190,7 @@ class PortfolioBroker:
         self.store.__enter__()
         try:
             AlpacaBroker._active_account(self.account_snapshot)
-            for symbol in sorted({symbol for _, symbol in self.budgets}):
-                asset = client.request("GET", f"/v2/assets/{symbol}")
-                if (
-                    asset.get("status", "active") != "active"
-                    or not asset.get("tradable")
-                    or not asset.get("fractionable")
-                    or asset.get("class", asset.get("asset_class")) != "us_equity"
-                ):
-                    raise ValueError(f"{symbol} must be an active, tradable, fractionable stock")
+            check_assets(client, {symbol for _, symbol in self.budgets})
             state = self.store.load()
             self.books = {}
             # Run-level state owned by the runner (e.g. the account guard), saved with books.

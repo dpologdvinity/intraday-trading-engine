@@ -89,3 +89,13 @@ made: the guard bounds loss, and forward paper sessions will report how often it
 Seven development years hold few deep episodes (mostly 2018 and 2020), and the three
 curves overlap in time, so the 8% and 10% limits rest on roughly one body of evidence.
 The limits may be revised only by a new pre-registration after paper sessions exist.
+
+## Amendment (2026-12-28): accruals sleeve
+
+Added before the `accruals` sleeve kind ran any session. The guard's limit for the
+`accruals` kind is 10% on the rolling 60-session window, the same as the fallback.
+Annual-factor turnover is lower than momentum's (the sleeve rebalances monthly to
+approximate a 63-session hold), so the tighter 8% momentum limit is not needed. The rule
+is unchanged: entries only (exits are never blocked) and the same strict-new-high
+release. No limit above this amendment changes, and the evidence-limits paragraph above
+applies to the new limit as well.

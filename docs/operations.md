@@ -362,6 +362,58 @@ deleted afterwards. **Next step:** after the merge, a detached full-session shad
 the main checkout (`tmp/start-portfolio.sh`, shadow on), checked with `paper_report.py
 --run portfolio` and the dashboard panel before the owner removes `--shadow-only`.
 
+### Accruals sleeve and fundamentals refresh
+
+`configs/portfolio-accruals.toml` adds the `accruals` sleeve kind: it ranks the broad
+universe (493 symbols plus 57 fallback books) on low accruals from the companyfacts cache
+(`hft/portfolio/factors.py`, `hft/portfolio/sleeves/accruals.py`), needs at least 5 ranked
+names and rebalances monthly. Its multi-day guard limit is 10% (see the amendment in the
+[guard pre-registration](specs/2026-12-22-multiday-guard-preregistration.md)). Config keys
+added for it:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `data_root` | `data/ml` | Where daily bars are refreshed and loaded. |
+| `half_spread_default_bps` | none | Half-spread for names outside the ML universe; must be positive. |
+| `symbols_file` | none | One ticker per line; one of `universe`, `symbols` or `symbols_file`. |
+
+An unknown sleeve kind raises at start. A portfolio run is capped at 600 symbols; REST
+requests go in batches of 100 and no websocket is opened. `--check-assets` is a read-only
+check of the config's symbols (complete offender list) before a run:
+
+```bash
+python -m hft trade --paper --strategy portfolio:configs/portfolio-accruals.toml --check-assets
+```
+
+**Weekly fundamentals refresh.** Only runs with an accruals sleeve do it. On the first
+session of each ISO week, after the bars refresh, a worker thread asks EDGAR which names
+filed a 10-K since the cursor (`refresh_cursor` in `data/earnings/companyfacts.manifest.json`)
+and downloads fresh companyfacts for those names. The lock is `data/earnings/.refresh.lock`
+and the journal is `fundamentals.jsonl` in the run's log directory. A failure keeps the
+cursor and the cached documents; they keep serving until the sleeve's 548-day staleness
+rule rejects them. The trading loop never waits on it. A refresh with partial failures
+(a failed submissions check or companyfacts download) still marks the week done; the
+cursor stays where it was, so next week's refresh checks the failed names again. The
+cursor is a UTC date and filings dated on it count as new (inclusive comparison), so a
+10-K filed later that same day is not missed. The worker is a daemon thread that stops
+before its next name on shutdown; it never moves the cursor when stopped.
+
+**Partial bars refresh.** When some symbols fail the morning refresh but others were
+written, the runner still loads the bars (failed symbols keep their last stored values),
+writes one `refresh_partial` row (session, failed, succeeded, retry_at) per retry to
+`refresh.jsonl` in the run's log directory and retries every 10 minutes. A total failure
+leaves the session without bars until a retry succeeds.
+
+**Shadow run.** The pre-check before any real start:
+
+```bash
+SHADOW=1 CONFIG=configs/portfolio-accruals.toml RUN=portfolio-accruals tmp/start-portfolio.sh
+.venv/bin/python scripts/paper_report.py --run portfolio-accruals
+```
+
+Shadow sessions check the plumbing (data, refresh, decisions, journals). They are not paper
+evidence. Real paper orders need a separate owner decision and a new run name.
+
 ## Live activation and operations
 
 The build and tests never submit live orders. The operator must separately

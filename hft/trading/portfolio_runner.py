@@ -94,7 +94,7 @@ Its client is a `ReadOnlyClient`: any non-GET request or other client helper rai
 The account-wide `AccountGuard` is measured on `total_budget + profit` of all books, not on
 the books' idle cash. Its 2% daily loss halt applies to the whole account. Its 5% peak
 drawdown latch is built for runs that flatten daily and is OFF here whenever every traded
-sleeve is multi-day (`MULTIDAY_KINDS`: momentum and fallback), because it would override
+sleeve is multi-day (`MULTIDAY_KINDS`: momentum, fallback, accruals), because it would override
 the per-sleeve guards with a permanent halt; it would stay on if a traded intraday sleeve
 existed. Instead, each traded multi-day sleeve named in the config's `multiday_drawdown`
 gets a `MultiDayGuard` (`hft/trading/multiday_guard.py`, pre-registered in
@@ -112,6 +112,9 @@ is divided by `max(allocator capital, marked held value)` of the previous mark. 
 
 import asyncio
 import json
+import logging
+import math
+import os
 import time
 from datetime import date, datetime, timedelta
 from datetime import time as clock_time
@@ -127,7 +130,18 @@ from ..broker import BrokerIntegrityError
 from ..ideas.signals import Bars
 from ..logs import EventLog
 from ..portfolio.allocator import AllocatorLog, SleeveEvidence, allocate
-from ..portfolio.live_bars import load_live_bars, refresh_daily, with_today_open
+from ..portfolio.factors import FactorSource
+from ..portfolio.fundamentals_refresh import (
+    FundamentalsRefresher,
+    read_cursor,
+    refresh_fundamentals,
+)
+from ..portfolio.live_bars import (
+    PartialRefreshError,
+    load_live_bars,
+    refresh_daily,
+    with_today_open,
+)
 from ..portfolio.sleeve import (
     Horizon,
     SeriesSleeve,
@@ -136,6 +150,7 @@ from ..portfolio.sleeve import (
     edge_gate,
     round_trip_cost_bps,
 )
+from ..portfolio.sleeves.accruals import EDGE_BPS, AccrualsSleeve
 from ..portfolio.sleeves.fallback import FallbackSleeve
 from ..portfolio.sleeves.momentum import MomentumSleeve
 from ..state import AccountStateStore
@@ -156,6 +171,9 @@ from .overnight import (
 from .status import journal_paths
 
 ROOT = Path(__file__).resolve().parents[2]
+LOG = logging.getLogger(__name__)
+EARNINGS_ROOT = ROOT / "data" / "earnings"
+FILINGS = "edgar-8k-broad.parquet"
 IDEA_LEDGER = ROOT / "docs" / "research" / "idea-ledger.md"
 NEW_YORK = ZoneInfo("America/New_York")
 TRIM_BAND = Decimal("0.25")  # on a resizing session, sell down a holding above 125% of target
@@ -228,6 +246,66 @@ def load_validation(folder: Path) -> tuple[np.ndarray, float | None]:
     daily = np.array([series.daily_return(d) for d in series.dates], float)
     pbo = config.get("pbo")
     return daily, None if pbo is None else float(pbo)
+
+
+def _edgar_refresh(earnings_root, symbols, ciks, *, since, stop=None):
+    """`refresh_fundamentals` with a live EDGAR client (User-Agent from the environment).
+
+    A missing `SEC_EDGAR_USER_AGENT` raises `EdgarError` on the worker thread, which the
+    runner journals as a failed refresh; the cached documents keep serving.
+    """
+    from ..ml.earnings import EdgarClient, EdgarError
+
+    agent = os.environ.get("SEC_EDGAR_USER_AGENT", "")
+    if not agent:
+        raise EdgarError("SEC_EDGAR_USER_AGENT is not set (EDGAR needs 'name email@host')")
+    client = EdgarClient(agent)
+    return refresh_fundamentals(earnings_root, symbols, ciks, client, since=since, stop=stop)
+
+
+def filing_ciks(root: Path, file_name: str = FILINGS) -> dict[str, int]:
+    """Most frequent CIK per symbol in the cached EDGAR filings (`hft.ml.earnings`).
+
+    Raises `FileNotFoundError` naming the download step when the cache is missing.
+    """
+    from collections import Counter
+
+    from ..ml.earnings import read_filings
+
+    root = Path(root)
+    if not (root / file_name).is_file():
+        raise FileNotFoundError(
+            f"{root / file_name} is missing: the accruals sleeve maps symbols to CIKs "
+            "through the cached EDGAR filings; download them first"
+        )
+    table = read_filings(root, file_name)
+    counts: dict[str, Counter] = {}
+    for symbol, cik in zip(
+        table.column("symbol").to_pylist(), table.column("cik").to_pylist(), strict=True
+    ):
+        if symbol is not None and cik is not None:
+            counts.setdefault(symbol, Counter())[int(cik)] += 1
+    # Ties go to the smallest CIK, so the choice never depends on row order.
+    return {s: min(c, key=lambda k: (-c[k], k)) for s, c in counts.items()}
+
+
+def validation_edge_bps(folder: Path | None) -> float:
+    """The `edge_bps` a validation series' `config.json` records, else `EDGE_BPS` (also,
+    with a logged warning, when the recorded value is not a positive finite number)."""
+    path = None if folder is None else Path(folder) / "config.json"
+    if path is None or not path.is_file():
+        return EDGE_BPS
+    value = json.loads(path.read_text()).get("edge_bps")
+    if value is None:
+        return EDGE_BPS
+    try:
+        edge = float(value)
+    except (TypeError, ValueError):
+        edge = math.nan
+    if isinstance(value, bool) or not (math.isfinite(edge) and edge > 0):
+        LOG.warning("%s: edge_bps %r is not a positive number; using %s", path, value, EDGE_BPS)
+        return EDGE_BPS
+    return edge
 
 
 def traded_closes(bars: Bars, row: int) -> dict[str, float]:
@@ -407,6 +485,7 @@ class PortfolioRunner(OvernightRunner):
         half_spreads=None,
         shadow_only=False,
         trials=None,
+        fundamentals=None,
     ):
         if config.strategy.name != "portfolio":
             raise ValueError("the portfolio runner trades a portfolio:<config.toml> strategy")
@@ -423,13 +502,32 @@ class PortfolioRunner(OvernightRunner):
             from ..ml.universe import UNIVERSE
 
             half_spreads = {s.ticker: s.half_spread_bps for s in UNIVERSE}
-        self.half_spreads = {
+        # The fallback ranks only names with a known half-spread (the ML universe); the edge
+        # gate also prices other names at `half_spread_default_bps` when the config sets it.
+        self.universe_spreads = {
             s: float(half_spreads[s]) for s in portfolio.symbols if s in half_spreads
         }
+        default = portfolio.half_spread_default_bps
+        self.half_spreads = {
+            s: self.universe_spreads.get(s, default)
+            for s in portfolio.symbols
+            if s in self.universe_spreads or default is not None
+        }
         self.sleeve_configs = {s.name: s for s in portfolio.sleeves}
+        # Weekly companyfacts refresh for traded accruals sleeves (`_fundamentals_step`);
+        # `fundamentals(root, symbols, ciks, *, since)` returns a `RefreshReport`.
+        self.earnings_root = EARNINGS_ROOT
+        self.accruals_ciks: dict[str, int] = {}
+        self.fundamentals = fundamentals if fundamentals is not None else _edgar_refresh
+        self.refresher: FundamentalsRefresher | None = None
         self.traders = {s.name: self._make_sleeve(s) for s in portfolio.sleeves if s.traded}
         self.keys: list[BookKey] = sorted(broker.books)
-        expected = {(s, symbol) for s in self.traders for symbol in portfolio.symbols}
+        expected = {
+            (s.name, symbol)
+            for s in portfolio.sleeves
+            if s.traded
+            for symbol in portfolio.sleeve_symbols(s)
+        }
         if set(self.keys) != expected:
             raise ValueError("the broker's books do not match the portfolio's sleeves and symbols")
         if trials is None:
@@ -471,6 +569,7 @@ class PortfolioRunner(OvernightRunner):
         self.last_prices = {}
         self.bars = self.today = None
         self.bars_session = self.today_session = None
+        self.partial_session = None  # session whose bars came from a partial refresh
         self.today_opens: dict[str, Decimal] = {}
         self.decided: dict[str, str] = {}  # sleeve -> session decided in this process
         self.validation_noted: set[str] = set()
@@ -500,12 +599,26 @@ class PortfolioRunner(OvernightRunner):
 
     def _make_sleeve(self, sleeve_config):
         params = sleeve_config.params
-        if sleeve_config.kind == "momentum":
+        kind = sleeve_config.kind
+        if kind == "momentum":
             sleeve = MomentumSleeve(top=params["top"])
-        else:
+        elif kind == "fallback":
+            symbols = self.portfolio.sleeve_symbols(sleeve_config)
+            spreads = {s: self.universe_spreads[s] for s in symbols if s in self.universe_spreads}
             sleeve = FallbackSleeve(
-                self.half_spreads, names=params["names"], trend_window=params["trend_window"]
+                spreads, names=params["names"], trend_window=params["trend_window"]
             )
+        elif kind == "accruals":
+            self.accruals_ciks = filing_ciks(self.earnings_root)
+            sleeve = AccrualsSleeve(
+                FactorSource.from_cache(
+                    self.earnings_root, self.portfolio.symbols, self.accruals_ciks
+                ),
+                top=params["top"],
+                edge_bps=validation_edge_bps(sleeve_config.validation_series),
+            )
+        else:
+            raise ValueError(f"sleeve {sleeve_config.name}: no live trader for kind {kind!r}")
         sleeve.name = sleeve_config.name
         return sleeve
 
@@ -746,26 +859,50 @@ class PortfolioRunner(OvernightRunner):
 
     # Bars, allocation and decisions ----------------------------------------
     def _refresh_step(self, window, now):
-        """Refresh the daily bars once per session at `refresh_time`, then rebuild them."""
+        """Refresh the daily bars once per session at `refresh_time`, then rebuild them.
+
+        A partial failure (`PartialRefreshError`: some symbols written) still loads the
+        bars, carrying each failed symbol's last stored values, writes one `refresh_partial`
+        row to the run-level `refresh.jsonl`
+        and keeps retrying every 10 minutes; a later success reloads them. A total failure
+        leaves the session without bars until a retry succeeds.
+        """
         sid = window.session_id
-        if self.bars_session == sid or not (
-            self._at(window, self.portfolio.refresh_time) <= now < window.close_ns
-        ):
+        settled = self.bars_session == sid and self.partial_session != sid
+        if settled or not (self._at(window, self.portfolio.refresh_time) <= now < window.close_ns):
             return
         key = (None, None, sid, "refresh")
         if self.clock() < self.retry_after.get(key, 0):
             return
         yesterday = date.fromisoformat(sid) - timedelta(days=1)
         symbols = list(self.portfolio.symbols)
+        partial = None
         if self.state.get("refreshed") != sid:
             try:
                 self.refresh(self.data_root, symbols, end=yesterday)
+            except PartialRefreshError as error:
+                partial = error
+                self.retry_after[key] = self.clock() + RETRY_NS
+                row = {
+                    "event": "refresh_partial",
+                    "session": sid,
+                    "failed": error.failed,
+                    "succeeded": error.succeeded,
+                    "retry_at": self.retry_after[key],
+                    "event_ns": self.clock(),
+                }
+                self.log_dir.mkdir(parents=True, exist_ok=True)
+                with (self.log_dir / "refresh.jsonl").open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(row, sort_keys=True) + "\n")  # once per retry
+                if self.bars_session == sid:
+                    return  # bars already loaded from an earlier partial refresh
             except (OSError, RuntimeError, ValueError, KeyError) as error:
                 self._note(f"refresh: {error}; retrying in 10 minutes")
                 self.retry_after[key] = self.clock() + RETRY_NS
                 return
-            self.state["refreshed"] = sid
-            self.broker.save()
+            else:
+                self.state["refreshed"] = sid
+                self.broker.save()
         try:
             self.bars = self.load_bars(self.data_root, symbols, through=yesterday.isoformat())
         except (OSError, RuntimeError, ValueError, KeyError) as error:
@@ -773,6 +910,76 @@ class PortfolioRunner(OvernightRunner):
             self.retry_after[key] = self.clock() + RETRY_NS
             return
         self.bars_session, self.today, self.today_session = sid, None, None
+        self.partial_session = sid if partial is not None else None
+
+    def _fundamentals_step(self, window, now):
+        """Weekly point-in-time companyfacts refresh on a worker thread (module docstring).
+
+        A no-op without a traded accruals sleeve. Due on the first session of an ISO week
+        once the bars are rebuilt; only starting the thread and checking `done` run here,
+        so the trade step is never blocked. A failure is journaled and retried after this
+        session's close (the next session); the sleeves keep their current source.
+        """
+        sleeves = [t for t in self.traders.values() if isinstance(t, AccrualsSleeve)]
+        if not sleeves:
+            return
+        sid = window.session_id
+        week = "{}-W{:02d}".format(*date.fromisoformat(sid).isocalendar()[:2])
+        if self.refresher is None:
+            if (
+                self.bars_session != sid
+                or self.state.get("fundamentals", {}).get("week") == week
+                or now < self.retry_after.get(("fundamentals",), 0)
+            ):
+                return
+            try:
+                since = read_cursor(self.earnings_root)
+            except (OSError, ValueError) as error:
+                since = None
+                self._note(f"fundamentals cursor unreadable ({error}); checking every name")
+            self.refresher = FundamentalsRefresher(
+                self.fundamentals,
+                self.earnings_root,
+                list(self.portfolio.symbols),
+                dict(self.accruals_ciks),
+                since=since,
+            )
+            self.refresher.start()
+            return
+        if not self.refresher.done:
+            return
+        result, self.refresher = self.refresher.result, None
+        row = {"event": "fundamentals_refresh", "session": sid, "week": week}
+        if result is None:
+            result = RuntimeError("fundamentals worker died without a result")
+        if isinstance(result, BaseException):
+            row["error"] = f"{type(result).__name__}: {result}"
+            self.retry_after[("fundamentals",)] = window.close_ns  # next session
+            self._note(f"fundamentals refresh: {row['error']}; retrying next session")
+        else:
+            try:
+                for sleeve in sleeves:
+                    sleeve.replace_source(
+                        FactorSource.from_cache(
+                            self.earnings_root, self.portfolio.symbols, self.accruals_ciks
+                        )
+                    )
+            except (OSError, ValueError) as error:  # corrupt cache: keep the old source
+                row["error"] = f"{type(error).__name__}: {error}"
+                self.retry_after[("fundamentals",)] = window.close_ns
+                self._note(f"fundamentals reload: {row['error']}; retrying next session")
+            row.update(
+                checked=result.checked,
+                refreshed=list(result.refreshed),
+                failures=list(result.failures),
+                cursor=result.cursor,
+            )
+            if "error" not in row:
+                self.state["fundamentals"] = {"week": week, "session": sid}
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        with (self.log_dir / "fundamentals.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({**row, "event_ns": self.clock()}, sort_keys=True) + "\n")
+        self.broker.save()
 
     def _allocation_due(self, window) -> bool:
         saved = self.state.get("allocation")
@@ -1415,6 +1622,7 @@ class PortfolioRunner(OvernightRunner):
             self.broker.start_session()
         if window:
             self._refresh_step(window, self.clock())
+            self._fundamentals_step(window, self.clock())
             self._allocate_step(window, self.clock())
             self._trade_step(window, self.clock())
         if (
@@ -1432,6 +1640,8 @@ class PortfolioRunner(OvernightRunner):
 
     async def shutdown(self):
         """Cancel open orders; positions stay and are managed again after a restart."""
+        if self.refresher is not None:
+            self.refresher.stop()  # daemon worker: ends before its next EDGAR symbol
         try:
             for key in self.keys:
                 try:

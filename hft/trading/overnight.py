@@ -182,6 +182,14 @@ _DATA_CLIENT = None
 LATEST_BATCH = 100  # symbols per latest-trades request
 
 
+def batched(items, size=LATEST_BATCH):
+    """Consecutive slices of `items` of at most `size` (the REST symbols-per-request limit)."""
+    if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+        raise ValueError("batch size must be a positive whole number")
+    items = list(items)
+    return [items[start : start + size] for start in range(0, len(items), size)]
+
+
 def last_trade_prices(symbols):
     """{symbol: (price, trade time in UTC ns)} from the latest IEX trades (read-only)."""
     from ..feed import parse_timestamp
@@ -192,8 +200,7 @@ def last_trade_prices(symbols):
         _DATA_CLIENT = ReadOnlyClient()  # one client, so its request budget holds
     client = _DATA_CLIENT
     prices = {}
-    for start in range(0, len(symbols), LATEST_BATCH):
-        batch = symbols[start : start + LATEST_BATCH]
+    for batch in batched(symbols, LATEST_BATCH):
         payload = client.get(
             f"{DATA_BASE}/v2/stocks/trades/latest", {"symbols": ",".join(batch), "feed": "iex"}
         )

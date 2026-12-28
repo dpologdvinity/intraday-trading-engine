@@ -113,6 +113,12 @@ operator activation remain prerequisites for the live path.
 - Entry points: `scripts/try_idea.py` (ledger in `docs/research/idea-ledger.md`) and
   `scripts/portfolio_backtest.py` (results in `docs/portfolio-backtest-results.md`).
 
+The accruals sleeve reads fundamentals through a factor source (`hft/portfolio/factors.py`)
+over the point-in-time companyfacts cache: each fiscal year is dated by its filing date, so
+a newer document only adds years filed later. The runner refreshes that cache once per ISO
+week on a worker thread (`hft/portfolio/fundamentals_refresh.py`), after the bars refresh and
+under its own lock, so a slow or failing EDGAR never blocks trading decisions.
+
 ### Portfolio paper runner
 
 `python -m hft trade --strategy portfolio:<config>` runs the sleeves above on one paper

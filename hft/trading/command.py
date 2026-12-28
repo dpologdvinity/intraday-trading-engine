@@ -16,7 +16,10 @@ from ..strategies import STRATEGY_VERSION, parse_strategy
 from .budget import budget_gateway, budget_risk_config
 from .stream import MAX_SYMBOLS
 
-SCHEDULED_SYMBOLS = 100
+SCHEDULED_SYMBOLS = 100  # REST batch size; also the cap of non-portfolio scheduled runs
+# Portfolio runs poll REST in batches of 100 (`overnight.batched`) and check assets one
+# symbol at a time, so their hard cap is higher. They never open the quote stream.
+PORTFOLIO_MAX_SYMBOLS = 600
 
 SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}")
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -158,6 +161,8 @@ def handle_trade(args):
         feed="iex",
     )
     client = AlpacaClient("broker-paper")
+    if getattr(args, "check_assets", False):
+        return check_portfolio_assets(client, portfolio)
 
     def calendar():
         return calendar_from_records(fetch_calendar(client))
@@ -205,6 +210,20 @@ def _symbol_budgets(budgets) -> dict[str, Decimal]:
     return {key: budget for key, budget in budgets.items() if isinstance(key, str)}
 
 
+def check_portfolio_assets(client, portfolio) -> str:
+    """`--check-assets`: read-only check of a portfolio's symbols before a run.
+
+    Raises `ValueError` naming every offender (the CLI prints it and exits 1); returns a
+    one-line confirmation when all symbols can be traded.
+    """
+    from .broker import check_assets
+
+    if portfolio is None:
+        raise ValueError("--check-assets checks a portfolio:<config.toml> strategy only")
+    check_assets(client, portfolio.symbols)
+    return f"all {len(portfolio.symbols)} symbols are active, tradable, fractionable stocks"
+
+
 def _portfolio_budgets(args, strategy):
     """Book budgets keyed `(sleeve, symbol)` and the config of a `portfolio:<toml>` run."""
     from .portfolio_config import book_budgets, load_config
@@ -216,8 +235,8 @@ def _portfolio_budgets(args, strategy):
     if not budgets:
         raise ValueError("the portfolio config has no traded sleeve")
     # The limit counts distinct symbols: several sleeves may hold the same stock.
-    if len({symbol for _, symbol in budgets}) > SCHEDULED_SYMBOLS:
-        raise ValueError(f"a portfolio trades at most {SCHEDULED_SYMBOLS} distinct symbols")
+    if len({symbol for _, symbol in budgets}) > PORTFOLIO_MAX_SYMBOLS:
+        raise ValueError(f"a portfolio trades at most {PORTFOLIO_MAX_SYMBOLS} distinct symbols")
     return budgets, portfolio
 
 
@@ -321,7 +340,7 @@ def _run_overnight(args, name, budgets, strategy, identity, client, calendar, po
                 broker,
                 calendar(),
                 portfolio=portfolio,
-                data_root=ROOT / "data" / "ml",
+                data_root=portfolio.data_root,
                 log_dir=log_dir,
                 calendar_source=calendar,
                 shadow_only=shadow_only,

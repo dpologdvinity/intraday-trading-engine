@@ -115,3 +115,136 @@ def test_multiday_status_reports_the_halt_and_the_index_versus_its_peak():
         "fallback": {"halted": None, "index": 1.02, "halt_peak": None, "below_peak_pct": None},
     }
     assert multiday_status(None) == {}
+
+
+def test_portfolio_symbol_cap_600_and_batching(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from hft.trading import command, overnight
+
+    assert command.PORTFOLIO_MAX_SYMBOLS == 600 and command.SCHEDULED_SYMBOLS == 100
+    assert overnight.batched(list(range(250)), 100) == [
+        list(range(100)),
+        list(range(100, 200)),
+        list(range(200, 250)),
+    ]
+    assert overnight.batched([], 100) == []
+    with pytest.raises(ValueError):
+        overnight.batched([1], 0)
+    config = (command.ROOT / "configs" / "portfolio-paper.toml").read_text()
+
+    def budgets_for(count):
+        names = tmp_path / f"n{count}.txt"
+        letters = "BCDEFGHIJK"
+        fake = ("Q" + "".join(letters[int(d)] for d in f"{i:03d}") for i in range(count - 1))
+        names.write_text("AAPL\n" + "".join(f"{name}\n" for name in fake))
+        path = tmp_path / f"p{count}.toml"
+        path.write_text(
+            config.replace('universe = "ml"', f'symbols_file = "{names}"').replace(
+                'kind = "momentum"', 'kind = "accruals"'
+            )
+        )
+        args = SimpleNamespace(symbols=None)
+        return command._portfolio_budgets(args, parse_strategy(f"portfolio:{path}"))
+
+    _, portfolio = budgets_for(600)
+    assert len(portfolio.symbols) == 600
+    with pytest.raises(ValueError, match="at most 600"):
+        budgets_for(601)
+    # Latest trades go out 100 symbols per request.
+    sent = []
+
+    class Client:
+        def get(self, url, params):
+            batch = params["symbols"].split(",")
+            sent.append(len(batch))
+            return {"trades": {s: {"p": 1.0, "t": "2025-01-06T15:00:00Z"} for s in batch}}
+
+    monkeypatch.setattr(overnight, "_DATA_CLIENT", Client())
+    prices = overnight.last_trade_prices(list(portfolio.symbols))
+    assert len(prices) == 600 and sent == [100] * 6
+
+
+def test_no_stream_subscription_for_portfolio_runs():
+    import ast
+
+    from hft.trading import command
+
+    # Portfolio runs are scheduled: handle_trade sends them to the REST-polling overnight
+    # path, never to TradeRunner, the only user of the quote stream.
+    assert parse_strategy("portfolio:configs/portfolio-paper.toml").is_scheduled
+    for module in ("portfolio_runner", "overnight"):
+        tree = ast.parse((command.ROOT / "hft" / "trading" / f"{module}.py").read_text())
+        imported = {
+            node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+        }
+        assert not any("stream" in name for name in imported), module
+
+
+GOOD_ASSET = {"status": "active", "tradable": True, "fractionable": True, "class": "us_equity"}
+
+
+class AssetClient:
+    """Read-only fake for the asset checks: a bulk list plus per-symbol records."""
+
+    def __init__(self, bulk, single=None):
+        self.bulk, self.single, self.paths = bulk, single or {}, []
+
+    def request(self, method, path, body=None):
+        from hft.broker import BrokerHTTPError
+
+        assert method == "GET" and body is None
+        self.paths.append(path)
+        if path.startswith("/v2/assets?"):
+            return [{"symbol": s, **a} for s, a in self.bulk.items()]
+        symbol = path.rsplit("/", 1)[1]
+        if symbol not in self.single:
+            raise BrokerHTTPError(404, "GET")
+        return self.single[symbol]
+
+
+def test_bulk_asset_check_one_request_and_fallback():
+    from hft.trading.broker import ASSET_LIST, asset_problems, check_assets
+
+    good = GOOD_ASSET
+    client = AssetClient({"AAPL": good, "MSFT": good})
+    check_assets(client, ["AAPL", "MSFT"])
+    assert client.paths == [ASSET_LIST]  # one request, no per-symbol lookups
+    client = AssetClient({"AAPL": good}, {"BRK.B": good})
+    assert asset_problems(client, ["AAPL", "BRK.B"]) == {}
+    assert client.paths == [ASSET_LIST, "/v2/assets/BRK.B"]  # missing from bulk: looked up
+
+
+def test_asset_check_names_every_offender():
+    from hft.trading.broker import check_assets
+
+    good = GOOD_ASSET
+    client = AssetClient({"AAPL": good, "XYZ": {**good, "fractionable": False}})
+    with pytest.raises(ValueError, match=r"2 symbol\(s\)") as caught:
+        check_assets(client, ["AAPL", "XYZ", "GONE"])
+    assert "XYZ (not fractionable)" in str(caught.value)
+    assert "GONE (no asset record)" in str(caught.value)
+
+
+def test_check_assets_cli_path(monkeypatch):
+    from hft.trading import command
+    from hft.trading.portfolio_config import load_config
+
+    portfolio = load_config(command.ROOT / "configs" / "portfolio-paper.toml")
+    good = GOOD_ASSET
+    client = AssetClient(dict.fromkeys(portfolio.symbols, good))
+    assert command.check_portfolio_assets(client, portfolio).startswith("all 68 symbols")
+    bad = AssetClient({s: good for s in portfolio.symbols if s != "AAPL"})
+    with pytest.raises(ValueError, match="AAPL"):
+        command.check_portfolio_assets(bad, portfolio)
+    with pytest.raises(ValueError, match="portfolio"):
+        command.check_portfolio_assets(client, None)
+    # The CLI flag reaches the check, prints every offender and exits non-zero.
+    from hft import broker as broker_module
+    from hft import cli
+
+    monkeypatch.setattr(cli, "_read_credentials", lambda: None)
+    monkeypatch.setattr(broker_module, "AlpacaClient", lambda mode: bad)
+    argv = ["trade", "--paper", "--strategy", "portfolio:configs/portfolio-paper.toml"]
+    assert main([*argv, "--check-assets"]) == 1
+    assert bad.paths and all(p.startswith("/v2/assets") for p in bad.paths)
