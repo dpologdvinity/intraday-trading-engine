@@ -398,6 +398,12 @@ cursor is a UTC date and filings dated on it count as new (inclusive comparison)
 10-K filed later that same day is not missed. The worker is a daemon thread that stops
 before its next name on shutdown; it never moves the cursor when stopped.
 
+**Partial bars refresh.** When some symbols fail the morning refresh but others were
+written, the runner still loads the bars (failed symbols keep their last stored values),
+writes one `refresh_partial` row (session, failed, succeeded, retry_at) per retry to
+`refresh.jsonl` in the run's log directory and retries every 10 minutes. A total failure
+leaves the session without bars until a retry succeeds.
+
 **Shadow run.** The pre-check before any real start:
 
 ```bash

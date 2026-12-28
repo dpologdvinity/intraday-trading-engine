@@ -862,7 +862,8 @@ class PortfolioRunner(OvernightRunner):
         """Refresh the daily bars once per session at `refresh_time`, then rebuild them.
 
         A partial failure (`PartialRefreshError`: some symbols written) still loads the
-        bars, carrying each failed symbol's last stored values, journals `refresh_partial`
+        bars, carrying each failed symbol's last stored values, writes one `refresh_partial`
+        row to the run-level `refresh.jsonl`
         and keeps retrying every 10 minutes; a later success reloads them. A total failure
         leaves the session without bars until a retry succeeds.
         """
@@ -882,13 +883,17 @@ class PortfolioRunner(OvernightRunner):
             except PartialRefreshError as error:
                 partial = error
                 self.retry_after[key] = self.clock() + RETRY_NS
-                for log in self.logs.values():
-                    log.write(
-                        "refresh_partial",
-                        event_ns=self.clock(),
-                        failed=error.failed,
-                        succeeded=error.succeeded,
-                    )
+                row = {
+                    "event": "refresh_partial",
+                    "session": sid,
+                    "failed": error.failed,
+                    "succeeded": error.succeeded,
+                    "retry_at": self.retry_after[key],
+                    "event_ns": self.clock(),
+                }
+                self.log_dir.mkdir(parents=True, exist_ok=True)
+                with (self.log_dir / "refresh.jsonl").open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(row, sort_keys=True) + "\n")  # once per retry
                 if self.bars_session == sid:
                     return  # bars already loaded from an earlier partial refresh
             except (OSError, RuntimeError, ValueError, KeyError) as error:

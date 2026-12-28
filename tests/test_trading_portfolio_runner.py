@@ -1333,8 +1333,12 @@ def test_a_partial_refresh_still_loads_bars_and_keeps_retrying(tmp_path):
     assert runner.bars_session == DAY1.session_id
     assert len(calls["refresh"]) >= 3  # retried on the 10-minute cadence
     assert runner.state.get("refreshed") != DAY1.session_id
-    partial = [r for r in rows(tmp_path, "momentum", "AAPL") if r.get("event") == "refresh_partial"]
-    assert partial and partial[0]["failed"] == ["BAC"] and partial[0]["succeeded"] == 4
+    assert not any(r["event"] == "refresh_partial" for r in rows(tmp_path, "momentum", "AAPL"))
+    path = tmp_path / "logs" / "refresh.jsonl"
+    partial = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(partial) == len(calls["refresh"])  # one row per retry, not per book
+    assert partial[0]["session"] == DAY1.session_id and partial[0]["failed"] == ["BAC"]
+    assert partial[0]["succeeded"] == 4 and partial[0]["retry_at"] > partial[0]["event_ns"]
 
 
 def test_a_total_history_failure_leaves_no_bars(tmp_path):
