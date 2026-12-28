@@ -112,3 +112,15 @@ ranking sets with the composite re-ranked; momentum-combined variants exclude na
 history; hold 63 reaches Sharpe, block, PBO and DSR through the scorer's explicit arguments with the
 hold-21 control outside the PBO; fiscal years 2014-2015 are read for history. Nothing is left to be
 decided after results exist.
+
+## Amendment (2026-12-28, before any run)
+
+1. Alias resolution is per representative filing, not per company: for each fiscal year, within
+   its representative accession, each concept takes the first alias in the order above that has a
+   qualifying fact for that fiscal end (within 10 days). Reason: filers switched revenue tags
+   around 2018 (ASC 606); a per-company rule blanked revenue for most years of such names (AAPL
+   tags `Revenues` only in its 2018 10-K).
+2. Facts missing `filed` or `accn` are skipped.
+3. When a filing lacks the prior-year assets comparative, the previous fiscal year's value is used
+   only if that fiscal end is within 365 +/- 10 days before this end; otherwise prior assets are
+   missing ("previous fiscal year" means the fiscal end about one year earlier).

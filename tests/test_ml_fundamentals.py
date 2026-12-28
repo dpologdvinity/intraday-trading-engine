@@ -35,14 +35,38 @@ def test_annual_facts_filters_form_span_and_unit():
     assert [(f.concept, f.val) for f in got] == [("revenue", 1.0), ("assets", 9.0)]
 
 
-def test_alias_order_is_per_company():
-    first = [_row("2019-12-31", 1, "2020-02-01", "a", "2019-01-01")]
-    second = [
-        _row("2019-12-31", 5, "2020-02-01", "a", "2019-01-01"),
-        _row("2020-12-31", 6, "2021-02-01", "b", "2020-01-01"),
+def test_alias_order_is_per_filing():
+    new_tag = "RevenueFromContractWithCustomerExcludingAssessedTax"
+    got = _facts(
+        Revenues=[_row("2018-12-31", 5, "2019-02-01", "b", "2018-01-01")],
+        **{
+            new_tag: [
+                _row("2017-12-31", 4, "2018-02-01", "a", "2017-01-01"),
+                _row("2018-12-31", 9, "2019-02-01", "b", "2018-01-01"),
+                _row("2019-12-31", 6, "2020-02-01", "c", "2019-01-01"),
+            ]
+        },
+    )
+    table = fiscal_table(got)
+    assert [y.values["revenue"] for y in table] == [4.0, 5.0, 6.0]
+
+
+def test_rows_missing_filed_or_accn_are_skipped():
+    rows = [
+        {"start": "2019-01-01", "end": "2019-12-31", "val": 1, "form": "10-K", "filed": "x"},
+        {"start": "2019-01-01", "end": "2019-12-31", "val": 1, "form": "10-K", "accn": "x"},
     ]
-    got = _facts(Revenues=first, RevenueFromContractWithCustomerExcludingAssessedTax=second)
-    assert [f.val for f in got if f.concept == "revenue"] == [1.0]
+    assert _facts(Revenues=rows) == []
+
+
+def test_prior_assets_fallback_requires_a_year_gap():
+    facts = _facts(
+        Assets=[
+            _row("2015-12-31", 50, "2016-02-01", "a"),
+            _row("2019-12-31", 60, "2020-02-01", "b"),
+        ]
+    )
+    assert all(math.isnan(y.prior_assets) for y in fiscal_table(facts))
 
 
 def test_fiscal_table_uses_the_first_10k_only():
