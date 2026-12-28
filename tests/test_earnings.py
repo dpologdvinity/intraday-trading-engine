@@ -337,3 +337,12 @@ def test_report_rows_never_become_events():
     mixed = pa.Table.from_pylist(reports, schema=SCHEMA)
     events = earnings_events(mixed, _news(), ["AAPL"])
     assert [e.accession for e in events] == ["a1"]
+
+
+def test_get_text_returns_the_decoded_body_and_keeps_the_host_guard():
+    client = EdgarClient(
+        AGENT, transport=lambda u, h: "EPS €1.23 <b>x</b>".encode(), sleep=lambda s: None
+    )
+    assert client.get_text("https://www.sec.gov/Archives/edgar/data/1/2/a.htm").startswith("EPS")
+    with pytest.raises(EdgarError):
+        client.get_text("https://example.com/a.htm")

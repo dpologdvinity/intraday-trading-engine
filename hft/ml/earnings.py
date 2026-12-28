@@ -92,6 +92,15 @@ class EdgarClient:
         self._last = -1e9
 
     def get(self, url: str):
+        """Parsed JSON document at `url`."""
+        return json.loads(self._fetch(url))
+
+    def get_text(self, url: str) -> str:
+        """Body at `url` decoded as UTF-8 (undecodable bytes replaced); for HTML/text filings."""
+        return self._fetch(url).decode("utf-8", errors="replace")
+
+    def _fetch(self, url: str) -> bytes:
+        """Rate-limited GET of an EDGAR URL with back-off on 429/5xx; raw body bytes."""
         parts = urlsplit(url)
         if parts.scheme != "https" or parts.netloc not in ALLOWED_HOSTS:
             raise EdgarError(f"refusing a request outside EDGAR: {parts.netloc}")
@@ -101,7 +110,7 @@ class EdgarClient:
                 self._sleep(wait)
             self._last = self._clock()
             try:
-                return json.loads(self._transport(url, self._headers))
+                return self._transport(url, self._headers)
             except urllib.error.HTTPError as error:
                 if error.code not in (429, 500, 502, 503) or attempt == 4:
                     raise EdgarError(f"EDGAR answered {error.code} for {url}") from error
