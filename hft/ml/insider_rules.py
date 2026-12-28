@@ -9,20 +9,22 @@ Timing (identical to the earnings test): day 0 = first session whose close is st
 after the filing's EDGAR acceptance; entry = open of day 1 = day 0 + 1. Filings without
 an acceptance record are dropped and counted (`missing_acceptance`, out of
 `qualifying`); issuers outside the CIK map are counted `unknown_issuer`; filings whose
-day 1 lies past the data are counted `past_data`; filings accepted (New York date) before the first session are
-counted `before_window` and dropped.
+day 1 lies past the data are counted `past_data`; filings accepted (New York date)
+before the first session are counted `before_window` and dropped.
 
 Rules:
 
 * **A**: every qualifying purchase filing (`has_purchase`).
 * **B** (Cohen-Malloy-Pomorski): each qualifying owner of the filing is classified at the
   same issuer from P or S trades whose `trans_date` parses and is strictly before the
-  event's `filing_date`, excluding the event's own filing (accession). Let Y = the
+  event's `filing_date` AND whose own `filing_date` is strictly before the event's (a
+  trade reported after the event was not known to the market then), excluding the
+  event's own filing (accession). Let Y = the
   purchase's calendar year (same proxy as the month below). The owner is *classifiable*
   iff they traded in each of Y-3, Y-2 and Y-1; *routine* iff in each of those years they
   traded in the purchase's transaction month; else *opportunistic*. Transaction month:
-  the month of the earliest parseable `trans_date` among the filing's own P lines for
-  that owner (same accession and owner in `trades`); if none exists, the filing date is
+  the month of the earliest parseable `trans_date` among the filing's own qualifying P
+  lines for that owner (same accession and owner, `qualifying` in `trades`); if none exists, the filing date is
   the proxy for both month and year. Unclassifiable owners are excluded; a filing is in
   B iff at least one of its owners is opportunistic.
 * **C-value**: A events with filing purchase value (already summed per filing) >= $100,000.
@@ -36,7 +38,8 @@ Rules:
 Controls (reported, not trials): every original Form 4 row of the events table
 (`control_any4`; note the table holds only filings with an Officer/Director owner) and
 the rows with `has_sale` (`control_sales`), at the same timing. Pass each control its
-own `counters` dict (they default to a fresh one) so the purchase-rule counts are never mixed with control counts.
+own `counters` dict (they default to a fresh one) so the purchase-rule counts are
+never mixed with control counts.
 
 Picks: `picks_matrix` marks each event's day 1, so same-issuer events on one day collapse.
 """
@@ -145,7 +148,14 @@ def control_any4(
     counters: dict | None = None,
 ) -> list[Event]:
     """Every original Form 4 row (purchase or not) as one event at its day 1."""
-    return _timed(events_all, None, acceptance, cik_to_symbol, sessions, counters or {})
+    return _timed(
+        events_all,
+        None,
+        acceptance,
+        cik_to_symbol,
+        sessions,
+        counters if counters is not None else {},
+    )
 
 
 def control_sales(
@@ -157,7 +167,14 @@ def control_sales(
     counters: dict | None = None,
 ) -> list[Event]:
     """Filings with an open-market sale (`has_sale`) at their day 1."""
-    return _timed(events_all, "has_sale", acceptance, cik_to_symbol, sessions, counters or {})
+    return _timed(
+        events_all,
+        "has_sale",
+        acceptance,
+        cik_to_symbol,
+        sessions,
+        counters if counters is not None else {},
+    )
 
 
 def rule_a(events: list[Event]) -> list[Event]:
@@ -176,22 +193,26 @@ class _TradeIndex:
     """Trades by (issuer, owner) and the own P lines by (accession, owner)."""
 
     def __init__(self, trades: pa.Table) -> None:
-        self.history: dict[tuple[int, int], list[tuple[date, str]]] = defaultdict(list)
+        # (trade date, filing date, accession) of every P/S trade by (issuer, owner)
+        self.history: dict[tuple[int, int], list[tuple[date, date, str]]] = defaultdict(list)
         self.own_p: dict[tuple[str, int], date] = {}
         t = trades.to_pydict()
-        for acc, issuer, owner, code, raw in zip(
+        for acc, issuer, owner, code, raw, filed_raw, qualifying in zip(
             t["accession"],
             t["issuer_cik"],
             t["owner_cik"],
             t["code"],
             t["trans_date"],
+            t["filing_date"],
+            t["qualifying"],
             strict=True,
         ):
-            day = _parse(raw)
+            day, filed = _parse(raw), _parse(filed_raw)
             if day is None or code not in ("P", "S"):
                 continue
-            self.history[(int(issuer), int(owner))].append((day, acc))
-            if code == "P":
+            if filed is not None:  # an unparsable filing date cannot prove it was public
+                self.history[(int(issuer), int(owner))].append((day, filed, acc))
+            if code == "P" and qualifying:
                 key = (acc, int(owner))
                 if key not in self.own_p or day < self.own_p[key]:
                     self.own_p[key] = day
@@ -205,8 +226,8 @@ class _TradeIndex:
         years = (year - 3, year - 2, year - 1)
         prior = [
             d
-            for d, acc in self.history.get((event.issuer_cik, owner), ())
-            if d < filed and acc != event.accession
+            for d, reported, acc in self.history.get((event.issuer_cik, owner), ())
+            if d < filed and reported < filed and acc != event.accession
         ]
         if not all(any(d.year == y for d in prior) for y in years):
             return "unclassifiable"

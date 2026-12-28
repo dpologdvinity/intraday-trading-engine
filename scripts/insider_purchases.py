@@ -5,15 +5,18 @@ Implements docs/specs/2026-12-28-insider-purchases-preregistration.md.
 * `download`: SEC Form 3/4/5 data-set zips and `events.parquet` / `trades.parquet`
   (issuer CIKs from the symbols file via EDGAR's company_tickers.json). The symbol -> CIK
   map is saved as `issuers.json` beside them; `counts` and `run` use that file as the
-  issuer map. When two universe symbols share a CIK (GOOG/GOOGL) the CIK maps to the symbol
-  that appears FIRST in the symbols file.
+  issuer map. When two universe symbols share a CIK (GOOG/GOOGL, NWS/NWSA, FOX/FOXA) the CIK maps
+  to the symbol that appears FIRST in the symbols file.
 * `fetch-form4`: Form 4 acceptance times for the universe (cache
   `data/earnings/edgar-form4-broad.parquet`).
 * `counts`: events per year, issuers, routine/opportunistic counts, purchase-value
   quantiles and the missing-acceptance share with the 1% STOP verdict. Never loads
-  prices or the calendar; writes `counts.json` with the sha256 of its inputs. The Form 4
-  cache starts at `FIRST_FILING`, so earlier filings are rule-B history only: they are
-  reported separately and are neither in the denominator nor counted as missing.
+  prices or the calendar; writes `counts.json` with the sha256 of its inputs (events,
+  Form 4 cache, issuers.json and the symbols file). The Form 4 cache starts at
+  `FIRST_FILING`, so earlier filings are rule-B history only: they are reported
+  separately (`history_filings_before_first_filing`) and are neither in the denominator,
+  nor counted as missing, nor in the `routine` owner counts (those cover in-window
+  filings only).
 * `run`: 8 pre-registered variants (rules A, B, C-value, C-cluster x holds 21, 63) plus
   two controls (any Form 4, sales) on development bars; refuses unless `counts.json`
   says OK for the same inputs (hashes recomputed) and drops pre-`FIRST_FILING` filings.
@@ -152,13 +155,14 @@ def _sha256(path: Path) -> str | None:
 
 
 def _inputs(args: argparse.Namespace) -> dict:
-    """Paths and sha256 of the two inputs the verdict depends on."""
-    events = args.insider_root / "events.parquet"
-    form4 = args.earnings_root / FORM4_FILE
-    return {
-        "events": {"path": str(events), "sha256": _sha256(events)},
-        "acceptance": {"path": str(form4), "sha256": _sha256(form4)},
+    """Paths and sha256 of the inputs the verdict depends on."""
+    paths = {
+        "events": args.insider_root / "events.parquet",
+        "acceptance": args.earnings_root / FORM4_FILE,
+        "issuers": args.insider_root / ISSUERS_FILE,
+        "symbols": args.symbols_file,
     }
+    return {k: {"path": str(p), "sha256": _sha256(p)} for k, p in paths.items()}
 
 
 # counts ------------------------------------------------------------------------------------
@@ -199,7 +203,7 @@ def counts(args: argparse.Namespace) -> int:
             float(r["purchase_value"] or 0.0),
             r["filing_date"],
         )
-        for r in mapped
+        for r in in_window
     ]
     report = {
         "events_per_year": dict(sorted(Counter(r["filing_date"][:4] for r in rows).items())),

@@ -1,5 +1,6 @@
 """Tests for hft.ml.insider: SEC insider data sets to a per-filing event table (no network)."""
 
+import hashlib
 import io
 import json
 import zipfile
@@ -45,13 +46,9 @@ def trade(acc, date="10-MAR-2016", code="P", ad="A", shares="100", price="10.0")
 
 
 def run(sub_rows, owner_rows, trans_rows, ciks=frozenset({1000})):
-    archive = zipfile.ZipFile(io.BytesIO(make_zip(sub_rows, owner_rows, trans_rows)))
-    tables = read_quarter_from(archive)
+    """Event filings parsed from an in-memory quarterly zip."""
+    tables = read_quarter(io.BytesIO(make_zip(sub_rows, owner_rows, trans_rows)))
     return filings_from_quarter(*tables, issuer_ciks=set(ciks))
-
-
-def read_quarter_from(archive):
-    return read_quarter(archive.fp)
 
 
 def test_parses_quoted_remarks_and_blank_prices():
@@ -89,9 +86,10 @@ def test_joint_filing_owner_set():
     assert filing.owners == (7, 8)
     assert filing.all_owners == (7, 8, 9)
     assert filing.has_purchase and filing.has_sale
+    # (owner, code, trans_date, qualifying purchase line)
     assert sorted(filing.trans_months) == [
-        (7, "P", "2016-03-10"), (7, "S", "2016-03-10"),
-        (8, "P", "2016-03-10"), (8, "S", "2016-03-10"),
+        (7, "P", "2016-03-10", True), (7, "S", "2016-03-10", False),
+        (8, "P", "2016-03-10", True), (8, "S", "2016-03-10", False),
     ]  # fmt: skip
 
 
@@ -108,9 +106,27 @@ def test_purchase_value_sums_qualifying_lines_only():
         trade("A1", ad="D"),  # P but disposed
         trade("A1", date="01-JAN-2016"),  # stale
         trade("A1", price="0"),
+        trade("A1", shares="0", price="10"),  # no shares
+        trade("A1", shares="-5", price="10"),  # negative shares
     ]
     (filing,) = run([sub("A1")], owners, trans)
     assert filing.purchase_value == 1200.0
+
+
+def test_zero_shares_alone_is_no_purchase():
+    owners = [["A1", "7", "Officer"]]
+    for bad in ("0", "-5"):
+        (filing,) = run([sub("A1")], owners, [trade("A1", shares=bad)])
+        assert not filing.has_purchase and filing.purchase_value == 0.0
+        assert [m[3] for m in filing.trans_months] == [False]
+
+
+def test_header_is_decoded_like_the_body():
+    # A latin1 column name must match its column_types entry, so the leading zeros survive.
+    data = "ACCESSION_NUMBER\tCAT\xc9\nA1\t007\n".encode("latin1")
+    table = insider._read_tsv(data)
+    assert table.column_names == ["ACCESSION_NUMBER", "CAT\xc9"]
+    assert table.column("CAT\xc9").to_pylist() == ["007"]
 
 
 def test_stale_line_excluded_30_days():
@@ -120,6 +136,21 @@ def test_stale_line_excluded_30_days():
     assert ok.has_purchase
     (late,) = run([sub("A1")], owners, [trade("A1", date="13-FEB-2016")])
     assert not late.has_purchase and late.purchase_value == 0.0
+
+
+def test_stale_and_blank_date_lines_stay_in_trades_unqualified():
+    owners = [["A1", "7", "Officer"]]
+    trans = [
+        trade("A1"),
+        trade("A1", date="01-JAN-2016"),  # stale (> 30 days)
+        trade("A1", date=""),  # blank date
+        trade("A1", code="S", ad="D", date="01-JAN-2016"),
+    ]
+    (filing,) = run([sub("A1")], owners, trans)
+    assert sorted(filing.trans_months) == [
+        (7, "P", "", False), (7, "P", "2016-01-01", False), (7, "P", "2016-03-10", True),
+        (7, "S", "2016-01-01", False),
+    ]  # fmt: skip
 
 
 def test_issuer_filter_by_cik():
@@ -154,6 +185,21 @@ def test_manifest_written_and_existing_zips_kept(tmp_path: Path):
     assert entry["bytes"] == 3 and len(entry["sha256"]) == 64 and entry["downloaded_at"]
 
 
+def test_zip_hash_is_streamed(tmp_path: Path, monkeypatch):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    body = make_zip()
+    (raw / "2016q1_form345.zip").write_bytes(body)
+
+    def refuse(self):
+        raise AssertionError("zip must be hashed in a stream, not read whole")
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+    download_insider_zips(tmp_path, FakeClient(b"x"), quarters=[(2016, 1)])
+    entry = json.loads((tmp_path / "manifest.json").read_text())["zips"]["2016q1_form345.zip"]
+    assert entry["sha256"] == hashlib.sha256(body).hexdigest() and entry["bytes"] == len(body)
+
+
 def test_empty_download_is_rejected(tmp_path: Path):
     with pytest.raises(RuntimeError):
         download_insider_zips(tmp_path, FakeClient(b""), quarters=[(2016, 1)])
@@ -178,3 +224,5 @@ def test_build_events_writes_events_and_trades(tmp_path: Path):
         (7, "P"), (7, "S"), (8, "P"), (8, "S"),
     ]  # fmt: skip
     assert {t["accession"] for t in trades} == {"A1"}
+    assert {t["filing_date"] for t in trades} == {"2016-03-15"}
+    assert {(t["code"], t["qualifying"]) for t in trades} == {("P", True), ("S", False)}

@@ -286,7 +286,7 @@ def download_filings(
         "downloaded_at": datetime.now(UTC).isoformat(),
         "source": [TICKERS_URL, SUBMISSIONS_URL.format(name="CIK##########.json")],
         "first_filing": FIRST_FILING.isoformat(),
-        "filings": counts,  # 8-K Item 2.02 events per symbol
+        "filings": counts,  # stored event rows per symbol (8-K Item 2.02, or the `forms` given)
         "reports": reports,  # 10-Q/10-K rows per symbol (with_reports only)
         "missing": missing,
         "skipped": skipped,
@@ -316,14 +316,21 @@ def read_filings(root, file_name: str = FILE_NAME) -> pa.Table:
 
 
 def acceptance_by_accession(table: pa.Table) -> dict[str, int]:
-    """Accession number to EDGAR acceptance time (UTC nanoseconds) for each cached filing."""
-    return dict(
-        zip(
-            table.column("accession").to_pylist(),
-            table.column("acceptance_ns").to_pylist(),
-            strict=True,
-        )
-    )
+    """Accession number to EDGAR acceptance time (UTC nanoseconds) for each cached filing.
+
+    An accession cached twice (a CIK shared by two universe symbols, e.g. GOOG/GOOGL, lists
+    the same filings under both) keeps the EARLIEST acceptance time; identical duplicates
+    collapse to one entry.
+    """
+    result: dict[str, int] = {}
+    for accession, stamp in zip(
+        table.column("accession").to_pylist(),
+        table.column("acceptance_ns").to_pylist(),
+        strict=True,
+    ):
+        if accession not in result or stamp < result[accession]:
+            result[accession] = stamp
+    return result
 
 
 def earnings_8k(filings: pa.Table) -> pa.Table:

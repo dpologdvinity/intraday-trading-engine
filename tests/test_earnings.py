@@ -409,3 +409,17 @@ def test_acceptance_by_accession_maps_each_filing():
         "0001-16-1": _ns("2016-01-26T21:31:00+00:00"),
         "0001-24-1": _ns("2024-08-01T20:30:41+00:00"),
     }
+
+
+def test_acceptance_by_accession_duplicates_keep_the_earliest():
+    # A CIK shared by two symbols (GOOG/GOOGL) caches the same accession twice.
+    def row(symbol, accession, stamp):
+        base = earnings_filings("AAPL", 320193, [RECENT])[0]
+        return {**base, "symbol": symbol, "accession": accession, "acceptance_ns": stamp}
+
+    same = pa.Table.from_pylist([row("GOOG", "a", 5), row("GOOGL", "a", 5)], schema=SCHEMA)
+    assert acceptance_by_accession(same) == {"a": 5}
+    differ = pa.Table.from_pylist(
+        [row("GOOG", "a", 5), row("GOOGL", "a", 9), row("GOOG", "b", 7)], schema=SCHEMA
+    )
+    assert acceptance_by_accession(differ) == {"a": 5, "b": 7}

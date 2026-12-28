@@ -36,7 +36,9 @@ def _tables(tmp_path, drop_acceptance: int = 0, extra=(), no_cache_symbols=()):
     for i, symbol in enumerate(SYMBOLS):
         cik = i + 1
         for year in (2013, 2014, 2015):
-            trades.append((f"H-{symbol}-{year}", cik, 100 + i, "P", f"{year}-01-15"))
+            trades.append(
+                (f"H-{symbol}-{year}", cik, 100 + i, "P", f"{year}-01-15", f"{year}-01-16", True)
+            )
         for k, month in enumerate(MONTHS):
             acc = f"{symbol}-{month}"
             sale = k % 3 == 2
@@ -55,7 +57,7 @@ def _tables(tmp_path, drop_acceptance: int = 0, extra=(), no_cache_symbols=()):
                 }
             )
             if not sale:
-                trades.append((acc, cik, 100 + i, "P", f"{month}-08"))
+                trades.append((acc, cik, 100 + i, "P", f"{month}-08", f"{month}-10", True))
             form4.append((symbol, acc, "4", _ns(f"{month}-10T12:00:00")))
     for k, (symbol, filed, accepted) in enumerate(extra):
         cik = SYMBOLS.index(symbol) + 1
@@ -78,7 +80,9 @@ def _tables(tmp_path, drop_acceptance: int = 0, extra=(), no_cache_symbols=()):
     dropped = set(purchase_accs[:drop_acceptance])
     form4 = [r for r in form4 if r[1] not in dropped and r[0] not in no_cache_symbols]
     pq.write_table(pa.Table.from_pylist(events, schema=EVENT_SCHEMA), root / "events.parquet")
-    names = ("accession", "issuer_cik", "owner_cik", "code", "trans_date")
+    names = (
+        "accession", "issuer_cik", "owner_cik", "code", "trans_date", "filing_date", "qualifying"
+    )  # fmt: skip
     pq.write_table(
         pa.Table.from_pylist([dict(zip(names, t, strict=True)) for t in trades], TRADE_SCHEMA),
         root / "trades.parquet",
@@ -155,6 +159,8 @@ def test_run_writes_eight_variants_and_two_controls_on_synthetic_data(monkeypatc
     assert all(c["hold"] == 21 for c in configs if c.get("control"))
     counters = json.loads((out / "counters.json").read_text())
     assert {"events", "any4", "sales"} <= set(counters)
+    assert counters["any4"]["qualifying"] > 0 and counters["sales"]["qualifying"] > 0
+    assert counters["events"]["qualifying"] > 0
     assert counters["events"]["missing_acceptance"] == 0
     assert counters["filings_before_first_filing_excluded"] == 0
 
@@ -207,6 +213,14 @@ def test_pre_first_filing_history_is_not_missing(monkeypatch, tmp_path):
     assert report["qualifying_after_issuer_map"] == 30
 
 
+def test_routine_counts_cover_in_window_filings_only(monkeypatch, tmp_path):
+    base = _counts_report(monkeypatch, tmp_path / "base")["routine"]
+    extra = (("A", "2014-05-01", False), ("B", "2015-06-01", False))
+    report = _counts_report(monkeypatch, tmp_path / "hist", extra=extra)
+    assert report["history_filings_before_first_filing"] == 2
+    assert report["routine"] == base
+
+
 def test_mapped_issuer_without_cache_rows_counts_as_missing(monkeypatch, tmp_path):
     report = _counts_report(monkeypatch, tmp_path, no_cache_symbols=("A",))
     assert report["verdict"] == "STOP" and report["missing_acceptance"] == 5
@@ -218,6 +232,23 @@ def test_run_refuses_when_input_hashes_changed(monkeypatch, tmp_path, capsys):
     assert insider_purchases.main(["counts", *common, "--out", str(out)]) == 0
     earnings = Path(common[common.index("--earnings-root") + 1])
     (earnings / insider_purchases.FORM4_FILE).write_bytes(b"changed")
+    assert insider_purchases.main(["run", *common, "--out", str(out)]) == 2
+    assert "different" in capsys.readouterr().out
+    assert not list(out.glob("*/config.json"))
+
+
+def test_run_refuses_when_issuers_or_symbols_changed(monkeypatch, tmp_path, capsys):
+    common, out = _setup(monkeypatch, tmp_path)
+    assert insider_purchases.main(["counts", *common, "--out", str(out)]) == 0
+    root = Path(common[common.index("--insider-root") + 1])
+    issuers = root / "issuers.json"
+    saved = issuers.read_text()
+    issuers.write_text(json.dumps({**json.loads(saved), "A": 99}))
+    assert insider_purchases.main(["run", *common, "--out", str(out)]) == 2
+    assert "different" in capsys.readouterr().out
+    issuers.write_text(saved)
+    symbols = Path(common[common.index("--symbols-file") + 1])
+    symbols.write_text(symbols.read_text() + "ZZZ\n")
     assert insider_purchases.main(["run", *common, "--out", str(out)]) == 2
     assert "different" in capsys.readouterr().out
     assert not list(out.glob("*/config.json"))

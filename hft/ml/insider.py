@@ -16,7 +16,7 @@ Qualifying rules (pre-registered in docs/specs/2026-12-28-insider-purchases-prer
 * Transactions are keyed by accession, not by owner, so a filing's qualifying owners are
   all its Officer/Director owners.
 * A *qualifying purchase line* has TRANS_CODE `P`, TRANS_ACQUIRED_DISP_CD `A`,
-  TRANS_PRICEPERSHARE > 0 and TRANS_SHARES numeric (blank or non-numeric values mean the
+  TRANS_PRICEPERSHARE > 0 and TRANS_SHARES > 0 (blank or non-numeric values mean the
   line does not qualify), and FILING_DATE - TRANS_DATE <= 30 days (a blank or unparsable
   TRANS_DATE does not qualify; a trade dated after the filing is not stale).
 * `has_purchase` iff the filing has at least one qualifying purchase line;
@@ -24,8 +24,14 @@ Qualifying rules (pre-registered in docs/specs/2026-12-28-insider-purchases-prer
 * `has_sale` iff at least one line has TRANS_CODE `S` and TRANS_ACQUIRED_DISP_CD `D`
   (no staleness or price test).
 * `trades.parquet` holds every P or S line of an event filing, once per qualifying
-  owner (accession, issuer_cik, owner_cik, code, trans_date), for the later
-  routine-versus-opportunistic classification.
+  owner (accession, issuer_cik, owner_cik, code, trans_date, filing_date, qualifying), for
+  the later routine-versus-opportunistic classification. Lines are kept whatever their
+  age: a stale (> 30 days) or blank-date P line stays in the table with `qualifying`
+  False (blank dates are stored as ""; the rules ignore unparsable dates in the history),
+  and so does every S line. `qualifying` is True only for the P lines that count toward
+  `has_purchase` (price > 0, shares > 0, acquired, within the staleness limit).
+  `filing_date` is the filing's own FILING_DATE (ISO, as in events), so the rules can
+  keep only history reported before an event.
 """
 
 from __future__ import annotations
@@ -75,7 +81,8 @@ class Filing(NamedTuple):
     purchase_value: float
     has_purchase: bool
     has_sale: bool
-    trans_months: tuple[tuple[int, str, str], ...]  # (owner cik, code, trans_date) of P/S lines
+    # (owner cik, code, trans_date or "", qualifying purchase line) of every P/S line
+    trans_months: tuple[tuple[int, str, str, bool], ...]
 
 
 def download_insider_zips(
@@ -107,10 +114,11 @@ def download_insider_zips(
             part.write_bytes(body)
             os.replace(part, path)
             stamp = datetime.now(UTC).isoformat(timespec="seconds")
-        data = path.read_bytes()
+        with open(path, "rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
         zips[name] = {
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "bytes": len(data),
+            "sha256": digest,
+            "bytes": path.stat().st_size,
             "downloaded_at": stamp
             or datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="seconds"),
         }
@@ -120,7 +128,7 @@ def download_insider_zips(
 
 def _read_tsv(data: bytes) -> pa.Table:
     """Parse one tab-delimited member with every column a nullable string."""
-    header = data.split(b"\n", 1)[0].decode("utf-8", errors="replace").rstrip("\r")
+    header = data.split(b"\n", 1)[0].decode("latin1").rstrip("\r")
     names = header.split("\t")
     return pacsv.read_csv(
         io.BytesIO(data),
@@ -198,7 +206,7 @@ def filings_from_quarter(
     value: dict[str, float] = defaultdict(float)
     bought: set[str] = set()
     sold: set[str] = set()
-    lines: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    lines: dict[str, list[tuple[str, str, bool]]] = defaultdict(list)
     columns = [
         "ACCESSION_NUMBER", "TRANS_DATE", "TRANS_CODE", "TRANS_ACQUIRED_DISP_CD",
         "TRANS_SHARES", "TRANS_PRICEPERSHARE",
@@ -209,20 +217,26 @@ def filings_from_quarter(
             continue
         code, direction = row["TRANS_CODE"], row["TRANS_ACQUIRED_DISP_CD"]
         trade_day = _day(row["TRANS_DATE"])
-        if code in ("P", "S"):
-            lines[acc].append((code, trade_day.isoformat() if trade_day else ""))
         if code == "S" and direction == "D":
             sold.add(acc)
-        if code != "P" or direction != "A":
-            continue
-        shares, price = _number(row["TRANS_SHARES"]), _number(row["TRANS_PRICEPERSHARE"])
-        filed = wanted[acc][1]
-        if shares is None or price is None or price <= 0 or trade_day is None or filed is None:
-            continue
-        if (filed - trade_day).days > MAX_STALENESS_DAYS:
-            continue
-        value[acc] += shares * price
-        bought.add(acc)
+        qualifies = False
+        if code == "P" and direction == "A":
+            shares, price = _number(row["TRANS_SHARES"]), _number(row["TRANS_PRICEPERSHARE"])
+            filed = wanted[acc][1]
+            qualifies = (
+                shares is not None
+                and price is not None
+                and shares > 0
+                and price > 0
+                and trade_day is not None
+                and filed is not None
+                and (filed - trade_day).days <= MAX_STALENESS_DAYS
+            )
+            if qualifies:
+                value[acc] += shares * price
+                bought.add(acc)
+        if code in ("P", "S"):
+            lines[acc].append((code, trade_day.isoformat() if trade_day else "", qualifies))
     result = []
     for acc in sorted(wanted):
         if not qualifying.get(acc):
@@ -241,7 +255,7 @@ def filings_from_quarter(
                 has_purchase=acc in bought,
                 has_sale=acc in sold,
                 trans_months=tuple(
-                    (owner, code, day) for owner in owner_ciks for code, day in lines[acc]
+                    (owner, code, day, ok) for owner in owner_ciks for code, day, ok in lines[acc]
                 ),
             )
         )
@@ -268,6 +282,8 @@ TRADE_SCHEMA = pa.schema(
         ("owner_cik", pa.int64()),
         ("code", pa.string()),
         ("trans_date", pa.string()),
+        ("filing_date", pa.string()),
+        ("qualifying", pa.bool_()),
     ]
 )
 
@@ -309,9 +325,11 @@ def build_events(root: Path, issuer_ciks: set[int]) -> pa.Table:
                 "owner_cik": owner,
                 "code": code,
                 "trans_date": day,
+                "filing_date": f.filing_date,
+                "qualifying": ok,
             }
             for f in filings
-            for owner, code, day in f.trans_months
+            for owner, code, day, ok in f.trans_months
         ],
         schema=TRADE_SCHEMA,
     )

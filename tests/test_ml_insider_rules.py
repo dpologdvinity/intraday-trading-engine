@@ -61,10 +61,18 @@ def _table(rows) -> pa.Table:
 
 
 def _trades(rows) -> pa.Table:
-    keys = ("accession", "issuer_cik", "owner_cik", "code", "trans_date")
-    return pa.Table.from_pylist(
-        [dict(zip(keys, r, strict=True)) for r in rows], schema=TRADE_SCHEMA
-    )
+    """Rows of (accession, issuer, owner, code, trans_date[, filing_date[, qualifying]]).
+
+    The filing date defaults to the trade date (reported at once) and `qualifying` to
+    "is a P line".
+    """
+    keys = ("accession", "issuer_cik", "owner_cik", "code", "trans_date", "filing_date")
+    out = []
+    for r in rows:
+        row = dict(zip(keys, (*r[:5], r[5] if len(r) > 5 else r[4]), strict=True))
+        row["qualifying"] = r[6] if len(r) > 6 else r[3] == "P"
+        out.append(row)
+    return pa.Table.from_pylist(out, schema=TRADE_SCHEMA)
 
 
 def _event(acc, day1, owners=(1,), filed="2019-06-10", value=0.0, symbol="AAA", cik=100):
@@ -232,3 +240,64 @@ def test_acceptance_before_first_session_dropped_and_counted():
     )
     assert [e.accession for e in events] == ["same"]
     assert counters["before_window"] == 1 and counters["missing_acceptance"] == 0
+
+
+def test_before_window_uses_the_new_york_date():
+    s = _sessions(start=date(2016, 1, 4))  # first session Monday 2016-01-04
+
+    def utc(text: str) -> int:
+        return int(datetime.fromisoformat(text).timestamp()) * NS
+
+    acceptance = {
+        "late_sunday": utc("2016-01-04T00:30:00+00:00"),  # 2016-01-03 19:30 ET
+        "monday": utc("2016-01-04T05:30:00+00:00"),  # 2016-01-04 00:30 ET
+    }
+    rows = [_row("late_sunday"), _row("monday")]
+    counters: dict = {}
+    events = events_with_timing(_table(rows), acceptance, CIKS, s, counters=counters)
+    assert [e.accession for e in events] == ["monday"]
+    assert counters["before_window"] == 1
+
+
+def test_history_only_counts_filings_made_before_the_event():
+    # Owner 1 has the 2016 and 2017 history in earlier filings; the 2018 trade happened in
+    # 2018 but was only reported after the event (filing_date 2019-07-01 > 2019-06-10).
+    early = [("h16", 100, 1, "S", "2016-03-01"), ("h17", 100, 1, "S", "2017-03-01")]
+    event = _event("e", 5, owners=(1,), filed="2019-06-10")
+    own = ("e", 100, 1, "P", "2019-06-05", "2019-06-10")
+    after = _trades([*early, ("h18", 100, 1, "S", "2018-03-01", "2019-07-01"), own])
+    assert routine_counts([event], after)["unclassifiable"] == 1
+    assert rule_b([event], after) == []
+    before = _trades([*early, ("h18", 100, 1, "S", "2018-03-01", "2019-06-09"), own])
+    assert routine_counts([event], before)["opportunistic"] == 1
+    assert rule_b([event], before) == [event]
+    same_day = _trades([*early, ("h18", 100, 1, "S", "2018-03-01", "2019-06-10"), own])
+    assert routine_counts([event], same_day)["unclassifiable"] == 1  # strictly before
+
+
+def test_anchor_uses_the_earliest_qualifying_purchase_line():
+    # The non-qualifying (stale) P line of 2018-12-20 must not set the anchor: with it the
+    # window would be 2015-2017; the qualifying line of 2019-01-05 gives 2016-2018.
+    hist = [(f"h{y}", 100, 1, "S", f"{y}-03-01") for y in (2016, 2017, 2018)]
+    trades = _trades(
+        [
+            *hist,
+            ("e", 100, 1, "P", "2018-12-20", "2019-01-10", False),
+            ("e", 100, 1, "P", "2019-01-05", "2019-01-10", True),
+        ]
+    )
+    event = _event("e", 5, owners=(1,), filed="2019-01-10")
+    assert routine_counts([event], trades)["opportunistic"] == 1
+    # Without any qualifying own line the filing date is the anchor (also 2016-2018).
+    none = _trades([*hist, ("e", 100, 1, "P", "2018-12-20", "2019-01-10", False)])
+    assert routine_counts([event], none)["opportunistic"] == 1
+
+
+def test_controls_keep_the_callers_empty_counters():
+    s = _sessions()
+    rows = [_row("a"), _row("b", buy=False, sale=True)]
+    acc = {k: _ns("2019-01-10T12:00") for k in "ab"}
+    for control in (control_any4, control_sales):
+        counters: dict = {}
+        control(_table(rows), acc, CIKS, s, counters=counters)
+        assert counters["qualifying"] > 0
