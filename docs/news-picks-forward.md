@@ -105,6 +105,9 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-23 | NBIS, MS, DIS | MS | 167.27 | 167.34 | +0.42 | +4 |
 | 2026-12-23 | NBIS, MS, DIS | NBIS | 91.54 | 95.39 | +42.11 | +421 |
 | 2026-12-24 | bot not running | - | | | | |
+| 2026-12-28 | NBIS, SNDK, MU | MU | 734.66 | 748.39 | +18.56 | +187 |
+| 2026-12-28 | NBIS, SNDK, MU | NBIS | 92.32 | 93.68 | +15.41 | +148 |
+| 2026-12-28 | NBIS, SNDK, MU | SNDK | 83.82 | 87.47 | +46.24 | +436 |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
@@ -125,5 +128,6 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-18 | +22.12 | +0.74% | +121.54 |
 | 2026-12-21 | +13.04 | +0.64% | +134.58 |
 | 2026-12-23 | +44.44 | +1.49% | +179.02 |
+| 2026-12-28 | +80.21 | +2.59% | +259.23 |
 
-Total +179.02 over 57 trades on 17 sessions.
+Total +259.23 over 60 trades on 18 sessions.
