@@ -249,9 +249,12 @@ def _edgar_refresh(earnings_root, symbols, ciks, *, since):
     A missing `SEC_EDGAR_USER_AGENT` raises `EdgarError` on the worker thread, which the
     runner journals as a failed refresh; the cached documents keep serving.
     """
-    from ..ml.earnings import EdgarClient
+    from ..ml.earnings import EdgarClient, EdgarError
 
-    client = EdgarClient(os.environ.get("SEC_EDGAR_USER_AGENT", ""))
+    agent = os.environ.get("SEC_EDGAR_USER_AGENT", "")
+    if not agent:
+        raise EdgarError("SEC_EDGAR_USER_AGENT is not set (EDGAR needs 'name email@host')")
+    client = EdgarClient(agent)
     return refresh_fundamentals(earnings_root, symbols, ciks, client, since=since)
 
 

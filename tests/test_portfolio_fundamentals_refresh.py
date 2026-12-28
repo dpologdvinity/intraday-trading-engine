@@ -56,14 +56,62 @@ def test_refresh_downloads_only_names_with_new_10k(tmp_path):
 def test_cursor_written_and_manifest_merged(tmp_path):
     _seed(tmp_path)
     before = json.loads((tmp_path / MANIFEST).read_text())
-    client = FakeEdgar({"AAPL": [], "MSFT": ["2024-07-30"]}, fail={"AAPL"})
+    client = FakeEdgar({"AAPL": [], "MSFT": ["2024-07-30"]})
     report = refresh_fundamentals(tmp_path, list(CIKS), CIKS, client, since=None)
-    assert report.failures == ["AAPL"] and report.refreshed == ["MSFT"]
+    assert report.failures == [] and report.refreshed == ["MSFT"]
     after = json.loads((tmp_path / MANIFEST).read_text())
     assert read_cursor(tmp_path) == report.cursor == after["refresh_cursor"]
     assert set(after["sha256"]) == set(before["sha256"])
     _seed(tmp_path)  # a later full download keeps the cursor
     assert read_cursor(tmp_path) == report.cursor
+
+
+def _set_cursor(root, value):
+    path = root / MANIFEST
+    manifest = json.loads(path.read_text())
+    manifest["refresh_cursor"] = value
+    path.write_text(json.dumps(manifest))
+
+
+def test_failed_submissions_get_keeps_the_old_cursor(tmp_path):
+    _seed(tmp_path)
+    _set_cursor(tmp_path, "2024-10-01")
+    client = FakeEdgar({"AAPL": [], "MSFT": ["2024-11-01"]}, version=2, fail={"AAPL"})
+    report = refresh_fundamentals(tmp_path, list(CIKS), CIKS, client, since="2024-10-01")
+    assert report.failures == ["AAPL"] and report.refreshed == ["MSFT"]
+    assert report.cursor == read_cursor(tmp_path) == "2024-10-01"
+
+
+class RefetchFails(FakeEdgar):
+    def get(self, url):
+        if "companyfacts" in url:
+            raise EdgarError("503")
+        return super().get(url)
+
+
+def test_failed_refetch_is_a_failure_and_keeps_the_cursor(tmp_path):
+    _seed(tmp_path)
+    _set_cursor(tmp_path, "2024-10-01")
+    client = RefetchFails({"AAPL": ["2024-11-01"], "MSFT": []})
+    report = refresh_fundamentals(tmp_path, list(CIKS), CIKS, client, since="2024-10-01")
+    assert report.failures == ["AAPL"] and report.refreshed == []
+    assert read_cursor(tmp_path) == "2024-10-01"
+    assert read_companyfacts(tmp_path, 320193)["version"] == 1  # old document kept
+
+
+def test_filing_on_the_cursor_day_is_refetched(tmp_path):
+    _seed(tmp_path)
+    client = FakeEdgar({"AAPL": ["2024-10-01"], "MSFT": ["2024-09-30"]}, version=2)
+    report = refresh_fundamentals(tmp_path, list(CIKS), CIKS, client, since="2024-10-01")
+    assert report.refreshed == ["AAPL"]
+
+
+def test_download_companyfacts_waits_for_the_lock(tmp_path):
+    with open(tmp_path / ".refresh.lock", "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        with pytest.raises(TimeoutError):
+            download_companyfacts(["AAPL"], tmp_path, FakeEdgar({}), lock_timeout=0)
+    assert not (tmp_path / MANIFEST).exists()
 
 
 def test_lock_timeout_reports_failure(tmp_path):

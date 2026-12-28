@@ -1265,24 +1265,32 @@ def test_step_due_once_per_iso_week(tmp_path, monkeypatch):
 def test_refresh_failure_sets_retry_and_keeps_running(tmp_path, monkeypatch):
     from hft.portfolio.fundamentals_refresh import RefreshReport
 
-    attempts = []
+    attempts, decided = [], []
 
     def fundamentals(root, symbols, ciks, *, since):
         attempts.append(since)
         if len(attempts) == 1:
             raise TimeoutError("lock busy")
+        # DAY2's retry: the trade step already decided on the failure day.
+        decided.append(runner.state["decisions"].get("momentum", {}).get("session"))
         return RefreshReport(1, [], [], "2025-01-07")
 
-    _, broker, runner, calls, sources = _accruals_runner(tmp_path, monkeypatch, fundamentals)
+    _, broker, runner, _calls, sources = _accruals_runner(tmp_path, monkeypatch, fundamentals)
     run(broker, runner, DAY2.close_ns + 60 * NS)
     first, second = _fundamentals_rows(tmp_path)
     assert first["session"] == DAY1.session_id and first["error"] == "TimeoutError: lock busy"
     assert second["session"] == DAY2.session_id and "error" not in second
     assert len(attempts) == 2 and len(sources) == 2  # the failed run kept the first source
-    assert {through for through, _ in calls["bars"]} >= {"2025-01-05", "2025-01-06"}
-    assert any(
-        r.get("type") == "shadow" or r.get("event") for r in rows(tmp_path, "momentum", "AAPL")
-    )
+    assert decided == [DAY1.session_id]  # the trade step ran on the failure day
+
+
+def test_missing_user_agent_names_the_variable(monkeypatch, tmp_path):
+    from hft.ml.earnings import EdgarError
+    from hft.trading import portfolio_runner
+
+    monkeypatch.delenv("SEC_EDGAR_USER_AGENT", raising=False)
+    with pytest.raises(EdgarError, match="SEC_EDGAR_USER_AGENT"):
+        portfolio_runner._edgar_refresh(tmp_path, ["AAPL"], {"AAPL": 1}, since=None)
 
 
 def test_no_accruals_sleeve_no_refresh(tmp_path):

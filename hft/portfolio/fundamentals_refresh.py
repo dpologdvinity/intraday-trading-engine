@@ -46,11 +46,15 @@ def read_cursor(earnings_root: Path) -> str | None:
 
 
 def _new_10k(payload: Mapping[str, Any], since: str | None) -> bool:
-    """True when the submissions `recent` block lists a 10-K filed after `since`."""
+    """True when the submissions `recent` block lists a 10-K filed on or after `since`.
+
+    Inclusive: a 10-K filed on the cursor day after that refresh ran is caught next week;
+    re-downloading an unchanged document is harmless.
+    """
     recent = payload.get("filings", {}).get("recent", {})
     forms, dates = recent.get("form", []), recent.get("filingDate", [])
     return any(
-        form == "10-K" and (since is None or filed > since)
+        form == "10-K" and (since is None or filed >= since)
         for form, filed in zip(forms, dates, strict=False)
     )
 
@@ -68,7 +72,9 @@ def refresh_fundamentals(
 
     Holds `earnings_root/.refresh.lock` throughout and raises `TimeoutError` when it cannot
     be taken within `lock_timeout` seconds. Symbols without a CIK are skipped; a symbol
-    whose submissions GET fails goes to `failures` and the rest continue. With `since`
+    whose submissions GET or companyfacts refetch fails goes to `failures` and the rest
+    continue; with any failure the cursor stays where it was (empty before the first
+    refresh) so the next run rechecks those filings. With `since`
     None every symbol with any 10-K is refreshed. The manifest is merged, never replaced.
     """
     root = Path(earnings_root)
@@ -88,16 +94,24 @@ def refresh_fundamentals(
                 continue
             if _new_10k(payload, since):
                 due.append(symbol)
+        refetch_failed: list[str] = []
         if due:
-            download_companyfacts(due, root, client, refetch=due)
-        cursor = datetime.now(UTC).date().isoformat()
+            download_companyfacts(
+                due, root, client, refetch=due, locked=True, failed=refetch_failed
+            )
+        failures += refetch_failed
+        refreshed = [s for s in due if s not in refetch_failed]
         path = root / MANIFEST
         manifest = json.loads(path.read_text()) if path.is_file() else {}
-        manifest[CURSOR_KEY] = cursor
-        temporary = path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
-        temporary.replace(path)
-    return RefreshReport(checked, due, failures, cursor)
+        if failures:  # keep the old cursor so next week rechecks the failed names
+            cursor = manifest.get(CURSOR_KEY) or ""
+        else:
+            cursor = datetime.now(UTC).date().isoformat()
+            manifest[CURSOR_KEY] = cursor
+            temporary = path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+            temporary.replace(path)
+    return RefreshReport(checked, refreshed, failures, cursor)
 
 
 class FundamentalsRefresher:

@@ -164,6 +164,9 @@ def download_companyfacts(
     *,
     since: date = SINCE,
     refetch: Sequence[str] = (),
+    locked: bool = False,
+    failed: list[str] | None = None,
+    lock_timeout: float = 600.0,
 ) -> Path:
     """Cache each symbol's companyfacts as `root/companyfacts/CIK##########.json.gz`.
 
@@ -172,8 +175,23 @@ def download_companyfacts(
     is MERGED with an existing one (earlier checksums and unknown keys such as the weekly
     `refresh_cursor` are kept, a symbol fetched now leaves `skipped`), so a partial call
     never drops entries. Symbols in `refetch` are downloaded again even when cached (a new
-    10-K was filed); a failed refetch keeps the old file. The sha256 is verified on read.
+    10-K was filed); a failed refetch keeps the old file and its symbol is appended to
+    `failed` when a list is given. The sha256 is verified on read.
+
+    Writers are serialised by `root/.refresh.lock` (`hft.ml.download.refresh_lock`); a
+    caller already holding it (the runner's weekly refresh) passes `locked=True`, since a
+    second `flock` from the same process on a new descriptor would deadlock. Raises
+    `TimeoutError` when the lock is not free within `lock_timeout` seconds.
     """
+    if not locked:
+        from hft.ml.download import refresh_lock
+
+        with refresh_lock(Path(root), lock_timeout) as acquired:
+            if not acquired:
+                raise TimeoutError(f"{root}/.refresh.lock is held by another writer")
+            return download_companyfacts(
+                symbols, root, client, since=since, refetch=refetch, locked=True, failed=failed
+            )
     base = Path(root)
     folder = base / FOLDER
     folder.mkdir(parents=True, exist_ok=True)
@@ -195,6 +213,8 @@ def download_companyfacts(
                     skipped.append(symbol)
                     continue
                 payload = None  # a failed refetch keeps the cached document
+                if failed is not None:
+                    failed.append(symbol)
             if payload is not None:
                 temporary = path.with_suffix(".gz.tmp")
                 temporary.write_bytes(gzip.compress(json.dumps(payload).encode()))
