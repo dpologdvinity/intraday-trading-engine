@@ -136,7 +136,12 @@ from ..portfolio.fundamentals_refresh import (
     read_cursor,
     refresh_fundamentals,
 )
-from ..portfolio.live_bars import load_live_bars, refresh_daily, with_today_open
+from ..portfolio.live_bars import (
+    PartialRefreshError,
+    load_live_bars,
+    refresh_daily,
+    with_today_open,
+)
 from ..portfolio.sleeve import (
     Horizon,
     SeriesSleeve,
@@ -564,6 +569,7 @@ class PortfolioRunner(OvernightRunner):
         self.last_prices = {}
         self.bars = self.today = None
         self.bars_session = self.today_session = None
+        self.partial_session = None  # session whose bars came from a partial refresh
         self.today_opens: dict[str, Decimal] = {}
         self.decided: dict[str, str] = {}  # sleeve -> session decided in this process
         self.validation_noted: set[str] = set()
@@ -853,26 +859,45 @@ class PortfolioRunner(OvernightRunner):
 
     # Bars, allocation and decisions ----------------------------------------
     def _refresh_step(self, window, now):
-        """Refresh the daily bars once per session at `refresh_time`, then rebuild them."""
+        """Refresh the daily bars once per session at `refresh_time`, then rebuild them.
+
+        A partial failure (`PartialRefreshError`: some symbols written) still loads the
+        bars, carrying each failed symbol's last stored values, journals `refresh_partial`
+        and keeps retrying every 10 minutes; a later success reloads them. A total failure
+        leaves the session without bars until a retry succeeds.
+        """
         sid = window.session_id
-        if self.bars_session == sid or not (
-            self._at(window, self.portfolio.refresh_time) <= now < window.close_ns
-        ):
+        settled = self.bars_session == sid and self.partial_session != sid
+        if settled or not (self._at(window, self.portfolio.refresh_time) <= now < window.close_ns):
             return
         key = (None, None, sid, "refresh")
         if self.clock() < self.retry_after.get(key, 0):
             return
         yesterday = date.fromisoformat(sid) - timedelta(days=1)
         symbols = list(self.portfolio.symbols)
+        partial = None
         if self.state.get("refreshed") != sid:
             try:
                 self.refresh(self.data_root, symbols, end=yesterday)
+            except PartialRefreshError as error:
+                partial = error
+                self.retry_after[key] = self.clock() + RETRY_NS
+                for log in self.logs.values():
+                    log.write(
+                        "refresh_partial",
+                        event_ns=self.clock(),
+                        failed=error.failed,
+                        succeeded=error.succeeded,
+                    )
+                if self.bars_session == sid:
+                    return  # bars already loaded from an earlier partial refresh
             except (OSError, RuntimeError, ValueError, KeyError) as error:
                 self._note(f"refresh: {error}; retrying in 10 minutes")
                 self.retry_after[key] = self.clock() + RETRY_NS
                 return
-            self.state["refreshed"] = sid
-            self.broker.save()
+            else:
+                self.state["refreshed"] = sid
+                self.broker.save()
         try:
             self.bars = self.load_bars(self.data_root, symbols, through=yesterday.isoformat())
         except (OSError, RuntimeError, ValueError, KeyError) as error:
@@ -880,6 +905,7 @@ class PortfolioRunner(OvernightRunner):
             self.retry_after[key] = self.clock() + RETRY_NS
             return
         self.bars_session, self.today, self.today_session = sid, None, None
+        self.partial_session = sid if partial is not None else None
 
     def _fundamentals_step(self, window, now):
         """Weekly point-in-time companyfacts refresh on a worker thread (module docstring).

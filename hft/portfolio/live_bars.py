@@ -38,6 +38,19 @@ from ..ml.features import _day
 from ..ml.prices import adjustment_factors
 from ..ml.universe import DATA_START, UNIVERSE
 
+
+class PartialRefreshError(HistoryError):
+    """Some symbols failed while `succeeded` others were written; the bars are loadable.
+
+    `load_live_bars` carries each failed symbol's last stored values, so the runner keeps
+    deciding on them and retries the refresh. A total failure raises plain `HistoryError`.
+    """
+
+    def __init__(self, message: str, failed: list[str], succeeded: int) -> None:
+        super().__init__(message)
+        self.failed, self.succeeded = list(failed), succeeded
+
+
 PACED_ABOVE = 100  # symbol sets up to this size keep the unpaced behaviour
 PACE_SECONDS = 0.35  # about 170 requests a minute, under the 200/min data limit
 BENCHMARKS = ("SPY", "QQQ")  # the sleeves use these as benchmarks, so they are always kept
@@ -133,8 +146,8 @@ def refresh_daily(
     the refresh is skipped, so the runner trades on the data already on disk.
 
     A `HistoryError` for one symbol (retries exhausted) is logged and the remaining
-    symbols are still refreshed; one `HistoryError` naming every failed symbol is raised
-    at the end, after the manifest rewrite, so the runner's retry still triggers while the
+    symbols are still refreshed; one error naming every failed symbol is raised at the end
+    (`PartialRefreshError` when any symbol succeeded, plain `HistoryError` otherwise), after the manifest rewrite, so the runner's retry still triggers while the
     other files are current. Above `PACED_ABOVE` symbols, download calls start at least
     `PACE_SECONDS` apart (a refresh fetches about one request per call: only the last
     stored year), keeping a 493-name refresh under Alpaca's 200 requests a minute.
@@ -178,4 +191,8 @@ def refresh_daily(
                 failed.append(symbol)
         _refresh_manifest(root)
         if failed:
-            raise HistoryError(f"daily refresh failed for {len(failed)} symbols: {failed}")
+            message = f"daily refresh failed for {len(failed)} symbols: {failed}"
+            succeeded = len(wanted) - len(failed)
+            if succeeded:
+                raise PartialRefreshError(message, failed, succeeded)
+            raise HistoryError(message)

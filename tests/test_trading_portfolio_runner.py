@@ -1320,3 +1320,28 @@ def test_shutdown_stops_a_running_refresh(tmp_path, monkeypatch):
     assert runner.refresher.thread.daemon
     runner.refresher.join(5)
     assert stops == [True]
+
+
+def test_a_partial_refresh_still_loads_bars_and_keeps_retrying(tmp_path):
+    from hft.portfolio.live_bars import PartialRefreshError
+
+    clock = Clock(PRE_OPEN)
+    error = PartialRefreshError("daily refresh failed for 1 symbols: ['BAC']", ["BAC"], 4)
+    broker, runner, calls = make(tmp_path, clock, Exchange(clock, quotes), refresh_error=error)
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    assert len(calls["bars"]) == 1 and runner.bars is not None  # loaded once, not per retry
+    assert runner.bars_session == DAY1.session_id
+    assert len(calls["refresh"]) >= 3  # retried on the 10-minute cadence
+    assert runner.state.get("refreshed") != DAY1.session_id
+    partial = [r for r in rows(tmp_path, "momentum", "AAPL") if r.get("event") == "refresh_partial"]
+    assert partial and partial[0]["failed"] == ["BAC"] and partial[0]["succeeded"] == 4
+
+
+def test_a_total_history_failure_leaves_no_bars(tmp_path):
+    from hft.history import HistoryError
+
+    clock = Clock(PRE_OPEN)
+    error = HistoryError("daily refresh failed for 5 symbols")
+    broker, runner, calls = make(tmp_path, clock, Exchange(clock, quotes), refresh_error=error)
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    assert len(calls["refresh"]) >= 3 and calls["bars"] == [] and runner.bars is None

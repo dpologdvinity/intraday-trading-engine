@@ -242,7 +242,9 @@ def test_one_failing_symbol_does_not_stop_the_others(tmp_path):
 
     (tmp_path / "manifest.json").write_text("{}\n")
     logged: list[str] = []
-    with pytest.raises(HistoryError, match="BBB"):
+    from hft.portfolio.live_bars import PartialRefreshError
+
+    with pytest.raises(PartialRefreshError, match="BBB") as caught:
         refresh_daily(
             tmp_path,
             ["AAA", "BBB", "CCC"],
@@ -254,6 +256,8 @@ def test_one_failing_symbol_does_not_stop_the_others(tmp_path):
         for folder in ("1Day", "1DayRaw"):
             assert (tmp_path / folder / symbol / "2024.parquet").exists(), (folder, symbol)
     assert any("BBB" in line and "refresh failed" in line for line in logged)
+    assert isinstance(caught.value, HistoryError)
+    assert caught.value.failed == ["BBB"] and caught.value.succeeded == 4
     assert "1Day/CCC/2024.parquet" in json.loads((tmp_path / "manifest.json").read_text())
 
 
@@ -304,3 +308,19 @@ def test_load_live_bars_tolerates_a_raw_file_one_session_stale(tmp_path):
     bars = load_live_bars(tmp_path, ["AAA", "BBB"], through="2024-01-04")
     assert bars.factors is not None and bars.factors[-1, 0] == 2.0
     assert bars.factors[:, 1].tolist() == [2.0, 2.0, 2.0]  # last known factor carried
+
+
+class _DeadClient(_Client):
+    def get(self, url: str, params: dict) -> dict:
+        from hft.history import HistoryError
+
+        raise HistoryError("history GET failed after bounded retries")
+
+
+def test_a_total_failure_raises_plain_history_error(tmp_path):
+    from hft.history import HistoryError
+    from hft.portfolio.live_bars import PartialRefreshError
+
+    with pytest.raises(HistoryError) as caught:
+        refresh_daily(tmp_path, ["AAA"], end=date(2024, 1, 4), client=_DeadClient(), log=print)
+    assert not isinstance(caught.value, PartialRefreshError)
