@@ -114,6 +114,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import time
 from datetime import date, datetime, timedelta
 from datetime import time as clock_time
@@ -130,6 +131,11 @@ from ..ideas.signals import Bars
 from ..logs import EventLog
 from ..portfolio.allocator import AllocatorLog, SleeveEvidence, allocate
 from ..portfolio.factors import FactorSource
+from ..portfolio.fundamentals_refresh import (
+    FundamentalsRefresher,
+    read_cursor,
+    refresh_fundamentals,
+)
 from ..portfolio.live_bars import load_live_bars, refresh_daily, with_today_open
 from ..portfolio.sleeve import (
     Horizon,
@@ -235,6 +241,18 @@ def load_validation(folder: Path) -> tuple[np.ndarray, float | None]:
     daily = np.array([series.daily_return(d) for d in series.dates], float)
     pbo = config.get("pbo")
     return daily, None if pbo is None else float(pbo)
+
+
+def _edgar_refresh(earnings_root, symbols, ciks, *, since):
+    """`refresh_fundamentals` with a live EDGAR client (User-Agent from the environment).
+
+    A missing `SEC_EDGAR_USER_AGENT` raises `EdgarError` on the worker thread, which the
+    runner journals as a failed refresh; the cached documents keep serving.
+    """
+    from ..ml.earnings import EdgarClient
+
+    client = EdgarClient(os.environ.get("SEC_EDGAR_USER_AGENT", ""))
+    return refresh_fundamentals(earnings_root, symbols, ciks, client, since=since)
 
 
 def filing_ciks(root: Path, file_name: str = FILINGS) -> dict[str, int]:
@@ -459,6 +477,7 @@ class PortfolioRunner(OvernightRunner):
         half_spreads=None,
         shadow_only=False,
         trials=None,
+        fundamentals=None,
     ):
         if config.strategy.name != "portfolio":
             raise ValueError("the portfolio runner trades a portfolio:<config.toml> strategy")
@@ -487,6 +506,12 @@ class PortfolioRunner(OvernightRunner):
             if s in self.universe_spreads or default is not None
         }
         self.sleeve_configs = {s.name: s for s in portfolio.sleeves}
+        # Weekly companyfacts refresh for traded accruals sleeves (`_fundamentals_step`);
+        # `fundamentals(root, symbols, ciks, *, since)` returns a `RefreshReport`.
+        self.earnings_root = EARNINGS_ROOT
+        self.accruals_ciks: dict[str, int] = {}
+        self.fundamentals = fundamentals if fundamentals is not None else _edgar_refresh
+        self.refresher: FundamentalsRefresher | None = None
         self.traders = {s.name: self._make_sleeve(s) for s in portfolio.sleeves if s.traded}
         self.keys: list[BookKey] = sorted(broker.books)
         expected = {
@@ -575,9 +600,10 @@ class PortfolioRunner(OvernightRunner):
                 spreads, names=params["names"], trend_window=params["trend_window"]
             )
         elif kind == "accruals":
+            self.accruals_ciks = filing_ciks(self.earnings_root)
             sleeve = AccrualsSleeve(
                 FactorSource.from_cache(
-                    EARNINGS_ROOT, self.portfolio.symbols, filing_ciks(EARNINGS_ROOT)
+                    self.earnings_root, self.portfolio.symbols, self.accruals_ciks
                 ),
                 top=params["top"],
                 edge_bps=validation_edge_bps(sleeve_config.validation_series),
@@ -851,6 +877,73 @@ class PortfolioRunner(OvernightRunner):
             self.retry_after[key] = self.clock() + RETRY_NS
             return
         self.bars_session, self.today, self.today_session = sid, None, None
+
+    def _fundamentals_step(self, window, now):
+        """Weekly point-in-time companyfacts refresh on a worker thread (module docstring).
+
+        A no-op without a traded accruals sleeve. Due on the first session of an ISO week
+        once the bars are rebuilt; only starting the thread and checking `done` run here,
+        so the trade step is never blocked. A failure is journaled and retried after this
+        session's close (the next session); the sleeves keep their current source.
+        """
+        sleeves = [t for t in self.traders.values() if isinstance(t, AccrualsSleeve)]
+        if not sleeves:
+            return
+        sid = window.session_id
+        week = "{}-W{:02d}".format(*date.fromisoformat(sid).isocalendar()[:2])
+        if self.refresher is None:
+            if (
+                self.bars_session != sid
+                or self.state.get("fundamentals", {}).get("week") == week
+                or now < self.retry_after.get(("fundamentals",), 0)
+            ):
+                return
+            try:
+                since = read_cursor(self.earnings_root)
+            except (OSError, ValueError) as error:
+                since = None
+                self._note(f"fundamentals cursor unreadable ({error}); checking every name")
+            self.refresher = FundamentalsRefresher(
+                self.fundamentals,
+                self.earnings_root,
+                list(self.portfolio.symbols),
+                dict(self.accruals_ciks),
+                since=since,
+            )
+            self.refresher.start()
+            return
+        if not self.refresher.done:
+            return
+        result, self.refresher = self.refresher.result, None
+        row = {"event": "fundamentals_refresh", "session": sid, "week": week}
+        if isinstance(result, BaseException):
+            row["error"] = f"{type(result).__name__}: {result}"
+            self.retry_after[("fundamentals",)] = window.close_ns  # next session
+            self._note(f"fundamentals refresh: {row['error']}; retrying next session")
+        else:
+            try:
+                for sleeve in sleeves:
+                    sleeve.replace_source(
+                        FactorSource.from_cache(
+                            self.earnings_root, self.portfolio.symbols, self.accruals_ciks
+                        )
+                    )
+            except (OSError, ValueError) as error:  # corrupt cache: keep the old source
+                row["error"] = f"{type(error).__name__}: {error}"
+                self.retry_after[("fundamentals",)] = window.close_ns
+                self._note(f"fundamentals reload: {row['error']}; retrying next session")
+            row.update(
+                checked=result.checked,
+                refreshed=list(result.refreshed),
+                failures=list(result.failures),
+                cursor=result.cursor,
+            )
+            if "error" not in row:
+                self.state["fundamentals"] = {"week": week, "session": sid}
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        with (self.log_dir / "fundamentals.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({**row, "event_ns": self.clock()}, sort_keys=True) + "\n")
+        self.broker.save()
 
     def _allocation_due(self, window) -> bool:
         saved = self.state.get("allocation")
@@ -1493,6 +1586,7 @@ class PortfolioRunner(OvernightRunner):
             self.broker.start_session()
         if window:
             self._refresh_step(window, self.clock())
+            self._fundamentals_step(window, self.clock())
             self._allocate_step(window, self.clock())
             self._trade_step(window, self.clock())
         if (

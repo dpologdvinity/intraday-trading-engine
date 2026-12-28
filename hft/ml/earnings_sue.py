@@ -158,14 +158,21 @@ def _sha256(path: Path) -> str:
 
 
 def download_companyfacts(
-    symbols: Sequence[str], root, client: EdgarClient, *, since: date = SINCE
+    symbols: Sequence[str],
+    root,
+    client: EdgarClient,
+    *,
+    since: date = SINCE,
+    refetch: Sequence[str] = (),
 ) -> Path:
     """Cache each symbol's companyfacts as `root/companyfacts/CIK##########.json.gz`.
 
     Existing files are kept. Tickers without a CIK, or whose document EDGAR refuses, are
     listed under `skipped` in `companyfacts.manifest.json` beside the folder. The manifest
-    is MERGED with an existing one (earlier checksums are kept, a symbol fetched now leaves
-    `skipped`), so a partial call never drops entries. The sha256 is verified on read.
+    is MERGED with an existing one (earlier checksums and unknown keys such as the weekly
+    `refresh_cursor` are kept, a symbol fetched now leaves `skipped`), so a partial call
+    never drops entries. Symbols in `refetch` are downloaded again even when cached (a new
+    10-K was filed); a failed refetch keeps the old file. The sha256 is verified on read.
     """
     base = Path(root)
     folder = base / FOLDER
@@ -180,19 +187,23 @@ def download_companyfacts(
             skipped.append(symbol)
             continue
         path = folder / f"CIK{cik:010d}.json.gz"
-        if not path.exists():
+        if not path.exists() or symbol in refetch:
             try:
                 payload = client.get(COMPANYFACTS_URL.format(cik=cik))
             except EdgarError:
-                skipped.append(symbol)
-                continue
-            temporary = path.with_suffix(".gz.tmp")
-            temporary.write_bytes(gzip.compress(json.dumps(payload).encode()))
-            temporary.replace(path)
+                if not path.exists():
+                    skipped.append(symbol)
+                    continue
+                payload = None  # a failed refetch keeps the cached document
+            if payload is not None:
+                temporary = path.with_suffix(".gz.tmp")
+                temporary.write_bytes(gzip.compress(json.dumps(payload).encode()))
+                temporary.replace(path)
         files[path.name] = _sha256(path)
         fetched.add(symbol)
     merged_skipped = sorted((set(previous.get("skipped", ())) - fetched) | set(skipped))
     manifest = {
+        **previous,
         "downloaded_at": datetime.now(UTC).isoformat(),
         "source": "https://data.sec.gov/api/xbrl/companyfacts/CIK##########.json",
         "since": since.isoformat(),

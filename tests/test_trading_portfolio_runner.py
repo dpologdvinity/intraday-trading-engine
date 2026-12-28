@@ -118,6 +118,7 @@ def make(
     calls=None,
     prices=None,
     refresh_error=None,
+    fundamentals=None,
 ):
     """A broker and runner on the fake exchange; `calls` records refreshes and bar loads.
 
@@ -177,6 +178,7 @@ def make(
         load_bars=load,
         shadow_only=shadow_only,
         trials=1,
+        fundamentals=fundamentals,
     )
     return broker, runner, calls
 
@@ -1208,3 +1210,86 @@ def test_edge_claim_sanity_falls_back(tmp_path, value):
     text = json.dumps({"edge_bps": value})  # NaN is written as the JSON extension NaN
     (tmp_path / "config.json").write_text(text)
     assert validation_edge_bps(tmp_path) == EDGE_BPS
+
+
+# Weekly fundamentals refresh (Task 4) ------------------------------------------------
+
+
+def _accruals_runner(tmp_path, monkeypatch, fundamentals):
+    """A runner with an accruals sleeve on an empty factor source and a fake refresh."""
+    from hft.trading import portfolio_runner
+
+    sources = []
+
+    def from_cache(root, symbols, ciks):
+        sources.append(root)
+        return portfolio_runner.FactorSource({})
+
+    monkeypatch.setattr(portfolio_runner.FactorSource, "from_cache", staticmethod(from_cache))
+    monkeypatch.setattr(portfolio_runner, "filing_ciks", lambda root: {"AAPL": 320193})
+    monkeypatch.setattr(portfolio_runner, "EARNINGS_ROOT", tmp_path / "earnings")
+    (tmp_path / "portfolio.toml").write_text(ACCRUALS)
+    write_series(tmp_path, PROBATION_SERIES)
+    clock = Clock(PRE_OPEN)
+    broker, runner, calls = make(
+        tmp_path, clock, Exchange(clock, quotes), fundamentals=fundamentals
+    )
+    return clock, broker, runner, calls, sources
+
+
+def _fundamentals_rows(tmp_path):
+    path = tmp_path / "logs" / "fundamentals.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_step_due_once_per_iso_week(tmp_path, monkeypatch):
+    from hft.portfolio.fundamentals_refresh import RefreshReport
+
+    seen = []
+
+    def fundamentals(root, symbols, ciks, *, since):
+        seen.append((root, tuple(symbols), ciks, since))
+        return RefreshReport(1, ["AAPL"], [], "2025-01-06")
+
+    _, broker, runner, calls, sources = _accruals_runner(tmp_path, monkeypatch, fundamentals)
+    run(broker, runner, DAY2.close_ns + 60 * NS)  # DAY1 and DAY2 share ISO week 2025-W02
+    assert seen == [(tmp_path / "earnings", SYMBOLS, {"AAPL": 320193}, None)]
+    (row,) = _fundamentals_rows(tmp_path)
+    assert row["event"] == "fundamentals_refresh" and row["session"] == DAY1.session_id
+    assert row["refreshed"] == ["AAPL"] and row["cursor"] == "2025-01-06" and "error" not in row
+    assert len(sources) == 2  # built once, rebuilt once after the refresh
+    assert runner.state["fundamentals"]["week"] == "2025-W02"
+    assert calls["refresh"]  # the bars refresh still ran first
+
+
+def test_refresh_failure_sets_retry_and_keeps_running(tmp_path, monkeypatch):
+    from hft.portfolio.fundamentals_refresh import RefreshReport
+
+    attempts = []
+
+    def fundamentals(root, symbols, ciks, *, since):
+        attempts.append(since)
+        if len(attempts) == 1:
+            raise TimeoutError("lock busy")
+        return RefreshReport(1, [], [], "2025-01-07")
+
+    _, broker, runner, calls, sources = _accruals_runner(tmp_path, monkeypatch, fundamentals)
+    run(broker, runner, DAY2.close_ns + 60 * NS)
+    first, second = _fundamentals_rows(tmp_path)
+    assert first["session"] == DAY1.session_id and first["error"] == "TimeoutError: lock busy"
+    assert second["session"] == DAY2.session_id and "error" not in second
+    assert len(attempts) == 2 and len(sources) == 2  # the failed run kept the first source
+    assert {through for through, _ in calls["bars"]} >= {"2025-01-05", "2025-01-06"}
+    assert any(
+        r.get("type") == "shadow" or r.get("event") for r in rows(tmp_path, "momentum", "AAPL")
+    )
+
+
+def test_no_accruals_sleeve_no_refresh(tmp_path):
+    def fundamentals(*args, **kwargs):
+        raise AssertionError("no accruals sleeve: never called")
+
+    clock = Clock(PRE_OPEN)
+    broker, runner, _ = make(tmp_path, clock, Exchange(clock, quotes), fundamentals=fundamentals)
+    run(broker, runner, DAY1.close_ns + 60 * NS)
+    assert _fundamentals_rows(tmp_path) == [] and "fundamentals" not in runner.state
