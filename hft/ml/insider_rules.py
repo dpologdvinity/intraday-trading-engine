@@ -22,8 +22,8 @@ Rules:
   traded in the purchase's transaction month; else *opportunistic*. Transaction month:
   the month of the earliest parseable `trans_date` among the filing's own P lines for
   that owner (same accession and owner in `trades`); if none exists, the filing date is
-  the proxy for both month and year. Unclassifiable owners are excluded; a filing is in B iff at least one of its
-  owners is opportunistic.
+  the proxy for both month and year. Unclassifiable owners are excluded; a filing is in
+  B iff at least one of its owners is opportunistic.
 * **C-value**: A events with filing purchase value (already summed per filing) >= $100,000.
 * **C-cluster**: A events; two filings (distinct accessions) of the same issuer whose
   day 1 values differ by at most `window` sessions and whose owner sets together hold at
@@ -34,8 +34,8 @@ Rules:
 
 Controls (reported, not trials): every original Form 4 row of the events table
 (`control_any4`; note the table holds only filings with an Officer/Director owner) and
-the rows with `has_sale` (`control_sales`), at the same timing. Pass each control its own `counters` dict (they default to a fresh
-one) so the purchase-rule counts are never mixed with control counts.
+the rows with `has_sale` (`control_sales`), at the same timing. Pass each control its
+own `counters` dict (they default to a fresh one) so the purchase-rule counts are never mixed with control counts.
 
 Picks: `picks_matrix` marks each event's day 1, so same-issuer events on one day collapse.
 """

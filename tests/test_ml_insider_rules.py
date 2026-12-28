@@ -180,11 +180,16 @@ def test_controls_use_all_rows_and_sales():
 
 
 def test_own_filing_trade_not_in_history():
+    # Anchor = own P 2019-01-05 -> window 2016-2018. The own filing's S line (2018-06-01)
+    # lies inside the window and before the filing date; only the accession filter keeps
+    # it out. Fixed code: 2018 missing -> unclassifiable. Code without the filter:
+    # 2016, 2017 and 2018 present -> classifiable.
     trades = _trades(
         [
-            ("h", 100, 1, "S", "2016-12-01"),
-            ("h", 100, 1, "S", "2017-12-01"),
-            ("e", 100, 1, "P", "2018-12-20"),
+            ("h1", 100, 1, "S", "2016-06-01"),
+            ("h2", 100, 1, "S", "2017-06-01"),
+            ("e", 100, 1, "P", "2019-01-05"),
+            ("e", 100, 1, "S", "2018-06-01"),
         ]
     )
     event = _event("e", 5, owners=(1,), filed="2019-01-10")
@@ -192,13 +197,19 @@ def test_own_filing_trade_not_in_history():
 
 
 def test_window_anchors_on_purchase_year():
-    # Own P dated 2018-12-20, filed 2019-01-10: window is 2015-2017, month December.
+    # December purchase (own P 2018-12-20) filed 2019-01-10; history in 2015-2017 only.
+    # Purchase-year window (fixed code): 2015-2017, all present -> classifiable, and March
+    # trades miss December -> opportunistic. Filing-year window (2016-2018) with the
+    # own filing excluded lacks 2018 -> unclassifiable. (Fully old code counted the own
+    # P in 2018 and also called it opportunistic; the own-filing test pins that leak.)
     trades = _trades(
-        [(f"h{y}", 100, 1, "S", f"{y}-12-01") for y in (2015, 2016, 2017)]
+        [(f"h{y}", 100, 1, "S", f"{y}-03-01") for y in (2015, 2016, 2017)]
         + [("e", 100, 1, "P", "2018-12-20")]
     )
     event = _event("e", 5, owners=(1,), filed="2019-01-10")
-    assert routine_counts([event], trades)["routine"] == 1
+    counts = routine_counts([event], trades)
+    assert counts["classifiable"] == 1 and counts["opportunistic"] == 1
+    assert rule_b([event], trades) == [event]
 
 
 def test_window_needs_the_three_preceding_years():
