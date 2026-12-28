@@ -99,6 +99,10 @@ class EdgarClient:
         """Body at `url` decoded as UTF-8 (undecodable bytes replaced); for HTML/text filings."""
         return self._fetch(url).decode("utf-8", errors="replace")
 
+    def get_bytes(self, url: str) -> bytes:
+        """Raw body at `url` (zip archives); same rate limit, host allowlist and back-off."""
+        return self._fetch(url)
+
     def _fetch(self, url: str) -> bytes:
         """Rate-limited GET of an EDGAR URL with back-off on 429/5xx; raw body bytes."""
         parts = urlsplit(url)
