@@ -74,6 +74,7 @@ def test_day0_after_close_and_weekend():
     s = _sessions()
     i = list(s.dates).index("2016-01-12")  # Tuesday
     assert day0_index(_ns("2016-01-12T10:00:00"), s) == i
+    assert day0_index(_ns("2016-01-12T09:30:00"), s) == i  # at the open: still day 0
     assert day0_index(_ns("2016-01-12T16:30:00"), s) == i + 1
     assert day0_index(_ns("2016-01-12T16:00:00"), s) == i + 1  # at the close: strictly after
     friday = list(s.dates).index("2016-07-15")  # 20:30Z is 16:30 EDT
@@ -117,12 +118,13 @@ def test_same_entry_duplicates_collapse():
         [
             ("A", "1", "8-K", _ns("2016-03-02T10:00:00")),
             ("A", "2", "8-K", _ns("2016-03-02T15:00:00")),
+            ("A", "3", "8-K", _ns("2016-03-01T16:30:00")),
         ]
     )
     picks = control_picks(f, bars, s)
     assert picks.sum() == 1
     ann = announcement_returns(f, bars, s)
-    assert np.isfinite(ann).sum() == 1
+    assert np.isfinite(ann).sum() == 1  # all three share day 0 = 03-02
 
 
 def test_missing_symbol_skipped():
@@ -138,6 +140,13 @@ def test_missing_symbol_skipped():
     picks = control_picks(f, bars, s, counts)
     assert picks.sum() == 1 and picks[:, 1].sum() == 1
     assert counts["skipped_symbols"] == 1
+    counts = {}
+    announcement_returns(f, bars, s, counts)
+    assert counts["skipped_symbols"] == 1
+    counts = {}
+    ev = {"ZZZ": [SueEvent("2016-03-31", 1, "a", 1.0, 2.0)] * 2}
+    rule_b_picks(ev, f, bars, s, 1.0, counters=counts)
+    assert counts["skipped_symbols"] == 2  # per event
 
 
 def test_rule_b_matches_first_8k_after_quarter_end():
@@ -217,3 +226,11 @@ def test_tercile_report():
     assert r["mean_excess_bp"] == pytest.approx([-1.0, 0.0, 1.0])
     assert r["counts"] == [3, 3, 3]
     assert len(r["edges"]) == 2
+
+
+def test_evaluate_variant_refuses_bars_past_development():
+    s = _sessions(1900)
+    assert s.dates[-1] > "2022-12-31"
+    bars = _bars(s)
+    with pytest.raises(ValueError, match="development bars only"):
+        evaluate_variant(bars, np.full(len(SYMBOLS), 2.0), np.zeros(bars.opens.shape, bool), hold=5)

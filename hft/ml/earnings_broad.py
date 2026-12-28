@@ -29,6 +29,7 @@ from .hold21 import cohort_series, hold_matrices, holding_series
 from .wave2 import FoldResult
 
 DEV_YEARS = tuple(range(2016, 2023))
+DEV_END = "2022-12-31"
 DAY_NS = 86_400 * 10**9
 FALLBACK_10Q_NS = 21 * 3600 * 10**9  # 21:00 UTC on the filing date, when the 10-Q row is absent
 
@@ -147,7 +148,7 @@ def rule_b_picks(
     picks = np.zeros((len(bars.dates), len(bars.symbols)), bool)
     for symbol, events in sue.items():
         if symbol not in col:
-            _count(counters, "skipped_symbols")
+            _count(counters, "skipped_symbols", len(events))
             continue
         for ev in events:
             if not ev.z > z_min:
@@ -196,10 +197,16 @@ def evaluate_variant(
     """One `FoldResult` per development year 2016-2022 (years with sessions), pooled daily
     series and dates. Entries are rows of the year; exits may read the next year's opens.
 
-    `active` marks rows with a pick that has a finite net. `extra` holds `trades`,
+    Raises ValueError unless `bars` end by 2022-12-31 (development bars only), so no exit
+    reads a reserved open. `active` marks rows with a pick that has a finite net. `extra` holds `trades`,
     `late_exits` (picks whose exit open falls past the last session) and `untradable`
     (other picks with a missing open or cost).
     """
+    if len(bars.dates) and str(bars.dates[-1]) > DEV_END:
+        raise ValueError(
+            f"development bars only: last date {bars.dates[-1]} is after {DEV_END}; "
+            "later opens are reserved and must not price a development exit"
+        )
     picks = np.asarray(picks, bool)
     h1 = hold_matrices(bars, half_spreads, hold=hold)
     h3 = hold_matrices(bars, half_spreads, hold=hold, multiple=3.0)
