@@ -547,3 +547,19 @@ allocator's probation weights. 370 trials.
 and 1.37. PBO is not estimable from two variants (None, never funds).
 **Decision.** No combined-funding proposal; the combination lever is closed. Nothing frozen or
 deployed, holdout and test years unread. Results: `docs/two-sleeve-combination-results.md`.
+
+## 2026-12-28: daily-tranche sleeves (entry-date diversification)
+
+**Idea.** The monthly sleeves realise daily Sharpes (0.63 momentum, 0.86 accruals) far below the
+harness's cohort figures (1.30, 1.37). Spreading each book over daily entry dates (tranches) might
+recover part of the gap. The spec's prior: Sharpe 1.0 to 1.2, about 3x the risk, gate unlikely.
+**Method.** Spec `docs/specs/2026-12-28-tranche-sleeves-preregistration.md`. Tranche timing r /
+r+1 / r+hold+1; three variants (momentum hold 21, accruals hold 63, equal blend); aligned monthly
+controls from a second simulate on the same bars; 1,614 sessions 2016-08-04 to 2022-12-30; 373 trials.
+**Result.** All three pass the ledger rule, none clears the gate. Momentum Sharpe 0.63 to 1.02
+(+0.39, 3x +9.29 bp/day), accruals 0.86 to 1.03 (+0.17), equal blend 1.17 with DSR 0.50 (monthly
+blend 0.88, 0.21). PBO not estimable. Caveat: the tranche signal uses the 126/21 daily lookback and
+the monthly control month-end closes, so some lift may be the signal definition.
+**Decision.** Momentum should move to daily tranches in a separate plan, after a monthly control
+on the 126/21 definition; accruals stays monthly; the real run starts on the monthly sleeve.
+Nothing frozen, holdout and test unread. Results: `docs/tranche-sleeves-results.md`.
