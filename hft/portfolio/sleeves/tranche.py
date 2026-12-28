@@ -6,8 +6,10 @@ It stays in the target list for rows `r .. r + hold - 1` and drops out at row `r
 so it is sold at `opens[r + hold + 1] = opens[d + hold]`, exactly the harness exit. Each
 live tranche holds `1 / hold` of the sleeve's capital, split equally over its names; the
 target list is the per-symbol sum over live tranches, so total weight is `live / hold <= 1`.
-The list is empty only while no tranche is live, so the backtester's "empty list on a
-month start means cash" rule never fires on a running book. See
+The list is empty only while no tranche is live and nothing was held the row before. On the
+row the last live tranche expires the sleeve returns the names it held with weight 0.0: the
+backtester treats a non-empty list as the new book (so they are sold), whereas `[]` keeps
+the book except on a month start. See
 docs/specs/2026-12-28-tranche-sleeves-preregistration.md.
 
 Rows must be visited in non-decreasing order (the backtester does); going backwards raises.
@@ -55,8 +57,15 @@ class _TrancheBook:
                 total[symbol] = total.get(symbol, 0.0) + weight
         names = set(total) | set(self._weights)
         self.turnover.append(sum(abs(total.get(n, 0.0) - self._weights.get(n, 0.0)) for n in names))
+        if total:
+            self._cached = [Target(s, w, self.edge_bps) for s, w in total.items()]
+        elif self._weights:
+            # The last live tranche just expired. `[]` would keep the backtester's book (and
+            # the live runner's), so say "sell these" with zero-weight targets for one row.
+            self._cached = [Target(s, 0.0, self.edge_bps) for s in sorted(self._weights)]
+        else:
+            self._cached = []
         self._weights = total
-        self._cached = [Target(s, w, self.edge_bps) for s, w in total.items()]
         return list(self._cached)
 
 
