@@ -253,7 +253,7 @@ def _variants(out: Path, method: str | None = None, *, controls: bool = False) -
     return names
 
 
-SLEEVE_METHODS = frozenset({"volmom", "xsec"})
+SLEEVE_METHODS = frozenset({"volmom", "xsec", "combo"})
 
 
 def _num(value: float, fmt: str, unit: str) -> str:
