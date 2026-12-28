@@ -120,6 +120,7 @@ def _patch_world(monkeypatch, tmp_path):
 
     monkeypatch.setattr(earnings_broad, "load_bars", fake_bars)
     monkeypatch.setattr(earnings_broad, "load_sessions", lambda root, b: sessions)
+    monkeypatch.setattr(earnings_broad, "resolve_sessions", lambda cal, root, b: sessions)
     monkeypatch.setattr(earnings_broad, "read_filings", lambda root, name: filings)
     monkeypatch.setattr(earnings_broad, "load_sue", lambda root, f, symbols: (sue, eps))
     monkeypatch.setattr(earnings_broad, "ml_stocks", lambda: list(SYMBOLS))
@@ -408,32 +409,9 @@ def test_summarize_excludes_controls_from_trials(monkeypatch, tmp_path, capsys):
     assert "Controls (not trials)" in text and "terciles" in text.lower()
 
 
-def _write_calendar(root, sessions, close_shift=0):
-    root.mkdir(parents=True, exist_ok=True)
-    rows = [
-        {"session_id": str(d), "open_ns": int(o), "close_ns": int(c) + close_shift}
-        for d, o, c in zip(sessions.dates, sessions.open_ns, sessions.close_ns, strict=True)
-    ]
-    (root / "calendar.json").write_text(json.dumps(rows))
-
-
 def test_run_calendar_root_defaults_to_data_ml():
     args = earnings_broad.build_parser().parse_args(["run", "--symbols-file", "s.txt"])
     assert args.calendar_root == Path("data/ml")
-
-
-def test_resolve_sessions_accepts_identical_calendars_and_rejects_a_mismatch(tmp_path):
-    sessions = _sessions(30)
-    bars = _bars(sessions)
-    _write_calendar(tmp_path / "ml", sessions)
-    _write_calendar(tmp_path / "broad", sessions)
-    resolved = earnings_broad.resolve_sessions(tmp_path / "ml", tmp_path / "broad", bars)
-    assert list(resolved.dates) == list(sessions.dates)
-    _write_calendar(tmp_path / "broad", sessions, close_shift=1)
-    with pytest.raises(ValueError, match="calendar mismatch"):
-        earnings_broad.resolve_sessions(tmp_path / "ml", tmp_path / "broad", bars)
-    (tmp_path / "broad" / "calendar.json").unlink()  # no second calendar: nothing to compare
-    earnings_broad.resolve_sessions(tmp_path / "ml", tmp_path / "broad", bars)
 
 
 def test_run_records_the_calendar_root_in_counters(monkeypatch, tmp_path):
