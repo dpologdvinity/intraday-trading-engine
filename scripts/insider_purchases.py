@@ -22,8 +22,10 @@ Implements docs/specs/2026-12-28-insider-purchases-preregistration.md.
   says OK for the same inputs (hashes recomputed) and drops pre-`FIRST_FILING` filings.
 * `summarize`: scores the variants with `hft.ml.wave2` (controls are not trials).
 
-    .venv/bin/python scripts/insider_purchases.py download --symbols-file configs/sp500-2026-12-26.txt
-    .venv/bin/python scripts/insider_purchases.py fetch-form4 --symbols-file configs/sp500-2026-12-26.txt
+    .venv/bin/python scripts/insider_purchases.py download \
+        --symbols-file configs/sp500-2026-12-26.txt
+    .venv/bin/python scripts/insider_purchases.py fetch-form4 \
+        --symbols-file configs/sp500-2026-12-26.txt
     .venv/bin/python scripts/insider_purchases.py counts --symbols-file configs/sp500-2026-12-26.txt
     .venv/bin/python scripts/insider_purchases.py run --symbols-file configs/sp500-2026-12-26.txt
     .venv/bin/python scripts/insider_purchases.py summarize --out artifacts/insider

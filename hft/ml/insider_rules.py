@@ -24,9 +24,9 @@ Rules:
   iff they traded in each of Y-3, Y-2 and Y-1; *routine* iff in each of those years they
   traded in the purchase's transaction month; else *opportunistic*. Transaction month:
   the month of the earliest parseable `trans_date` among the filing's own qualifying P
-  lines for that owner (same accession and owner, `qualifying` in `trades`); if none exists, the filing date is
-  the proxy for both month and year. Unclassifiable owners are excluded; a filing is in
-  B iff at least one of its owners is opportunistic.
+  lines for that owner (same accession and owner, `qualifying` in `trades`); if none
+  exists, the filing date is the proxy for both month and year. Unclassifiable owners are
+  excluded; a filing is in B iff at least one of its owners is opportunistic.
 * **C-value**: A events with filing purchase value (already summed per filing) >= $100,000.
 * **C-cluster**: A events; two filings (distinct accessions) of the same issuer whose
   day 1 values differ by at most `window` sessions and whose owner sets together hold at
