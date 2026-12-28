@@ -34,7 +34,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pyarrow as pa
-import pyarrow.compute
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
@@ -217,7 +217,7 @@ def download_filings(
     if path.exists():
         return path
     ciks = cik_map(client.get(TICKERS_URL))
-    rows, counts, missing, skipped = [], {}, {}, []
+    rows, counts, reports, missing, skipped = [], {}, {}, {}, []
     for symbol in symbols:
         cik = lookup_cik(ciks, symbol)
         if cik is None:
@@ -227,11 +227,13 @@ def download_filings(
         found = fetch_filings(
             client, symbol, (cik, *FORMER_CIKS.get(symbol, ())), with_reports=with_reports
         )
-        if not any(r["form"] == "8-K" for r in found):
+        events = sum(1 for r in found if r["form"] == "8-K")
+        if not events:
             missing[symbol] = "no 8-K Item 2.02 filings"
         rows += found
-        counts[symbol] = len(found)
-        print(f"{symbol:<6} {len(found):>4} filings", flush=True)
+        counts[symbol] = events
+        reports[symbol] = len(found) - events
+        print(f"{symbol:<6} {events:>4} filings", flush=True)
     folder.mkdir(parents=True, exist_ok=True)
     table = pa.Table.from_pylist(rows, schema=SCHEMA)
     temporary = path.with_suffix(".parquet.tmp")
@@ -241,7 +243,8 @@ def download_filings(
         "downloaded_at": datetime.now(UTC).isoformat(),
         "source": [TICKERS_URL, SUBMISSIONS_URL.format(name="CIK##########.json")],
         "first_filing": FIRST_FILING.isoformat(),
-        "filings": counts,
+        "filings": counts,  # 8-K Item 2.02 events per symbol
+        "reports": reports,  # 10-Q/10-K rows per symbol (with_reports only)
         "missing": missing,
         "skipped": skipped,
         "symbols": len(symbols),
@@ -270,7 +273,7 @@ def read_filings(root, file_name: str = FILE_NAME) -> pa.Table:
 
 def earnings_8k(filings: pa.Table) -> pa.Table:
     """Only the 8-K rows (drops the 10-Q/10-K rows kept `with_reports`)."""
-    return filings.filter(pa.compute.equal(filings.column("form"), "8-K"))
+    return filings.filter(pc.equal(filings.column("form"), "8-K"))
 
 
 def event_counts(filings: pa.Table) -> dict[int, int]:
@@ -380,7 +383,7 @@ def earnings_events(filings: pa.Table, news: pa.Table, symbols: Sequence[str]):
     for rows in tagged.values():
         rows.sort()
     events = []
-    for row in filings.to_pylist():
+    for row in earnings_8k(filings).to_pylist():  # report rows are never events
         if row["symbol"] not in universe:
             continue
         accepted = row["acceptance_ns"]

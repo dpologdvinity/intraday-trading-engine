@@ -284,6 +284,7 @@ def test_dotted_ticker_maps_to_dashed_cik_entry(tmp_path):
     download_filings(["BRK.B"], tmp_path, client, file_name="b.parquet")
     manifest = json.loads((tmp_path / "b.parquet.manifest.json").read_text())
     assert manifest["skipped"] == []
+    assert set(read_filings(tmp_path, "b.parquet").column("symbol").to_pylist()) == {"BRK.B"}
 
 
 def test_older_files_pages_followed(tmp_path):
@@ -304,10 +305,35 @@ def test_file_name_separates_caches(tmp_path):
 
 
 def test_with_reports_keeps_10q_rows_and_earnings_8k_filters_them(tmp_path):
-    download_filings(["AAPL"], tmp_path, FakeEdgar(), file_name="r.parquet", with_reports=True)
+    client = FakeEdgar()
+    older = client.payloads["https://data.sec.gov/submissions/CIK0000320193-submissions-001.json"]
+    client.payloads["https://data.sec.gov/submissions/CIK0000320193-submissions-001.json"] = _block(
+        *zip(
+            older["accessionNumber"],
+            older["form"],
+            older["items"],
+            older["acceptanceDateTime"],
+            older["filingDate"],
+            strict=True,
+        ),
+        ("0001-18-1", "10-K", "", "2018-02-01T10:00:00.000Z", "2018-02-01"),
+    )
+    download_filings(["AAPL"], tmp_path, client, file_name="r.parquet", with_reports=True)
     table = read_filings(tmp_path, "r.parquet")
-    assert table.column("form").to_pylist() == ["8-K", "8-K", "10-Q"]
-    assert table.column("items").to_pylist()[-1] == ""
+    assert sorted(table.column("form").to_pylist()) == ["10-K", "10-Q", "8-K", "8-K"]
+    assert set(table.column("items").to_pylist()) >= {""}
     assert earnings_8k(table).num_rows == 2
-    assert event_counts(table) == {2016: 1, 2024: 1}
-    assert json.loads((tmp_path / "r.parquet.manifest.json").read_text())["with_reports"] is True
+    assert event_counts(table) == {2016: 1, 2024: 1}  # no 2018 from the 10-K
+    manifest = json.loads((tmp_path / "r.parquet.manifest.json").read_text())
+    assert manifest["with_reports"] is True
+    assert manifest["filings"] == {"AAPL": 2}
+    assert manifest["reports"] == {"AAPL": 2}
+
+
+def test_report_rows_never_become_events():
+    accepted = _ns("2024-08-01T20:31:00+00:00")
+    filings = _filings(("AAPL", "a1", accepted))
+    reports = filings.to_pylist() + [dict(filings.to_pylist()[0], accession="q1", form="10-Q")]
+    mixed = pa.Table.from_pylist(reports, schema=SCHEMA)
+    events = earnings_events(mixed, _news(), ["AAPL"])
+    assert [e.accession for e in events] == ["a1"]
