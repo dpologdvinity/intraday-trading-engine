@@ -161,6 +161,8 @@ def handle_trade(args):
         feed="iex",
     )
     client = AlpacaClient("broker-paper")
+    if getattr(args, "check_assets", False):
+        return check_portfolio_assets(client, portfolio)
 
     def calendar():
         return calendar_from_records(fetch_calendar(client))
@@ -206,6 +208,20 @@ def _symbol_budgets(budgets) -> dict[str, Decimal]:
     if not all(isinstance(key, str) for key in budgets):
         raise ValueError("a bar strategy trades symbols, not sleeve books")
     return {key: budget for key, budget in budgets.items() if isinstance(key, str)}
+
+
+def check_portfolio_assets(client, portfolio) -> str:
+    """`--check-assets`: read-only check of a portfolio's symbols before a run.
+
+    Raises `ValueError` naming every offender (the CLI prints it and exits 1); returns a
+    one-line confirmation when all symbols can be traded.
+    """
+    from .broker import check_assets
+
+    if portfolio is None:
+        raise ValueError("--check-assets checks a portfolio:<config.toml> strategy only")
+    check_assets(client, portfolio.symbols)
+    return f"all {len(portfolio.symbols)} symbols are active, tradable, fractionable stocks"
 
 
 def _portfolio_budgets(args, strategy):

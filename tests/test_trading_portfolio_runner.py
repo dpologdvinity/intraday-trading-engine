@@ -1198,3 +1198,13 @@ def test_accruals_config_file_parses():
     assert accruals.validation_series == ROOT / "artifacts/portfolio/accruals-oos"
     assert config.multiday_drawdown == {"accruals": 0.10, "fallback": 0.10}
     assert config.allocate_weekday == 0 and accruals.shadow_when_unfunded
+
+
+@pytest.mark.parametrize("value", [float("nan"), -5.0, 0, "lots", True])
+def test_edge_claim_sanity_falls_back(tmp_path, value):
+    from hft.portfolio.sleeves.accruals import EDGE_BPS
+    from hft.trading.portfolio_runner import validation_edge_bps
+
+    text = json.dumps({"edge_bps": value})  # NaN is written as the JSON extension NaN
+    (tmp_path / "config.json").write_text(text)
+    assert validation_edge_bps(tmp_path) == EDGE_BPS

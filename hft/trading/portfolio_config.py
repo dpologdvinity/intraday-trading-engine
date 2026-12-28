@@ -97,6 +97,7 @@ KIND_PARAMS: dict[str, dict[str, int]] = {
     "accruals": {"top": 25},
     "series": {},
 }
+DEFAULT_DATA_ROOT = "data/ml"  # the one default of `data_root`, relative to the root
 SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}")
 CLOCK_TIME = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 TOP_LEVEL = frozenset(
@@ -209,7 +210,7 @@ class PortfolioConfig:
     allocate_weekday: int = 0
     multiday_drawdown: dict[str, float] = field(default_factory=dict)
     symbols: tuple[str, ...] = ()
-    data_root: Path = ROOT / "data" / "ml"
+    data_root: Path = ROOT / DEFAULT_DATA_ROOT
     half_spread_default_bps: float | None = None
 
     def __post_init__(self) -> None:
@@ -400,7 +401,7 @@ def load_config(path: Path, *, root: Path | None = None) -> PortfolioConfig:
         allocate_weekday=data.get("allocate_weekday", 0),
         multiday_drawdown=dict(drawdown),
         symbols=_symbols(data, root),
-        data_root=_data_root(data.get("data_root", "data/ml"), root),
+        data_root=_data_root(data.get("data_root", DEFAULT_DATA_ROOT), root),
         half_spread_default_bps=data.get("half_spread_default_bps"),
     )
 

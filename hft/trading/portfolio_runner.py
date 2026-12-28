@@ -112,6 +112,8 @@ is divided by `max(allocator capital, marked held value)` of the previous mark. 
 
 import asyncio
 import json
+import logging
+import math
 import time
 from datetime import date, datetime, timedelta
 from datetime import time as clock_time
@@ -158,6 +160,7 @@ from .overnight import (
 from .status import journal_paths
 
 ROOT = Path(__file__).resolve().parents[2]
+LOG = logging.getLogger(__name__)
 EARNINGS_ROOT = ROOT / "data" / "earnings"
 FILINGS = "edgar-8k-broad.parquet"
 IDEA_LEDGER = ROOT / "docs" / "research" / "idea-ledger.md"
@@ -261,12 +264,22 @@ def filing_ciks(root: Path, file_name: str = FILINGS) -> dict[str, int]:
 
 
 def validation_edge_bps(folder: Path | None) -> float:
-    """The `edge_bps` a validation series' `config.json` records, else `EDGE_BPS`."""
+    """The `edge_bps` a validation series' `config.json` records, else `EDGE_BPS` (also,
+    with a logged warning, when the recorded value is not a positive finite number)."""
     path = None if folder is None else Path(folder) / "config.json"
     if path is None or not path.is_file():
         return EDGE_BPS
     value = json.loads(path.read_text()).get("edge_bps")
-    return EDGE_BPS if value is None else float(value)
+    if value is None:
+        return EDGE_BPS
+    try:
+        edge = float(value)
+    except (TypeError, ValueError):
+        edge = math.nan
+    if isinstance(value, bool) or not (math.isfinite(edge) and edge > 0):
+        LOG.warning("%s: edge_bps %r is not a positive number; using %s", path, value, EDGE_BPS)
+        return EDGE_BPS
+    return edge
 
 
 def traded_closes(bars: Bars, row: int) -> dict[str, float]:

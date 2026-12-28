@@ -89,6 +89,8 @@ class Exchange:
         if path == "/v2/clock":
             now = self.clock()
             return {"is_open": any(w.open_ns <= now < w.close_ns for w in (DAY1, DAY2))}
+        if path.startswith("/v2/assets?"):
+            return []  # empty bulk list: every symbol is looked up by itself
         if path.startswith("/v2/assets/"):
             return {"tradable": True, "fractionable": True, "class": "us_equity"}
         if path == "/v2/positions":

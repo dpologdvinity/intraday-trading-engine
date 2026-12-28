@@ -179,3 +179,72 @@ def test_no_stream_subscription_for_portfolio_runs():
             node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
         }
         assert not any("stream" in name for name in imported), module
+
+
+GOOD_ASSET = {"status": "active", "tradable": True, "fractionable": True, "class": "us_equity"}
+
+
+class AssetClient:
+    """Read-only fake for the asset checks: a bulk list plus per-symbol records."""
+
+    def __init__(self, bulk, single=None):
+        self.bulk, self.single, self.paths = bulk, single or {}, []
+
+    def request(self, method, path, body=None):
+        from hft.broker import BrokerHTTPError
+
+        assert method == "GET" and body is None
+        self.paths.append(path)
+        if path.startswith("/v2/assets?"):
+            return [{"symbol": s, **a} for s, a in self.bulk.items()]
+        symbol = path.rsplit("/", 1)[1]
+        if symbol not in self.single:
+            raise BrokerHTTPError(404, "GET")
+        return self.single[symbol]
+
+
+def test_bulk_asset_check_one_request_and_fallback():
+    from hft.trading.broker import ASSET_LIST, asset_problems, check_assets
+
+    good = GOOD_ASSET
+    client = AssetClient({"AAPL": good, "MSFT": good})
+    check_assets(client, ["AAPL", "MSFT"])
+    assert client.paths == [ASSET_LIST]  # one request, no per-symbol lookups
+    client = AssetClient({"AAPL": good}, {"BRK.B": good})
+    assert asset_problems(client, ["AAPL", "BRK.B"]) == {}
+    assert client.paths == [ASSET_LIST, "/v2/assets/BRK.B"]  # missing from bulk: looked up
+
+
+def test_asset_check_names_every_offender():
+    from hft.trading.broker import check_assets
+
+    good = GOOD_ASSET
+    client = AssetClient({"AAPL": good, "XYZ": {**good, "fractionable": False}})
+    with pytest.raises(ValueError, match=r"2 symbol\(s\)") as caught:
+        check_assets(client, ["AAPL", "XYZ", "GONE"])
+    assert "XYZ (not fractionable)" in str(caught.value)
+    assert "GONE (no asset record)" in str(caught.value)
+
+
+def test_check_assets_cli_path(monkeypatch):
+    from hft.trading import command
+    from hft.trading.portfolio_config import load_config
+
+    portfolio = load_config(command.ROOT / "configs" / "portfolio-paper.toml")
+    good = GOOD_ASSET
+    client = AssetClient(dict.fromkeys(portfolio.symbols, good))
+    assert command.check_portfolio_assets(client, portfolio).startswith("all 68 symbols")
+    bad = AssetClient({s: good for s in portfolio.symbols if s != "AAPL"})
+    with pytest.raises(ValueError, match="AAPL"):
+        command.check_portfolio_assets(bad, portfolio)
+    with pytest.raises(ValueError, match="portfolio"):
+        command.check_portfolio_assets(client, None)
+    # The CLI flag reaches the check, prints every offender and exits non-zero.
+    from hft import broker as broker_module
+    from hft import cli
+
+    monkeypatch.setattr(cli, "_read_credentials", lambda: None)
+    monkeypatch.setattr(broker_module, "AlpacaClient", lambda mode: bad)
+    argv = ["trade", "--paper", "--strategy", "portfolio:configs/portfolio-paper.toml"]
+    assert main([*argv, "--check-assets"]) == 1
+    assert bad.paths and all(p.startswith("/v2/assets") for p in bad.paths)
