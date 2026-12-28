@@ -13,6 +13,10 @@ from ...ml.fundamentals_rank import factor_percentile
 from ..factors import FactorSource
 from ..sleeve import Horizon, SleeveView, Target
 
+# Claimed edge per 21 sessions, in bp: the pre-registered accruals-solo hold-63 result of
+# +363.6 bp per 63-session trade divided by 3. Source: docs/fundamentals-factors-results.md.
+EDGE_BPS = 121.2
+
 
 class AccrualsSleeve:
     """Equal-weight `1/len(picks)` on the `top` best-ranked (lowest accruals) names.
@@ -26,7 +30,7 @@ class AccrualsSleeve:
     horizon = Horizon.WEEKS
     hold = 21
 
-    def __init__(self, source: FactorSource, top: int = 25, edge_bps: float = 0.0):
+    def __init__(self, source: FactorSource, top: int = 25, edge_bps: float = EDGE_BPS):
         if top < 1:
             raise ValueError("top must be at least 1")
         self.source = source

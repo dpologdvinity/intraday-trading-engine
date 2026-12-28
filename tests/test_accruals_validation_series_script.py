@@ -103,13 +103,15 @@ def test_writes_sleeve_layout_with_pbo_and_edge(monkeypatch, tmp_path):
     assert config["top"] == 25 and config["symbols"] == SYMBOLS
     assert config["source"] == "scripts/accruals_validation_series.py"
     assert config["root"] == str(tmp_path)
-    # edge_bps: mean(sleeve - equal-weight gross open-to-open) * 21 * 1e4 on the same rows.
+    assert config["edge_bps"] == 121.2 and "363.6" in config["edge_bps_source"]
+    # realised excess: mean(sleeve - equal-weight gross open-to-open) * 21 * 1e4, same rows.
     bars = _bars()
     with np.errstate(invalid="ignore"):
         gross = np.zeros(len(bars.dates))
         gross[1:] = np.mean(bars.opens[1:] / bars.opens[:-1] - 1, axis=1)
     held = gross[len(gross) - len(daily) :]
-    assert config["edge_bps"] == pytest.approx(float(np.mean(daily - held)) * 21 * 1e4)
+    realised = float(np.mean(daily - held)) * 21 * 1e4
+    assert config["realised_excess_bps_21"] == pytest.approx(realised)
 
 
 def test_series_starts_at_first_position_and_stops_before_2025(monkeypatch, tmp_path):
@@ -134,3 +136,19 @@ def test_prints_sign_verdict(monkeypatch, tmp_path, capsys):
     mean = float(line.split("mean_bp_per_session=")[1].split()[0])
     verdict = line.split()[-1]
     assert verdict == ("POSITIVE" if mean > 0 else "NOT_POSITIVE")
+
+
+def test_sleeve_claims_the_fixed_edge_in_both_runs(monkeypatch, tmp_path):
+    script = _module()
+    claimed = []
+    real = script.AccrualsSleeve
+
+    def spy(*args, **kwargs):
+        sleeve = real(*args, **kwargs)
+        claimed.append(sleeve.expected_edge_bps)
+        return sleeve
+
+    monkeypatch.setattr(script, "AccrualsSleeve", spy)
+    _, out, _ = _run(script, monkeypatch, tmp_path)
+    assert claimed == [121.2, 121.2]  # 1x and 3x runs
+    assert len(np.load(out / "oos-daily.npy")) > 0  # the gate passes the default claim
