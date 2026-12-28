@@ -9,7 +9,8 @@ Timing (identical to the earnings test): day 0 = first session whose close is st
 after the filing's EDGAR acceptance; entry = open of day 1 = day 0 + 1. Filings without
 an acceptance record are dropped and counted (`missing_acceptance`, out of
 `qualifying`); issuers outside the CIK map are counted `unknown_issuer`; filings whose
-day 1 lies past the data are counted `past_data`.
+day 1 lies past the data are counted `past_data`; filings accepted (New York date) before the first session are
+counted `before_window` and dropped.
 
 Rules:
 
@@ -43,13 +44,16 @@ Picks: `picks_matrix` marks each event's day 1, so same-issuer events on one day
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import NamedTuple
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pyarrow as pa
 
 from hft.ml.earnings_broad import Sessions, day0_index
+
+_NY = ZoneInfo("America/New_York")
 
 
 class Event(NamedTuple):
@@ -80,10 +84,11 @@ def _timed(
     """Rows selected by boolean `column` (None = all) with their day 1."""
     rows = events.to_pylist()
     counters.setdefault("qualifying", 0)
-    for key in ("unknown_issuer", "missing_acceptance", "past_data"):
+    for key in ("unknown_issuer", "missing_acceptance", "past_data", "before_window"):
         counters.setdefault(key, 0)
     result: list[Event] = []
     n = len(sessions.dates)
+    first_day = date.fromisoformat(str(sessions.dates[0])) if n else None
     for row in rows:
         if column is not None and not row[column]:
             continue
@@ -95,6 +100,10 @@ def _timed(
         stamp = acceptance.get(row["accession"])
         if stamp is None:
             _count(counters, "missing_acceptance")
+            continue
+        accepted = datetime.fromtimestamp(int(stamp) / 1e9, UTC).astimezone(_NY).date()
+        if first_day is not None and accepted < first_day:
+            _count(counters, "before_window")  # accepted before the first stored session
             continue
         day0 = day0_index(int(stamp), sessions)
         if day0 is None or day0 + 1 >= n:

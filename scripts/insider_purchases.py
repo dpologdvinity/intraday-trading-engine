@@ -3,15 +3,20 @@
 Implements docs/specs/2026-12-28-insider-purchases-preregistration.md.
 
 * `download`: SEC Form 3/4/5 data-set zips and `events.parquet` / `trades.parquet`
-  (issuer CIKs from the symbols file via EDGAR's company_tickers.json).
+  (issuer CIKs from the symbols file via EDGAR's company_tickers.json). The symbol -> CIK
+  map is saved as `issuers.json` beside them; `counts` and `run` use that file as the
+  issuer map. When two universe symbols share a CIK (GOOG/GOOGL) the CIK maps to the symbol
+  that appears FIRST in the symbols file.
 * `fetch-form4`: Form 4 acceptance times for the universe (cache
   `data/earnings/edgar-form4-broad.parquet`).
 * `counts`: events per year, issuers, routine/opportunistic counts, purchase-value
   quantiles and the missing-acceptance share with the 1% STOP verdict. Never loads
-  prices or the calendar; writes `counts.json`.
+  prices or the calendar; writes `counts.json` with the sha256 of its inputs. The Form 4
+  cache starts at `FIRST_FILING`, so earlier filings are rule-B history only: they are
+  reported separately and are neither in the denominator nor counted as missing.
 * `run`: 8 pre-registered variants (rules A, B, C-value, C-cluster x holds 21, 63) plus
   two controls (any Form 4, sales) on development bars; refuses unless `counts.json`
-  says OK.
+  says OK for the same inputs (hashes recomputed) and drops pre-`FIRST_FILING` filings.
 * `summarize`: scores the variants with `hft.ml.wave2` (controls are not trials).
 
     .venv/bin/python scripts/insider_purchases.py download --symbols-file configs/sp500-2026-12-26.txt
@@ -22,6 +27,7 @@ Implements docs/specs/2026-12-28-insider-purchases-preregistration.md.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -29,6 +35,7 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +43,7 @@ sys.path.insert(0, str(ROOT))
 
 from hft.ideas.harness import load_bars
 from hft.ml.earnings import (
+    FIRST_FILING,
     TICKERS_URL,
     EdgarClient,
     acceptance_by_accession,
@@ -63,6 +71,7 @@ from hft.ml.universe import read_symbol_file
 from hft.ml.wave2 import controls_table, wave2_summarize, write_json_atomic, write_variant
 
 FORM4_FILE = "edgar-form4-broad.parquet"
+ISSUERS_FILE = "issuers.json"
 MAX_MISSING_SHARE = 0.01  # more filings than this without an acceptance time stops the run
 RULES = ("A", "B", "C-value", "C-cluster")
 HOLDS = (21, 63)
@@ -87,6 +96,7 @@ def download(args: argparse.Namespace, client: EdgarClient | None = None) -> int
     symbols = read_symbol_file(args.symbols_file)
     client = client or _client()
     ciks = _symbol_ciks(client, symbols)
+    write_json_atomic(args.insider_root / ISSUERS_FILE, ciks, indent=2, sort_keys=True)
     download_insider_zips(args.insider_root, client, quarters=QUARTERS)
     events = build_events(args.insider_root, set(ciks.values()))
     print(f"{len(ciks)} of {len(symbols)} symbols mapped, {events.num_rows} events")
@@ -112,14 +122,43 @@ def _load_tables(insider_root: Path):
     )
 
 
-def _form4(earnings_root: Path):
-    """`(acceptance by accession, cik -> symbol)` from the cached Form 4 filings."""
-    table = read_filings(earnings_root, FORM4_FILE)
-    rows = table.select(["symbol", "cik"]).to_pydict()
-    seen: dict[int, Counter] = {}
-    for symbol, cik in zip(rows["symbol"], rows["cik"], strict=True):
-        seen.setdefault(int(cik), Counter())[symbol] += 1
-    return acceptance_by_accession(table), {c: n.most_common(1)[0][0] for c, n in seen.items()}
+def _issuer_map(insider_root: Path, symbols: list[str]) -> dict[int, str] | None:
+    """CIK -> symbol from `issuers.json`, restricted to `symbols`; None if the file is missing.
+
+    A CIK shared by two symbols maps to the one that appears first in `symbols`.
+    """
+    path = insider_root / ISSUERS_FILE
+    if not path.exists():
+        return None
+    saved = json.loads(path.read_text())
+    result: dict[int, str] = {}
+    for symbol in symbols:
+        if symbol in saved:
+            result.setdefault(int(saved[symbol]), symbol)
+    return result
+
+
+def _acceptance(earnings_root: Path) -> dict[str, int]:
+    """Accession -> acceptance ns from the cached Form 4 filings."""
+    return acceptance_by_accession(read_filings(earnings_root, FORM4_FILE))
+
+
+def _sha256(path: Path) -> str | None:
+    """Streaming sha256 of a file, None when it does not exist."""
+    if not path.exists():
+        return None
+    with open(path, "rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _inputs(args: argparse.Namespace) -> dict:
+    """Paths and sha256 of the two inputs the verdict depends on."""
+    events = args.insider_root / "events.parquet"
+    form4 = args.earnings_root / FORM4_FILE
+    return {
+        "events": {"path": str(events), "sha256": _sha256(events)},
+        "acceptance": {"path": str(form4), "sha256": _sha256(form4)},
+    }
 
 
 # counts ------------------------------------------------------------------------------------
@@ -127,14 +166,19 @@ def _form4(earnings_root: Path):
 
 def counts(args: argparse.Namespace) -> int:
     """Write `counts.json` (no prices, no calendar) and print the verdict."""
+    cik_to_symbol = _issuer_map(args.insider_root, read_symbol_file(args.symbols_file))
+    if cik_to_symbol is None:
+        print(f"error: {args.insider_root / ISSUERS_FILE} missing; run `download` first")
+        return 2
     events, trades = _load_tables(args.insider_root)
-    acceptance, cik_to_symbol = _form4(args.earnings_root)
-    symbols = set(read_symbol_file(args.symbols_file))
-    cik_to_symbol = {c: s for c, s in cik_to_symbol.items() if s in symbols}
+    acceptance = _acceptance(args.earnings_root)
     rows = [r for r in events.to_pylist() if r["has_purchase"]]
     mapped = [r for r in rows if int(r["issuer_cik"]) in cik_to_symbol]
-    missing = sum(1 for r in mapped if r["accession"] not in acceptance)
-    share = missing / len(mapped) if mapped else 0.0
+    first = FIRST_FILING.isoformat()
+    # The acceptance cache starts at FIRST_FILING: earlier filings are rule-B history only.
+    in_window = [r for r in mapped if r["filing_date"] >= first]
+    missing = sum(1 for r in in_window if r["accession"] not in acceptance)
+    share = missing / len(in_window) if in_window else 0.0
     values = np.array([float(r["purchase_value"] or 0.0) for r in rows], float)
     quantiles = None
     if values.size:
@@ -162,9 +206,11 @@ def counts(args: argparse.Namespace) -> int:
         "issuers": len({int(r["issuer_cik"]) for r in rows}),
         "routine": routine_counts(typed, trades),
         "purchase_value_quantiles": quantiles,
-        "qualifying_after_issuer_map": len(mapped),
+        "qualifying_after_issuer_map": len(in_window),
+        "history_filings_before_first_filing": len(mapped) - len(in_window),
         "missing_acceptance": missing,
         "missing_acceptance_share": share,
+        "inputs": _inputs(args),
         "verdict": "STOP" if share > MAX_MISSING_SHARE else "OK",
     }
     args.out.mkdir(parents=True, exist_ok=True)
@@ -198,12 +244,22 @@ def run(args: argparse.Namespace) -> int:
     if not path.exists():
         print(f"error: {path} missing; run `counts` first")
         return 2
-    if json.loads(path.read_text()).get("verdict") != "OK":
+    recorded = json.loads(path.read_text())
+    if recorded.get("verdict") != "OK":
         print("error: counts verdict is not OK (missing acceptance times); fix before running")
         return 2
+    if recorded.get("inputs") != _inputs(args) or _inputs(args)["acceptance"]["sha256"] is None:
+        print("error: counts.json was made from different (or missing) inputs; rerun `counts`")
+        return 2
     symbols = read_symbol_file(args.symbols_file)
+    cik_to_symbol = _issuer_map(args.insider_root, symbols)
+    if cik_to_symbol is None:
+        print(f"error: {args.insider_root / ISSUERS_FILE} missing; run `download` first")
+        return 2
     events, trades = _load_tables(args.insider_root)
-    acceptance, cik_to_symbol = _form4(args.earnings_root)
+    acceptance = _acceptance(args.earnings_root)
+    total = events.num_rows
+    events = events.filter(pc.greater_equal(events.column("filing_date"), FIRST_FILING.isoformat()))
     bars = load_bars(args.root, symbols, "development")
     sessions = resolve_sessions(args.calendar_root, args.root, bars)
     spreads = universe_half_spreads(bars.symbols, args.half_spread_default)
@@ -213,6 +269,7 @@ def run(args: argparse.Namespace) -> int:
         "any4": {},
         "sales": {},
         "calendar_root": str(args.calendar_root),
+        "filings_before_first_filing_excluded": total - events.num_rows,
     }
 
     def score(name, config, picked):

@@ -221,3 +221,14 @@ def test_window_needs_the_three_preceding_years():
 def test_joint_then_solo_filing_clusters():
     events = [_event("a", 10, owners=(1, 2)), _event("b", 12, owners=(1,))]
     assert [e.accession for e in rule_c_cluster(events)] == ["b"]
+
+
+def test_acceptance_before_first_session_dropped_and_counted():
+    s = _sessions()  # first session 2019-01-02
+    acceptance = {"early": _ns("2019-01-01T12:00"), "same": _ns("2019-01-02T08:00")}
+    counters: dict = {}
+    events = events_with_timing(
+        _table([_row("early"), _row("same")]), acceptance, CIKS, s, counters=counters
+    )
+    assert [e.accession for e in events] == ["same"]
+    assert counters["before_window"] == 1 and counters["missing_acceptance"] == 0
