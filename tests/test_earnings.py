@@ -15,8 +15,10 @@ from hft.ml.earnings import (
     acceptance_ns,
     cik_map,
     download_filings,
+    earnings_8k,
     earnings_events,
     earnings_filings,
+    event_counts,
     first_close_after,
     first_open_after,
     parse_eps_headline,
@@ -265,3 +267,47 @@ def test_entry_after_a_pre_open_report_is_that_morning_after_the_close_the_next(
     assert first_close_after(closes[0], closes) == 1  # at the close: the next session
     assert first_close_after(after_close, closes) == 1
     assert datetime.fromtimestamp(after_close / 1e9, UTC).hour == 20
+
+
+def test_unknown_ticker_counted(tmp_path):
+    download_filings(["AAPL", "ZZZZ"], tmp_path, FakeEdgar(), file_name="b.parquet")
+    manifest = json.loads((tmp_path / "b.parquet.manifest.json").read_text())
+    assert manifest["skipped"] == ["ZZZZ"]
+    assert manifest["symbols"] == 2
+    assert list(manifest["filings"]) == ["AAPL"]
+
+
+def test_dotted_ticker_maps_to_dashed_cik_entry(tmp_path):
+    client = FakeEdgar()
+    key = "https://www.sec.gov/files/company_tickers.json"
+    client.payloads[key]["1"] = {"cik_str": 320193, "ticker": "BRK-B", "title": "x"}
+    download_filings(["BRK.B"], tmp_path, client, file_name="b.parquet")
+    manifest = json.loads((tmp_path / "b.parquet.manifest.json").read_text())
+    assert manifest["skipped"] == []
+
+
+def test_older_files_pages_followed(tmp_path):
+    client = FakeEdgar()
+    download_filings(["AAPL"], tmp_path, client, file_name="b.parquet")
+    table = read_filings(tmp_path, "b.parquet")
+    assert table.column("accession").to_pylist() == ["0001-16-1", "0001-24-1"]
+    assert "CIK0000320193-submissions-001.json" in " ".join(client.calls)
+
+
+def test_file_name_separates_caches(tmp_path):
+    download_filings(["AAPL"], tmp_path, FakeEdgar())
+    download_filings(["AAPL", "ZZZZ"], tmp_path, FakeEdgar(), file_name="edgar-8k-broad.parquet")
+    assert read_filings(tmp_path).num_rows == 2
+    assert read_filings(tmp_path, "edgar-8k-broad.parquet").num_rows == 2
+    assert (tmp_path / "manifest.json").exists()
+    assert (tmp_path / "edgar-8k-broad.parquet.manifest.json").exists()
+
+
+def test_with_reports_keeps_10q_rows_and_earnings_8k_filters_them(tmp_path):
+    download_filings(["AAPL"], tmp_path, FakeEdgar(), file_name="r.parquet", with_reports=True)
+    table = read_filings(tmp_path, "r.parquet")
+    assert table.column("form").to_pylist() == ["8-K", "8-K", "10-Q"]
+    assert table.column("items").to_pylist()[-1] == ""
+    assert earnings_8k(table).num_rows == 2
+    assert event_counts(table) == {2016: 1, 2024: 1}
+    assert json.loads((tmp_path / "r.parquet.manifest.json").read_text())["with_reports"] is True
