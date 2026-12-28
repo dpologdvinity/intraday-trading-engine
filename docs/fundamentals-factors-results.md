@@ -125,7 +125,8 @@ own sleeve spec.
 - **Per-filing aliases.** The amendment changed alias resolution from per company to per
   representative filing before any run, so the coverage counts above differ from the pre-scan.
 - **Untradable picks.** Zero in every variant. The solo variants hold 42,450 trades, which is
-  1,698 entry days times 25; asset growth has 41,956, so the cause was not traced, and the untradable count is still zero.
+  1,698 entry days times 25; asset growth has 41,956 because it needs a prior-year assets value, so on early
+  sessions fewer than 25 names carry a score and the cohort is smaller; the untradable count is still zero.
 - **Ranked sets differ.** Gross profitability ranks about 260 to 350 names, the others about 420
   to 475.
 - **PBO.** 0.58 over the ten variants, per-session basis; the two controls are outside it.
