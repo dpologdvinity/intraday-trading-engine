@@ -11,7 +11,7 @@ where both sleeves have a non-zero daily value, saves `series.npz` and `summary.
 Series semantics: daily open-to-open returns (see `hft/portfolio/backtest.py`). Excess is
 blend minus the equal-weight gross holding series. Interval convention: two-sided moving
 block bootstrap of the mean with quantiles (1 - level) / 2 and 1 - (1 - level) / 2, i.e.
-`level=0.9875` is the same 98.75% interval `hft.ml.wave2` computes (`LEVEL = 98.75`
+`level=98.75` is the same 98.75% interval `hft.ml.wave2` computes (`LEVEL = 98.75`
 percent, percentiles (100 - level) / 2 and 100 - that). Interval bounds are stored in
 return units per day (`ledger_row` multiplies by 1e4).
 
@@ -33,6 +33,7 @@ sys.path.insert(0, str(ROOT))
 
 from hft.ideas.harness import append_ledger_row, ledger_trials, load_bars
 from hft.ml.evaluate import deflated_sharpe
+from hft.ml.rule_tests import block_interval
 from hft.ml.sleeve_search import universe_half_spreads
 from hft.ml.universe import read_symbol_file
 from hft.ml.wave2 import LEDGER, ledger_row, write_json_atomic
@@ -45,7 +46,7 @@ from hft.portfolio.sleeves.momentum import MomentumSleeve
 SPLIT = "development"
 WINDOW = 126
 TRADING_DAYS = 252
-LEVEL = 0.9875
+LEVEL_PCT = 98.75  # percent, as hft.ml.wave2.LEVEL
 CONTROLS = ("momentum", "accruals", "fallback")
 
 
@@ -92,27 +93,13 @@ def sharpe(e) -> float:
     return float(e.mean() / sd * np.sqrt(TRADING_DAYS)) if sd > 0 else 0.0
 
 
-def block_bootstrap_ci(e, block: int = 21, level: float = LEVEL, n: int = 10000, seed: int = 0):
+def block_bootstrap_ci(e, block: int = 21, level: float = LEVEL_PCT, seed: int = 0):
     """Two-sided moving-block bootstrap interval (low, high) of the mean of `e`.
 
-    Quantiles are (1 - level) / 2 and 1 - (1 - level) / 2 of the resampled means, the same
-    convention as `hft.ml.rule_tests.block_interval` with wave2's `LEVEL` (98.75 percent).
+    Delegates to `hft.ml.rule_tests.block_interval` (10,000 resamples, percentiles
+    (100 - level) / 2 and 100 - that), with `level` in percent as wave2's `LEVEL` (98.75).
     """
-    e = np.asarray(e, float)
-    size = len(e)
-    if size < block:
-        return float("nan"), float("nan")
-    rng = np.random.default_rng(seed)
-    count = -(-size // block)
-    means = np.empty(n)
-    step = 1000
-    for lo in range(0, n, step):
-        k = min(step, n - lo)
-        starts = rng.integers(0, size - block + 1, size=(k, count))
-        index = (starts[..., None] + np.arange(block)).reshape(k, -1)[:, :size]
-        means[lo : lo + k] = e[index].mean(axis=1)
-    tail = (1 - level) / 2 * 100
-    low, high = np.percentile(means, [tail, 100 - tail])
+    low, high = block_interval(e, np.random.default_rng(seed), block=block, level=level)
     return float(low), float(high)
 
 
@@ -123,6 +110,7 @@ def per_year_bp(dates, e) -> dict[str, float]:
 
 
 def _variant_id(config: dict) -> str:
+    """12-hex id: sha256 of the config as sorted-key JSON."""
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:12]
 
 
