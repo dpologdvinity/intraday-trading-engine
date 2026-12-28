@@ -12,6 +12,7 @@ from hft.ml.earnings import (
     SCHEMA,
     EdgarClient,
     EdgarError,
+    acceptance_by_accession,
     acceptance_ns,
     cik_map,
     download_filings,
@@ -346,3 +347,65 @@ def test_get_text_returns_the_decoded_body_and_keeps_the_host_guard():
     assert client.get_text("https://www.sec.gov/Archives/edgar/data/1/2/a.htm").startswith("EPS")
     with pytest.raises(EdgarError):
         client.get_text("https://example.com/a.htm")
+
+
+def _form4_client():
+    """AAPL with Form 4, 4/A, 8-K rows on the recent block and two older pages."""
+    client = FakeEdgar()
+    base = "https://data.sec.gov/submissions/"
+    client.payloads[base + "CIK0000320193.json"] = {
+        "filings": {
+            "recent": _block(
+                ("f4-24-1", "4", "", "2024-05-01T21:00:05.000Z", "2024-05-01"),
+                ("f4-24-2", "4/A", "", "2024-05-02T21:00:00.000Z", "2024-05-02"),
+                ("0001-24-1", "8-K", "2.02", "2024-08-01T20:30:41.000Z", "2024-08-01"),
+            ),
+            "files": [
+                {"name": "CIK0000320193-submissions-001.json", "filingTo": "2022-12-31"},
+                {"name": "CIK0000320193-submissions-002.json", "filingTo": "2018-12-31"},
+            ],
+        }
+    }
+    client.payloads[base + "CIK0000320193-submissions-001.json"] = _block(
+        ("f4-22-1", "4", "", "2022-03-01T14:00:00.000Z", "2022-03-01"),
+        ("f4-22-2", "10-Q", "", "2022-03-02T14:00:00.000Z", "2022-03-02"),
+    )
+    client.payloads[base + "CIK0000320193-submissions-002.json"] = _block(
+        ("f4-18-1", "4", "", "2018-03-01T14:00:00.000Z", "2018-03-01"),
+        ("f4-15-1", "4", "", "2015-03-01T14:00:00.000Z", "2015-03-01"),  # before FIRST_FILING
+    )
+    return client
+
+
+def test_forms_filter_keeps_only_form_4_and_follows_pages(tmp_path):
+    client = _form4_client()
+    download_filings(["AAPL"], tmp_path, client, file_name="f4.parquet", forms=("4",))
+    table = read_filings(tmp_path, "f4.parquet")
+    assert table.column("accession").to_pylist() == ["f4-18-1", "f4-22-1", "f4-24-1"]
+    assert set(table.column("form").to_pylist()) == {"4"}  # no 4/A, 8-K or 10-Q
+    assert set(table.column("items").to_pylist()) == {""}
+    assert any("submissions-002" in c for c in client.calls)
+    manifest = json.loads((tmp_path / "f4.parquet.manifest.json").read_text())
+    assert manifest["forms"] == ["4"]
+    assert manifest["filings"] == {"AAPL": 3}
+
+
+def test_default_behaviour_unchanged_without_forms(tmp_path):
+    download_filings(["AAPL"], tmp_path, _form4_client())
+    table = read_filings(tmp_path)
+    assert table.column("accession").to_pylist() == ["0001-24-1"]
+    assert json.loads((tmp_path / "manifest.json").read_text())["forms"] is None
+
+
+def test_forms_and_with_reports_together_is_an_error(tmp_path):
+    with pytest.raises(ValueError):
+        download_filings(["AAPL"], tmp_path, FakeEdgar(), forms=("4",), with_reports=True)
+    assert not list(tmp_path.iterdir())
+
+
+def test_acceptance_by_accession_maps_each_filing():
+    table = pa.Table.from_pylist(earnings_filings("AAPL", 320193, [RECENT, OLDER]), schema=SCHEMA)
+    assert acceptance_by_accession(table) == {
+        "0001-16-1": _ns("2016-01-26T21:31:00+00:00"),
+        "0001-24-1": _ns("2024-08-01T20:30:41+00:00"),
+    }

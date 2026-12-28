@@ -143,13 +143,21 @@ REPORT_FORMS = frozenset({"10-Q", "10-K"})
 
 
 def earnings_filings(
-    symbol: str, cik: int, blocks: Sequence[dict], *, with_reports: bool = False
+    symbol: str,
+    cik: int,
+    blocks: Sequence[dict],
+    *,
+    with_reports: bool = False,
+    forms: tuple[str, ...] | None = None,
 ) -> list[dict]:
     """8-K filings with Item 2.02 from columnar submission blocks (`filings.recent` and
     the older `filings.files` pages), from FIRST_FILING on, oldest first.
 
     With `with_reports` every 10-Q and 10-K filing is kept too (items empty), so a
     control that enters at a quarterly report has its acceptance times.
+
+    With `forms` the 8-K rule is replaced: exactly the filings whose form string is in
+    `forms` are kept (items empty). `4/A` is a different string, so `("4",)` excludes it.
     """
     rows = {}
     for block in blocks:
@@ -162,7 +170,11 @@ def earnings_filings(
             strict=True,
         )
         for accession, form, items, accepted, filed in columns:
-            if form in REPORT_FORMS and with_reports:
+            if forms is not None:
+                if form not in forms:
+                    continue
+                items = ""
+            elif form in REPORT_FORMS and with_reports:
                 items = ""
             elif form != "8-K" or "2.02" not in [i.strip() for i in items.split(",")]:
                 continue
@@ -181,10 +193,16 @@ def earnings_filings(
 
 
 def fetch_filings(
-    client: EdgarClient, symbol: str, ciks: Sequence[int], *, with_reports: bool = False
+    client: EdgarClient,
+    symbol: str,
+    ciks: Sequence[int],
+    *,
+    with_reports: bool = False,
+    forms: tuple[str, ...] | None = None,
 ) -> list[dict]:
     """Every 8-K Item 2.02 filing (and, with `with_reports`, every 10-Q/10-K) of one
-    company under any of its registrants, following older pages as needed."""
+    company under any of its registrants, following older pages as needed. With `forms`
+    every filing of those forms instead (every older page is followed, none is capped)."""
     rows = []
     for cik in ciks:
         submissions = client.get(SUBMISSIONS_URL.format(name=f"CIK{cik:010d}.json"))
@@ -193,7 +211,7 @@ def fetch_filings(
         for page in filings.get("files", []):
             if page["filingTo"] >= FIRST_FILING.isoformat():
                 blocks.append(client.get(SUBMISSIONS_URL.format(name=page["name"])))
-        rows += earnings_filings(symbol, cik, blocks, with_reports=with_reports)
+        rows += earnings_filings(symbol, cik, blocks, with_reports=with_reports, forms=forms)
     return sorted(rows, key=lambda r: (r["acceptance_ns"], r["accession"]))
 
 
@@ -218,13 +236,19 @@ def download_filings(
     *,
     file_name: str = FILE_NAME,
     with_reports: bool = False,
+    forms: tuple[str, ...] | None = None,
 ) -> Path:
     """Fetch and cache the filings once; an existing cache is kept as it is.
 
     `file_name` names the parquet cache (its manifest sits beside it), so several
     symbol lists coexist. Former registrants (`FORMER_CIKS`) are consulted only for the
     names that have one. Tickers EDGAR does not know are listed under `skipped`.
+
+    `forms` (for example `("4",)`) stores exactly the filings of those forms instead of
+    the 8-K Item 2.02 rule; it cannot be combined with `with_reports`.
     """
+    if forms is not None and with_reports:
+        raise ValueError("forms and with_reports cannot be combined")
     folder = Path(root)
     path = folder / file_name
     if path.exists():
@@ -238,11 +262,17 @@ def download_filings(
             skipped.append(symbol)
             continue
         found = fetch_filings(
-            client, symbol, (cik, *FORMER_CIKS.get(symbol, ())), with_reports=with_reports
+            client,
+            symbol,
+            (cik, *FORMER_CIKS.get(symbol, ())),
+            with_reports=with_reports,
+            forms=forms,
         )
-        events = sum(1 for r in found if r["form"] == "8-K")
+        events = len(found) if forms is not None else sum(1 for r in found if r["form"] == "8-K")
         if not events:
-            missing[symbol] = "no 8-K Item 2.02 filings"
+            missing[symbol] = (
+                "no 8-K Item 2.02 filings" if forms is None else f"no {'/'.join(forms)} filings"
+            )
         rows += found
         counts[symbol] = events
         reports[symbol] = len(found) - events
@@ -262,6 +292,7 @@ def download_filings(
         "skipped": skipped,
         "symbols": len(symbols),
         "with_reports": with_reports,
+        "forms": list(forms) if forms is not None else None,
         "sha256": _sha256(path),
     }
     (folder / _manifest_name(file_name)).write_text(
@@ -282,6 +313,17 @@ def read_filings(root, file_name: str = FILE_NAME) -> pa.Table:
     if _sha256(folder / file_name) != manifest["sha256"]:
         raise ValueError("earnings filings do not match their manifest")
     return pq.read_table(folder / file_name, schema=SCHEMA)
+
+
+def acceptance_by_accession(table: pa.Table) -> dict[str, int]:
+    """Accession number to EDGAR acceptance time (UTC nanoseconds) for each cached filing."""
+    return dict(
+        zip(
+            table.column("accession").to_pylist(),
+            table.column("acceptance_ns").to_pylist(),
+            strict=True,
+        )
+    )
 
 
 def earnings_8k(filings: pa.Table) -> pa.Table:
