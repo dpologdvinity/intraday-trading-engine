@@ -461,3 +461,19 @@ the median universe half-spread is 1.5 bp against a 21-session hold, so costs ar
 deflated Sharpe. **Decision.** Lever closed on evidence; no spec, no paper test, no third paper
 account. Next lever: new information (post-earnings-announcement drift from SEC EDGAR filings),
 recon in progress.
+
+## 2026-12-28: post-earnings drift on the broad universe
+
+**Idea.** The October test of post-earnings drift covered 60 stocks and one five-session hold
+(experiment 22). Test it on all 493 current S&P 500 names with holds of 5, 21 and 42 sessions,
+using both the announcement return (rule A) and a surprise built from SEC filings (rule B).
+**Method.** Pre-registered in `docs/specs/2026-12-28-earnings-drift-broad-preregistration.md`
+before any return was read: 10 variants plus two controls, development years 2016-2022 only,
+gross equal-weight holding as the benchmark, a 30-filing audit for the rule-B entry and a
+reproduction of experiment 22 first. **Result.** The audit matched 29 of 30 filings and the
+reproduction gave +14.6 bp per trade against +14.9. All 10 variants fail: DSR 0.02-0.06 at 350
+trials, excess over holding -29.8 to +13.2 bp per trade (best: rule B at hold 21, +12.7 and +13.2),
+every interval includes zero, PBO 0.45. Controls: no-surprise entry +1.3 bp, the 10-Q-entry twin
+-11.9 bp. **Decision.** The earnings-drift lever is closed for long-only daily execution under
+these costs; the miss side stays out of scope. Holdout and test years unread, nothing frozen
+or deployed. Results: `docs/earnings-drift-broad-results.md`.
