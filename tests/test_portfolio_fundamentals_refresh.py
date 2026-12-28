@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import threading
 
 import pytest
 
@@ -9,6 +10,7 @@ from hft.ml.earnings import TICKERS_URL, EdgarError
 from hft.ml.earnings_sue import MANIFEST, download_companyfacts, read_companyfacts
 from hft.portfolio.fundamentals_refresh import (
     FundamentalsRefresher,
+    RefreshStopped,
     read_cursor,
     refresh_fundamentals,
 )
@@ -126,15 +128,55 @@ def test_lock_timeout_reports_failure(tmp_path):
 
 
 def test_refresher_thread_returns_result_or_exception():
-    ok = FundamentalsRefresher(lambda x: x + 1, 1)
+    ok = FundamentalsRefresher(lambda x, *, stop: x + 1, 1)
     ok.start()
     ok.join(5)
     assert ok.done and ok.result == 2
 
-    def boom():
+    def boom(*, stop):
         raise ValueError("bad")
 
     bad = FundamentalsRefresher(boom)
     bad.start()
     bad.join(5)
     assert bad.done and isinstance(bad.result, ValueError)
+
+
+def test_failed_first_download_of_a_due_name_is_a_failure(tmp_path):
+    download_companyfacts(["MSFT"], tmp_path, FakeEdgar({}))  # AAPL never cached
+    _set_cursor(tmp_path, "2024-10-01")
+    client = RefetchFails({"AAPL": ["2024-11-01"], "MSFT": []})
+    report = refresh_fundamentals(tmp_path, list(CIKS), CIKS, client, since="2024-10-01")
+    assert report.failures == ["AAPL"] and read_cursor(tmp_path) == "2024-10-01"
+
+
+def test_due_name_without_a_ticker_cik_is_a_failure(tmp_path):
+    failed = []
+    download_companyfacts(["NOPE"], tmp_path, FakeEdgar({}), refetch=["NOPE"], failed=failed)
+    assert failed == ["NOPE"]
+
+
+def test_stop_request_ends_before_the_next_symbol(tmp_path):
+    _seed(tmp_path)
+    stop = threading.Event()
+
+    class StopAfterFirst(FakeEdgar):
+        def get(self, url):
+            stop.set()
+            return super().get(url)
+
+    client = StopAfterFirst({"AAPL": [], "MSFT": []})
+    with pytest.raises(RefreshStopped):
+        refresh_fundamentals(tmp_path, list(CIKS), CIKS, client, since=None, stop=stop)
+    assert len([u for u in client.urls if "submissions" in u]) == 1
+    assert read_cursor(tmp_path) is None
+
+
+def test_refresher_thread_is_a_daemon_and_passes_the_stop_event():
+    seen = []
+    worker = FundamentalsRefresher(lambda *, stop: seen.append(stop) or 3)
+    assert worker.thread.daemon
+    worker.start()
+    worker.stop()
+    worker.join(5)
+    assert worker.done and worker.result == 3 and isinstance(seen[0], threading.Event)

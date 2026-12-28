@@ -1247,7 +1247,7 @@ def test_step_due_once_per_iso_week(tmp_path, monkeypatch):
 
     seen = []
 
-    def fundamentals(root, symbols, ciks, *, since):
+    def fundamentals(root, symbols, ciks, *, since, stop):
         seen.append((root, tuple(symbols), ciks, since))
         return RefreshReport(1, ["AAPL"], [], "2025-01-06")
 
@@ -1267,7 +1267,7 @@ def test_refresh_failure_sets_retry_and_keeps_running(tmp_path, monkeypatch):
 
     attempts, decided = [], []
 
-    def fundamentals(root, symbols, ciks, *, since):
+    def fundamentals(root, symbols, ciks, *, since, stop):
         attempts.append(since)
         if len(attempts) == 1:
             raise TimeoutError("lock busy")
@@ -1301,3 +1301,22 @@ def test_no_accruals_sleeve_no_refresh(tmp_path):
     broker, runner, _ = make(tmp_path, clock, Exchange(clock, quotes), fundamentals=fundamentals)
     run(broker, runner, DAY1.close_ns + 60 * NS)
     assert _fundamentals_rows(tmp_path) == [] and "fundamentals" not in runner.state
+
+
+def test_shutdown_stops_a_running_refresh(tmp_path, monkeypatch):
+    import threading
+
+    started, stops = threading.Event(), []
+
+    def fundamentals(root, symbols, ciks, *, since, stop):
+        started.set()
+        stop.wait(5)
+        stops.append(stop.is_set())
+        raise RuntimeError("stopped")
+
+    _, broker, runner, _calls, _sources = _accruals_runner(tmp_path, monkeypatch, fundamentals)
+    run(broker, runner, DAY1.open_ns)  # pre-open only: the worker is still running at exit
+    assert started.is_set() and runner.refresher is not None
+    assert runner.refresher.thread.daemon
+    runner.refresher.join(5)
+    assert stops == [True]

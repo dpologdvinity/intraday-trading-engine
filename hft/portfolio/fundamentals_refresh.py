@@ -14,8 +14,8 @@ companyfacts document only adds years filed after the cursor; earlier rows do no
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -67,6 +67,7 @@ def refresh_fundamentals(
     *,
     since: str | None,
     lock_timeout: float = 600.0,
+    stop: threading.Event | None = None,
 ) -> RefreshReport:
     """Re-download companyfacts for names with a 10-K filed after `since`; move the cursor.
 
@@ -76,6 +77,7 @@ def refresh_fundamentals(
     continue; with any failure the cursor stays where it was (empty before the first
     refresh) so the next run rechecks those filings. With `since`
     None every symbol with any 10-K is refreshed. The manifest is merged, never replaced.
+    A set `stop` event raises `RefreshStopped` before the next symbol (cursor unchanged).
     """
     root = Path(earnings_root)
     with refresh_lock(root, lock_timeout) as locked:
@@ -83,6 +85,8 @@ def refresh_fundamentals(
             raise TimeoutError(f"{root}/.refresh.lock not acquired in {lock_timeout:.0f} s")
         checked, due, failures = 0, [], []
         for symbol in symbols:
+            if stop is not None and stop.is_set():
+                raise RefreshStopped(f"stopped after {checked} names; cursor unchanged")
             cik = ciks.get(symbol)
             if cik is None:
                 continue
@@ -114,37 +118,52 @@ def refresh_fundamentals(
     return RefreshReport(checked, refreshed, failures, cursor)
 
 
-class FundamentalsRefresher:
-    """Runs `fn(*args, **kwargs)` on one worker thread; `result` is its return or exception.
+class RefreshStopped(RuntimeError):
+    """`refresh_fundamentals` ended early on a stop request; the cursor did not move."""
 
-    A single-worker `ThreadPoolExecutor` carries the outcome in a `Future`, so an exception
-    raised on the worker reaches the runner instead of dying with the thread.
+
+# Errors the worker hands to the runner; anything else is a bug and kills the thread
+# (`done` is still set and `result` stays None, which the runner journals as a crash).
+WORKER_ERRORS = (EdgarError, OSError, ValueError, KeyError, TypeError, RuntimeError)
+
+
+class FundamentalsRefresher:
+    """Runs `fn(*args, stop=<Event>, **kwargs)` on a daemon thread; `result` is its outcome.
+
+    Daemon, so interpreter exit (SIGTERM) never waits for hundreds of EDGAR GETs while the
+    refresh lock is held; `stop()` also asks `refresh_fundamentals` to end before its next
+    symbol. Abandoning mid-way is safe: every cache and manifest write is atomic and the
+    cursor moves only at the end. `result` is the return value or the raised exception.
     """
 
     def __init__(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
-        self._call = (fn, args, kwargs)
-        self._future: Future[Any] | None = None
+        self.result: Any = None
+        self._stop = threading.Event()
+        self._finished = threading.Event()
+
+        def target() -> None:
+            try:
+                self.result = fn(*args, stop=self._stop, **kwargs)
+            except WORKER_ERRORS as error:
+                self.result = error
+            finally:
+                self._finished.set()
+
+        self.thread = threading.Thread(target=target, name="fundamentals-refresh", daemon=True)
 
     def start(self) -> None:
-        """Submit the call to a fresh worker thread (non-blocking)."""
-        fn, args, kwargs = self._call
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fundamentals-refresh")
-        self._future = executor.submit(fn, *args, **kwargs)
-        executor.shutdown(wait=False)  # the thread exits once the call finishes
+        """Start the worker thread (non-blocking)."""
+        self.thread.start()
+
+    def stop(self) -> None:
+        """Ask the worker to stop before its next symbol (the runner's shutdown path)."""
+        self._stop.set()
 
     @property
     def done(self) -> bool:
         """True once the call returned or raised."""
-        return self._future is not None and self._future.done()
-
-    @property
-    def result(self) -> Any:
-        """The call's return value or the exception it raised (None while running)."""
-        if not self.done:
-            return None
-        return self._future.exception() or self._future.result()
+        return self._finished.is_set()
 
     def join(self, timeout: float | None = None) -> None:
         """Wait for the worker (tests only; the runner never waits)."""
-        if self._future is not None:
-            wait([self._future], timeout)
+        self.thread.join(timeout)

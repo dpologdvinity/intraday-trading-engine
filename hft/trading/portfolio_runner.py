@@ -243,7 +243,7 @@ def load_validation(folder: Path) -> tuple[np.ndarray, float | None]:
     return daily, None if pbo is None else float(pbo)
 
 
-def _edgar_refresh(earnings_root, symbols, ciks, *, since):
+def _edgar_refresh(earnings_root, symbols, ciks, *, since, stop=None):
     """`refresh_fundamentals` with a live EDGAR client (User-Agent from the environment).
 
     A missing `SEC_EDGAR_USER_AGENT` raises `EdgarError` on the worker thread, which the
@@ -255,7 +255,7 @@ def _edgar_refresh(earnings_root, symbols, ciks, *, since):
     if not agent:
         raise EdgarError("SEC_EDGAR_USER_AGENT is not set (EDGAR needs 'name email@host')")
     client = EdgarClient(agent)
-    return refresh_fundamentals(earnings_root, symbols, ciks, client, since=since)
+    return refresh_fundamentals(earnings_root, symbols, ciks, client, since=since, stop=stop)
 
 
 def filing_ciks(root: Path, file_name: str = FILINGS) -> dict[str, int]:
@@ -919,6 +919,8 @@ class PortfolioRunner(OvernightRunner):
             return
         result, self.refresher = self.refresher.result, None
         row = {"event": "fundamentals_refresh", "session": sid, "week": week}
+        if result is None:
+            result = RuntimeError("fundamentals worker died without a result")
         if isinstance(result, BaseException):
             row["error"] = f"{type(result).__name__}: {result}"
             self.retry_after[("fundamentals",)] = window.close_ns  # next session
@@ -1607,6 +1609,8 @@ class PortfolioRunner(OvernightRunner):
 
     async def shutdown(self):
         """Cancel open orders; positions stay and are managed again after a restart."""
+        if self.refresher is not None:
+            self.refresher.stop()  # daemon worker: ends before its next EDGAR symbol
         try:
             for key in self.keys:
                 try:

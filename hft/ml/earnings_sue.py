@@ -175,8 +175,8 @@ def download_companyfacts(
     is MERGED with an existing one (earlier checksums and unknown keys such as the weekly
     `refresh_cursor` are kept, a symbol fetched now leaves `skipped`), so a partial call
     never drops entries. Symbols in `refetch` are downloaded again even when cached (a new
-    10-K was filed); a failed refetch keeps the old file and its symbol is appended to
-    `failed` when a list is given. The sha256 is verified on read.
+    10-K was filed); a failed refetch keeps the old file, and a refetch name that fails or
+    has no CIK is appended to `failed` when a list is given (cached or not). The sha256 is verified on read.
 
     Writers are serialised by `root/.refresh.lock` (`hft.ml.download.refresh_lock`); a
     caller already holding it (the runner's weekly refresh) passes `locked=True`, since a
@@ -203,18 +203,20 @@ def download_companyfacts(
         cik = lookup_cik(ciks, symbol)
         if cik is None:
             skipped.append(symbol)
+            if symbol in refetch and failed is not None:
+                failed.append(symbol)  # a due name left without a document
             continue
         path = folder / f"CIK{cik:010d}.json.gz"
         if not path.exists() or symbol in refetch:
             try:
                 payload = client.get(COMPANYFACTS_URL.format(cik=cik))
             except EdgarError:
+                if failed is not None and symbol in refetch:
+                    failed.append(symbol)  # retried later: the caller keeps its cursor
                 if not path.exists():
                     skipped.append(symbol)
                     continue
                 payload = None  # a failed refetch keeps the cached document
-                if failed is not None:
-                    failed.append(symbol)
             if payload is not None:
                 temporary = path.with_suffix(".gz.tmp")
                 temporary.write_bytes(gzip.compress(json.dumps(payload).encode()))

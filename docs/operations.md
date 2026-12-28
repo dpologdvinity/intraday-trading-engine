@@ -391,7 +391,12 @@ filed a 10-K since the cursor (`refresh_cursor` in `data/earnings/companyfacts.m
 and downloads fresh companyfacts for those names. The lock is `data/earnings/.refresh.lock`
 and the journal is `fundamentals.jsonl` in the run's log directory. A failure keeps the
 cursor and the cached documents; they keep serving until the sleeve's 548-day staleness
-rule rejects them. The trading loop never waits on it.
+rule rejects them. The trading loop never waits on it. A refresh with partial failures
+(a failed submissions check or companyfacts download) still marks the week done; the
+cursor stays where it was, so next week's refresh checks the failed names again. The
+cursor is a UTC date and filings dated on it count as new (inclusive comparison), so a
+10-K filed later that same day is not missed. The worker is a daemon thread that stops
+before its next name on shutdown; it never moves the cursor when stopped.
 
 **Shadow run.** The pre-check before any real start:
 
