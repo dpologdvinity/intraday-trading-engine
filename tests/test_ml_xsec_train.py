@@ -9,7 +9,7 @@ import torch
 
 from hft.ideas.harness import Bars
 from hft.ml import xsec_train
-from hft.ml.features import DailyFrame
+from hft.ml.features import DAILY_FEATURES, DailyFrame
 from hft.ml.xsec_train import (
     COLAB_GRID,
     GRID,
@@ -43,7 +43,7 @@ def _inputs(days: int = 1300, names: int = NAMES, seed: int = 0):
     frame = DailyFrame(
         cal.astype("datetime64[D]"),
         np.array(symbols),
-        rng.normal(size=(days, names, 21)).astype(np.float32),
+        rng.normal(size=(days, names, len(DAILY_FEATURES))).astype(np.float32),
         np.zeros((days, names), np.float32),
         np.ones((days, names), bool),
     )
@@ -262,3 +262,13 @@ def test_sources_pool_in_one_summary(tmp_path, monkeypatch, capsys):
     assert sorted(v["source"] for v in result["variants"].values()) == ["colab", "kaggle"]
     out = capsys.readouterr().out
     assert "| colab |" in out and "| kaggle |" in out
+
+
+def test_feature_width_matches_the_real_daily_frame():
+    """Regression: the Kaggle/Colab grid failed with 'could not broadcast (N,23) into (N,21)'
+    because the width was hard-coded; it must follow the feature builder."""
+    from hft.ml.features import DAILY_FEATURES
+    from hft.ml.xsec_train import FEATURES, XsecNet
+
+    assert FEATURES == len(DAILY_FEATURES) == 23
+    assert XsecNet(8).project.in_features == 8 + FEATURES
