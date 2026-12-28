@@ -13,6 +13,10 @@ Implements docs/specs/2026-12-28-earnings-drift-broad-preregistration.md.
   (`control: true` configs, terciles); only development bars are ever loaded.
 * `summarize`: scores the variants with `hft.ml.wave2` (controls are not trials).
 
+Disclosure for the results doc: the audit's EPS match is stricter than the spec's text. A
+value may not continue a longer number (1.23 does not match 11.23 or 1.234), so it can
+count an event unmatched that a bare substring test would match.
+
     .venv/bin/python scripts/earnings_broad.py fetch --symbols-file configs/sp500-2026-12-26.txt \\
         --earnings-root data/earnings --name edgar-8k-broad --with-reports
     .venv/bin/python scripts/earnings_broad.py counts --name edgar-8k-broad
@@ -71,6 +75,7 @@ from hft.ml.sleeve_search import universe_half_spreads
 from hft.ml.universe import UNIVERSE, read_symbol_file
 from hft.ml.wave2 import controls_table, wave2_summarize, write_json_atomic, write_variant
 
+DOCS_ROOT = ROOT / "tmp"  # audit documents are only ever written under the repo's tmp/
 MAX_SKIPPED_SHARE = 0.25  # more unmappable tickers than this fails the fetch
 ARCHIVE_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{folder}"
 DOC_SUFFIXES = (".htm", ".html", ".txt")
@@ -283,6 +288,11 @@ def audit_candidates(sue, eps, eight_k) -> list[dict]:
 
 def audit(args: argparse.Namespace, client=None) -> int:
     """Sample rule-B events and write `audit.json` with the pre-set 8-K/10-Q verdict."""
+    docs_dir = args.docs_dir.resolve()
+    if not docs_dir.is_relative_to(DOCS_ROOT.resolve()):
+        raise SystemExit(
+            f"error: --docs-dir must be inside {DOCS_ROOT} (git-ignored), not {docs_dir}"
+        )
     symbols = read_symbol_file(args.symbols_file)
     filings = read_filings(args.earnings_root, _file_name(args.name))
     sue, eps = load_sue(args.earnings_root, filings, symbols)
@@ -293,7 +303,7 @@ def audit(args: argparse.Namespace, client=None) -> int:
     rows = []
     for item in sample:
         status, read = audit_event(
-            client, args.docs_dir, item["symbol"], item["cik"], item["eight_k"], item["eps"]
+            client, docs_dir, item["symbol"], item["cik"], item["eight_k"], item["eps"]
         )
         rows.append({**item, "status": status, "documents": read})
     tally = Counter(r["status"] for r in rows)
@@ -332,7 +342,13 @@ def _score(out, name, config, bars, spreads, picks, hold) -> dict:
 
 
 def mean_excess_per_trade_bp(bars, spreads, picks, hold: int) -> tuple[float, int]:
-    """Mean over trades of (net return - equal-weight hold return of the same entry row), bp."""
+    """Mean over trades of (net trade return - benchmark), in bp, and the trade count.
+
+    Experiment 22's statistic (docs/specs/2026-11-12-earnings-drift-preregistration.md,
+    "Benchmark and statistic"): the trade's return NET of costs minus the equal-weight
+    return of every stock with both opens over the same entry and exit opens WITHOUT
+    costs (`holding_series`, gross).
+    """
     h = hold_matrices(bars, spreads, hold=hold)
     used = np.asarray(picks, bool) & np.isfinite(h.net)
     excess = (h.net - holding_series(h)[:, None])[used]

@@ -6,10 +6,13 @@ import sys
 from datetime import UTC
 from pathlib import Path
 
+import numpy as np
+import pytest
 from test_earnings import FakeEdgar
 from test_earnings_broad import SYMBOLS, _bars, _filings, _ns, _sessions
 
-from hft.ideas.harness import PRIOR_TRIALS
+from hft.ideas.harness import PRIOR_TRIALS, SLIPPAGE_BPS
+from hft.ideas.signals import Bars
 from hft.ml.earnings import EdgarError, download_filings
 from hft.ml.earnings_sue import SueEvent
 
@@ -144,6 +147,7 @@ def _audit(monkeypatch, tmp_path, missing, broken=()):
     client = FakeDocs(_audit_docs(eps, missing), {b.replace("-", "") for b in broken})
     monkeypatch.setattr(earnings_broad, "EdgarClient", lambda agent: client)
     monkeypatch.setenv("SEC_EDGAR_USER_AGENT", "test test@example.com")
+    monkeypatch.setattr(earnings_broad, "DOCS_ROOT", tmp_path)
     symbols.write_text("A\n")
     out = tmp_path / "audit.json"
     code = earnings_broad.main(
@@ -175,6 +179,20 @@ def test_audit_counts_and_verdict(monkeypatch, tmp_path):
     assert not any("x-index.xml" in c for c in client.calls)  # only .htm/.html/.txt fetched
 
 
+def test_audit_two_unmatched_still_selects_the_8k_entry(monkeypatch, tmp_path):
+    report, _ = _audit(monkeypatch, tmp_path, {"A-k0", "A-k1"})
+    assert report["unmatched"] == 2 and report["rule_b_entry"] == "8k"
+
+
+def test_audit_refuses_a_docs_dir_outside_tmp(monkeypatch, tmp_path):
+    _, symbols, _, _, _ = _patch_world(monkeypatch, tmp_path)
+    monkeypatch.setattr(earnings_broad, "DOCS_ROOT", tmp_path / "tmp")
+    with pytest.raises(SystemExit, match="docs-dir"):
+        earnings_broad.main(
+            ["audit", "--symbols-file", str(symbols), "--docs-dir", str(tmp_path / "elsewhere")]
+        )
+
+
 def test_audit_three_unmatched_selects_the_10q_entry(monkeypatch, tmp_path):
     report, _ = _audit(monkeypatch, tmp_path, {"A-k0", "A-k1", "A-k3"})
     assert report["unmatched"] == 3 and report["rule_b_entry"] == "10q"
@@ -195,10 +213,30 @@ def test_eps_near_diluted_handles_losses_and_distance():
     assert near("Diluted 11.23", 1.23) is False  # not a substring of a longer number
 
 
-def test_reproduce_prints_trigger_line(monkeypatch, tmp_path, capsys):
-    seen, _, *_ = _patch_world(monkeypatch, tmp_path)
-    out = tmp_path / "reproduce"
-    code = earnings_broad.main(
+def _known_edge_world(monkeypatch, tmp_path):
+    """One A event whose trade nets a known excess; returns the expected mean excess in bp.
+
+    All opens are 100 and all closes 100, except A closes 105 on day 0 (so its announcement
+    return is the only positive one) and A opens 102 five sessions after its entry open.
+    Hold 5: gross 2%, benchmark = 2% / 6 names, cost = two sides of (20 bp + slippage).
+    """
+    sessions = _sessions()
+    shape = (len(sessions.dates), len(SYMBOLS))
+    opens, closes = np.full(shape, 100.0), np.full(shape, 100.0)
+    d0 = list(sessions.dates).index("2016-04-22")  # 16:30 acceptance: next session is day 0
+    closes[d0, 0] = 105.0
+    opens[d0 + 1 + 5, 0] = 102.0
+    bars = Bars(sessions.dates, opens, opens, opens, closes, np.ones(shape), SYMBOLS, None)
+    monkeypatch.setattr(earnings_broad, "load_bars", lambda root, symbols, split: bars)
+    monkeypatch.setattr(earnings_broad, "load_sessions", lambda root, b: sessions)
+    filings = _filings([("A", "k0", "8-K", _ns("2016-04-21T16:30:00"))])
+    monkeypatch.setattr(earnings_broad, "read_filings", lambda root, name: filings)
+    monkeypatch.setattr(earnings_broad, "ml_stocks", lambda: list(SYMBOLS))
+    return (0.02 - 2 * (20 + SLIPPAGE_BPS) / 1e4 - 0.02 / 6) * 1e4
+
+
+def _reproduce(tmp_path):
+    return earnings_broad.main(
         [
             "reproduce",
             "--root",
@@ -206,16 +244,36 @@ def test_reproduce_prints_trigger_line(monkeypatch, tmp_path, capsys):
             "--earnings-root",
             str(tmp_path / "e"),
             "--out",
-            str(out),
+            str(tmp_path / "reproduce"),
             "--half-spread-default",
-            "5",
+            "20",
         ]
     )
-    assert code == 0 and seen["split"] == "development"
-    line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith("mean_excess_bp="))
-    value, verdict = line.removeprefix("mean_excess_bp=").split()
-    assert verdict == ("WITHIN_TRIGGER" if abs(float(value) - 14.9) <= 5 else "INVESTIGATE")
-    configs = [json.loads(p.read_text()) for p in sorted(out.glob("*/config.json"))]
+
+
+def test_reproduce_prints_the_known_excess_and_label(monkeypatch, tmp_path, capsys):
+    expected = _known_edge_world(monkeypatch, tmp_path)
+    assert _reproduce(tmp_path) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert f"mean_excess_bp={expected:.1f} INVESTIGATE" in lines  # far from +14.9 bp
+    assert abs(expected - earnings_broad.REPRODUCE_TARGET_BP) > 5
+
+
+def test_reproduce_label_is_within_trigger_when_the_mean_is_near_the_target(
+    monkeypatch, tmp_path, capsys
+):
+    expected = _known_edge_world(monkeypatch, tmp_path)
+    monkeypatch.setattr(earnings_broad, "REPRODUCE_TARGET_BP", round(expected) + 4.0)
+    assert _reproduce(tmp_path) == 0
+    assert f"mean_excess_bp={expected:.1f} WITHIN_TRIGGER" in capsys.readouterr().out.splitlines()
+
+
+def test_reproduce_writes_six_control_variants_on_the_ml_universe(monkeypatch, tmp_path):
+    seen, _, *_ = _patch_world(monkeypatch, tmp_path)
+    assert _reproduce(tmp_path) == 0 and seen["split"] == "development"
+    configs = [
+        json.loads(p.read_text()) for p in sorted((tmp_path / "reproduce").glob("*/config.json"))
+    ]
     assert len(configs) == 6
     assert all(c["universe"] == "ml" and c["control"] is True for c in configs)
     assert {(c["threshold"], c["hold"]) for c in configs} == {
