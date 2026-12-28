@@ -367,6 +367,34 @@ def test_earnings_ledger_row_parses_and_marks_broad(tmp_path):
     assert wave2.ledger_trials(ledger) == before + 1
 
 
+def test_fundamentals_ledger_row_parses(tmp_path):
+    summary = {
+        "variant": "abc123abc123",
+        "name": "fund-roa-solo-h63",
+        "hold": 63,
+        "trades": 10,
+        "net_bp": 50.0,
+        "per_trade": 0.004,
+        "ci_low": 0.001,
+        "ci_high": 0.003,
+        "hit_rate": 0.6,
+        "net_bp_3x": 20.0,
+        "excess_bp": 5.0,
+        "mean_sharpe": 1.0,
+        "deflated_sharpe": 0.5,
+        "passed": False,
+    }
+    row = wave2.ledger_row(
+        "fundamentals", summary, {"universe": "broad", "q": 1}, 9, wave2.date(2026, 12, 28)
+    )
+    assert "| fundamentals abc123abc123 fund-roa-solo-h63 [broad:sp500-2026-12-26] |" in row
+    assert "| +50.0 bp/trade | +10.0 to +30.0 |" in row
+    ledger = tmp_path / "l.md"
+    wave2.append_ledger_row(ledger, row)
+    (parsed,) = parse_ledger(ledger)
+    assert parsed.broad and parsed.signal == "sleeve" and parsed.ci_low_bp == 10.0
+
+
 def test_controls_excluded_from_trials_and_pbo(tmp_path, capsys):
     for i, (edge, control) in enumerate(((0.002, False), (0.001, False), (0.003, True))):
         config = {"method": "earnings", "i": i, **({"control": True} if control else {})}
