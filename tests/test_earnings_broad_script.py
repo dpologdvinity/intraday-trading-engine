@@ -142,14 +142,14 @@ def _audit_docs(eps, missing: set[str]):
     return docs
 
 
-def _audit(monkeypatch, tmp_path, missing, broken=()):
+def _audit(monkeypatch, tmp_path, missing, broken=(), out=None):
     _, symbols, _, _, eps = _patch_world(monkeypatch, tmp_path)
     client = FakeDocs(_audit_docs(eps, missing), {b.replace("-", "") for b in broken})
     monkeypatch.setattr(earnings_broad, "EdgarClient", lambda agent: client)
     monkeypatch.setenv("SEC_EDGAR_USER_AGENT", "test test@example.com")
     monkeypatch.setattr(earnings_broad, "DOCS_ROOT", tmp_path)
     symbols.write_text("A\n")
-    out = tmp_path / "audit.json"
+    out = out or tmp_path / "audit.json"
     code = earnings_broad.main(
         [
             "audit",
@@ -177,6 +177,20 @@ def test_audit_counts_and_verdict(monkeypatch, tmp_path):
     assert {r["status"] for r in report["events"]} == {"matched", "unmatched"}
     assert any((tmp_path / "docs" / "A-k0").iterdir())  # documents kept under the docs dir
     assert not any("x-index.xml" in c for c in client.calls)  # only .htm/.html/.txt fetched
+
+
+def test_audit_creates_a_fresh_nested_output_folder(monkeypatch, tmp_path):
+    out = tmp_path / "fresh" / "nested" / "audit.json"
+    report, _ = _audit(monkeypatch, tmp_path, set(), out=out)
+    assert out.exists() and report["rule_b_entry"] == "8k"
+
+
+def test_audit_reuses_cached_documents_on_a_rerun(monkeypatch, tmp_path):
+    _, first = _audit(monkeypatch, tmp_path, {"A-k0"})
+    assert first.calls
+    report, second = _audit(monkeypatch, tmp_path, {"A-k0"})
+    assert second.calls == []  # index listings and documents all came from the docs dir
+    assert report["unmatched"] == 1
 
 
 def test_audit_two_unmatched_still_selects_the_8k_entry(monkeypatch, tmp_path):
@@ -305,6 +319,31 @@ def _run(monkeypatch, tmp_path, *extra):
 
 def _configs(out):
     return [json.loads(p.read_text()) for p in sorted(out.glob("*/config.json"))]
+
+
+def test_run_and_reproduce_create_their_output_folders(monkeypatch, tmp_path):
+    _patch_world(monkeypatch, tmp_path)
+    out = tmp_path / "new" / "deep" / "out"
+    code = earnings_broad.main(
+        [
+            "run",
+            "--root",
+            str(tmp_path),
+            "--symbols-file",
+            str(tmp_path / "symbols.txt"),
+            "--half-spread-default",
+            "5",
+            "--earnings-root",
+            str(tmp_path / "e"),
+            "--out",
+            str(out),
+            "--rule-b-entry",
+            "8k",
+            "--variants",
+            "earnings-A-t0-h5",
+        ]
+    )
+    assert code == 0 and (out / "counters.json").exists()
 
 
 def test_run_refuses_rule_b_without_an_entry_or_audit(monkeypatch, tmp_path, capsys):

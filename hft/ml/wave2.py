@@ -111,9 +111,10 @@ def write_json_atomic(path: Path, value, **dump) -> None:
     """Write `value` as JSON to `path` via a temp file in the same folder and `os.replace`.
 
     A crash (or a preempted VM) before the replace leaves any previous file intact, so a
-    reader never sees a truncated summary or config.
+    reader never sees a truncated summary or config. Missing parent folders are created.
     """
     path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     try:
         temp.write_text(json.dumps(value, **dump))

@@ -195,6 +195,12 @@ def _match_8k(rows, event: SueEvent):
     return next((r for r in rows if start < r[0] < stop), None)
 
 
+def _ensure_dir(path: Path) -> Path:
+    """Create `path` (and parents) if missing; returns it."""
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def _entry_for(args: argparse.Namespace) -> str | None:
     """Rule-B entry: `--rule-b-entry`, else the audit's verdict beside the outputs."""
     if getattr(args, "rule_b_entry", None):
@@ -236,25 +242,38 @@ def audit_event(client, docs_dir: Path, symbol: str, cik: int, accession: str, v
 
     `unreadable` when the index or every document failed to load; `matched` when any
     document has the diluted EPS near "diluted", else `unmatched`.
+
+    Cached: the index listing and every document are kept under `docs_dir/<accession>/`
+    and reused on a re-run, so a repeated audit needs no network for events already read.
+    Failed fetches are never cached.
     """
     folder = ARCHIVE_URL.format(cik=cik, folder=accession.replace("-", ""))
+    target = docs_dir / accession
+    cached_index = target / "index.json"
     try:
-        listing = client.get(f"{folder}/index.json")
+        if cached_index.exists():
+            listing = json.loads(cached_index.read_text())
+        else:
+            listing = client.get(f"{folder}/index.json")
         names = [i["name"] for i in listing["directory"]["item"]]
     except (EdgarError, KeyError, TypeError, ValueError):
         return "unreadable", 0
+    _ensure_dir(target)
+    write_json_atomic(cached_index, listing)
     read, hit = 0, False
     for name in names:
         if not name.lower().endswith(DOC_SUFFIXES) or Path(name).name != name:
             continue
-        try:
-            raw = client.get_text(f"{folder}/{name}")
-        except EdgarError:
-            continue
+        path = target / name
+        if path.exists():
+            raw = path.read_text()
+        else:
+            try:
+                raw = client.get_text(f"{folder}/{name}")
+            except EdgarError:
+                continue
+            path.write_text(raw)
         read += 1
-        target = docs_dir / accession
-        target.mkdir(parents=True, exist_ok=True)
-        (target / name).write_text(raw)
         hit = hit or eps_near_diluted(document_text(raw), value)
     if read == 0:
         return "unreadable", 0
@@ -317,6 +336,7 @@ def audit(args: argparse.Namespace, client=None) -> int:
         "rule_b_entry": "8k" if tally["unmatched"] < AUDIT_UNMATCHED_LIMIT else "10q",
         "events": rows,
     }
+    _ensure_dir(args.out.parent)
     write_json_atomic(args.out, report, indent=2)
     print(
         f"audit: {report['matched']} matched, {report['unmatched']} unmatched, "
@@ -357,6 +377,7 @@ def mean_excess_per_trade_bp(bars, spreads, picks, hold: int) -> tuple[float, in
 
 def reproduce(args: argparse.Namespace) -> int:
     """Experiment 22's rule on the ML stocks: print the trigger line, write control variants."""
+    _ensure_dir(args.out)
     bars = load_bars(args.root, ml_stocks(), "development")
     sessions = load_sessions(args.root, bars)
     spreads = universe_half_spreads(bars.symbols, args.half_spread_default)
@@ -472,6 +493,7 @@ def run(args: argparse.Namespace) -> int:
     if needs_b and entry is None:
         print("error: rule B needs --rule-b-entry or an audit.json from `audit` under --out")
         return 2
+    _ensure_dir(args.out)
     symbols = read_symbol_file(args.symbols_file)
     bars = load_bars(args.root, symbols, "development")
     sessions = load_sessions(args.root, bars)

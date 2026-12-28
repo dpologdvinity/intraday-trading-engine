@@ -403,3 +403,10 @@ def test_controls_table_tolerates_missing_numbers():
         {"controls": [{"id": "x", "name": "c", "passed": False, "net_bp": None}]}
     )
     assert "n/a" in text
+
+
+def test_write_json_atomic_creates_missing_parent_folders(tmp_path):
+    target = tmp_path / "a" / "b" / "x.json"
+    wave2.write_json_atomic(target, {"k": 1})
+    assert json.loads(target.read_text()) == {"k": 1}
+    assert [p.name for p in target.parent.iterdir()] == ["x.json"]  # no temp file left
