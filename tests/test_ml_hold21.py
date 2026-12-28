@@ -11,6 +11,7 @@ from hft.ml.hold21 import (
     cohort_series,
     fold_rows,
     hold21_matrices,
+    hold_matrices,
     holding_series,
 )
 
@@ -92,3 +93,20 @@ def test_broad_market_check_names_the_fix(tmp_path):
     assert "python -m hft.ml.download --timeframe 1Day --root data/ml-broad" in BROAD_FIX
     (tmp_path / "1Day" / "QQQ").mkdir()
     broad_market_check(tmp_path)
+
+
+def test_hold_matrices_hold5_reads_open_five_sessions_later():
+    bars = _bars()
+    h = hold_matrices(bars, np.full(3, 2.0), hold=5)
+    d = 3
+    assert h.hold == 5
+    assert h.gross[d, 0] == pytest.approx(bars.opens[d + 5, 0] / bars.opens[d, 0] - 1)
+    assert not h.valid[len(bars.dates) - 5 :].any()  # exit beyond the data is invalid
+
+
+def test_hold21_wrapper_is_identical():
+    bars = _bars()
+    a = hold21_matrices(bars, np.full(3, 2.0))
+    b = hold_matrices(bars, np.full(3, 2.0), hold=21)
+    np.testing.assert_array_equal(a.net, b.net)
+    assert a.hold == 21

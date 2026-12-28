@@ -1,9 +1,11 @@
-"""Shared hold-21 labels, costs, folds and daily series for research wave 2.
+"""Shared hold-h labels, costs, folds and daily series for research wave 2 and later.
 
 Every wave-2 method (docs/specs/2026-12-27-research-wave-2-design.md) scores the same
-trade: enter at `opens[d]`, exit at `opens[d + HOLD]`, paying `per_row_costs` on both
-sides. These are the matrix form of `hft.ml.rule_tests.drift`: a trade with a missing
-open at either end, or whose exit falls past the last session, is not taken (NaN).
+trade: enter at `opens[d]`, exit at `opens[d + hold]`, paying `per_row_costs` on both
+sides. `HOLD` (21) is the wave-2 default; `hold_matrices` takes any hold (the
+earnings-drift study uses 5, 21 and 42), and `hold21_matrices` is the hold-21 wrapper.
+These are the matrix form of `hft.ml.rule_tests.drift`: a trade with a missing open at
+either end, or whose exit falls past the last session, is not taken (NaN).
 """
 
 from dataclasses import dataclass
@@ -24,10 +26,10 @@ BROAD_FIX = (
 
 @dataclass(frozen=True)
 class Hold21:
-    """(D, S) matrices of the hold-21 trade entered at each session's open.
+    """(D, S) matrices of the hold-`hold` trade entered at each session's open.
 
-    `gross` = opens[d+21] / opens[d] - 1; `net` = gross - cost_entry - cost_exit, where
-    the costs are per-side fractions (`cost_exit[d]` is the cost at row d+21). All are NaN
+    `gross` = opens[d+hold] / opens[d] - 1; `net` = gross - cost_entry - cost_exit, where
+    the costs are per-side fractions (`cost_exit[d]` is the cost at row d+hold). All are NaN
     where `valid` is False.
     """
 
@@ -36,29 +38,37 @@ class Hold21:
     cost_entry: np.ndarray
     cost_exit: np.ndarray
     valid: np.ndarray
+    hold: int = HOLD
 
 
 def hold21_matrices(bars: Bars, half_spreads: np.ndarray, *, multiple: float = 1.0) -> Hold21:
-    """Hold-21 gross and net returns for every (session, symbol) of `bars`.
+    """Hold-21 gross and net returns for every (session, symbol) of `bars`."""
+    return hold_matrices(bars, half_spreads, hold=HOLD, multiple=multiple)
+
+
+def hold_matrices(
+    bars: Bars, half_spreads: np.ndarray, *, hold: int, multiple: float = 1.0
+) -> Hold21:
+    """Hold-`hold` gross and net returns for every (session, symbol) of `bars`.
 
     `multiple` scales both sides' costs (3.0 for the 3x check). The label of row d reads
-    only `opens[d]` and `opens[d+21]`.
+    only `opens[d]` and `opens[d+hold]`.
     """
     opens = np.asarray(bars.opens, float)
     days = opens.shape[0]
     costs = per_row_costs(bars, half_spreads, multiple)
     exit_open = np.full_like(opens, np.nan)
     cost_exit = np.full_like(opens, np.nan)
-    if days > HOLD:
-        exit_open[: days - HOLD] = opens[HOLD:]
-        cost_exit[: days - HOLD] = costs[HOLD:]
+    if days > hold:
+        exit_open[: days - hold] = opens[hold:]
+        cost_exit[: days - hold] = costs[hold:]
     valid = np.isfinite(opens) & np.isfinite(exit_open) & (opens > 0)
     valid &= np.isfinite(costs) & np.isfinite(cost_exit)
     with np.errstate(divide="ignore", invalid="ignore"):
         gross = np.where(valid, exit_open / opens - 1.0, np.nan)
     entry = np.where(valid, costs, np.nan)
     exit_ = np.where(valid, cost_exit, np.nan)
-    return Hold21(gross, gross - entry - exit_, entry, exit_, valid)
+    return Hold21(gross, gross - entry - exit_, entry, exit_, valid, hold)
 
 
 def cohort_series(

@@ -34,6 +34,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
@@ -91,6 +92,15 @@ class EdgarClient:
         self._last = -1e9
 
     def get(self, url: str):
+        """Parsed JSON document at `url`."""
+        return json.loads(self._fetch(url))
+
+    def get_text(self, url: str) -> str:
+        """Body at `url` decoded as UTF-8 (undecodable bytes replaced); for HTML/text filings."""
+        return self._fetch(url).decode("utf-8", errors="replace")
+
+    def _fetch(self, url: str) -> bytes:
+        """Rate-limited GET of an EDGAR URL with back-off on 429/5xx; raw body bytes."""
         parts = urlsplit(url)
         if parts.scheme != "https" or parts.netloc not in ALLOWED_HOSTS:
             raise EdgarError(f"refusing a request outside EDGAR: {parts.netloc}")
@@ -100,7 +110,7 @@ class EdgarClient:
                 self._sleep(wait)
             self._last = self._clock()
             try:
-                return json.loads(self._transport(url, self._headers))
+                return self._transport(url, self._headers)
             except urllib.error.HTTPError as error:
                 if error.code not in (429, 500, 502, 503) or attempt == 4:
                     raise EdgarError(f"EDGAR answered {error.code} for {url}") from error
@@ -125,9 +135,18 @@ def acceptance_ns(text: str) -> int:
     return int(moment.timestamp()) * 10**9 + moment.microsecond * 1000
 
 
-def earnings_filings(symbol: str, cik: int, blocks: Sequence[dict]) -> list[dict]:
+REPORT_FORMS = frozenset({"10-Q", "10-K"})
+
+
+def earnings_filings(
+    symbol: str, cik: int, blocks: Sequence[dict], *, with_reports: bool = False
+) -> list[dict]:
     """8-K filings with Item 2.02 from columnar submission blocks (`filings.recent` and
-    the older `filings.files` pages), from FIRST_FILING on, oldest first."""
+    the older `filings.files` pages), from FIRST_FILING on, oldest first.
+
+    With `with_reports` every 10-Q and 10-K filing is kept too (items empty), so a
+    control that enters at a quarterly report has its acceptance times.
+    """
     rows = {}
     for block in blocks:
         columns = zip(
@@ -139,7 +158,9 @@ def earnings_filings(symbol: str, cik: int, blocks: Sequence[dict]) -> list[dict
             strict=True,
         )
         for accession, form, items, accepted, filed in columns:
-            if form != "8-K" or "2.02" not in [i.strip() for i in items.split(",")]:
+            if form in REPORT_FORMS and with_reports:
+                items = ""
+            elif form != "8-K" or "2.02" not in [i.strip() for i in items.split(",")]:
                 continue
             if date.fromisoformat(filed) < FIRST_FILING:
                 continue
@@ -155,9 +176,11 @@ def earnings_filings(symbol: str, cik: int, blocks: Sequence[dict]) -> list[dict
     return sorted(rows.values(), key=lambda r: (r["acceptance_ns"], r["accession"]))
 
 
-def fetch_filings(client: EdgarClient, symbol: str, ciks: Sequence[int]) -> list[dict]:
-    """Every 8-K Item 2.02 filing of one company under any of its registrants,
-    following older pages as needed."""
+def fetch_filings(
+    client: EdgarClient, symbol: str, ciks: Sequence[int], *, with_reports: bool = False
+) -> list[dict]:
+    """Every 8-K Item 2.02 filing (and, with `with_reports`, every 10-Q/10-K) of one
+    company under any of its registrants, following older pages as needed."""
     rows = []
     for cik in ciks:
         submissions = client.get(SUBMISSIONS_URL.format(name=f"CIK{cik:010d}.json"))
@@ -166,7 +189,7 @@ def fetch_filings(client: EdgarClient, symbol: str, ciks: Sequence[int]) -> list
         for page in filings.get("files", []):
             if page["filingTo"] >= FIRST_FILING.isoformat():
                 blocks.append(client.get(SUBMISSIONS_URL.format(name=page["name"])))
-        rows += earnings_filings(symbol, cik, blocks)
+        rows += earnings_filings(symbol, cik, blocks, with_reports=with_reports)
     return sorted(rows, key=lambda r: (r["acceptance_ns"], r["accession"]))
 
 
@@ -174,24 +197,52 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def download_filings(symbols: Sequence[str], root, client: EdgarClient) -> Path:
-    """Fetch and cache the filings once; an existing cache is kept as it is."""
+def _manifest_name(file_name: str) -> str:
+    """The default cache keeps its original `manifest.json`; others get `<file>.manifest.json`."""
+    return "manifest.json" if file_name == FILE_NAME else f"{file_name}.manifest.json"
+
+
+def lookup_cik(ciks: dict[str, int], symbol: str) -> int | None:
+    """CIK for a ticker; EDGAR spells share classes with a dash (BRK-B), lists use a dot."""
+    return ciks.get(symbol.upper()) or ciks.get(symbol.upper().replace(".", "-"))
+
+
+def download_filings(
+    symbols: Sequence[str],
+    root,
+    client: EdgarClient,
+    *,
+    file_name: str = FILE_NAME,
+    with_reports: bool = False,
+) -> Path:
+    """Fetch and cache the filings once; an existing cache is kept as it is.
+
+    `file_name` names the parquet cache (its manifest sits beside it), so several
+    symbol lists coexist. Former registrants (`FORMER_CIKS`) are consulted only for the
+    names that have one. Tickers EDGAR does not know are listed under `skipped`.
+    """
     folder = Path(root)
-    path = folder / FILE_NAME
+    path = folder / file_name
     if path.exists():
         return path
     ciks = cik_map(client.get(TICKERS_URL))
-    rows, counts, missing = [], {}, {}
+    rows, counts, reports, missing, skipped = [], {}, {}, {}, []
     for symbol in symbols:
-        if symbol not in ciks:
+        cik = lookup_cik(ciks, symbol)
+        if cik is None:
             missing[symbol] = "no CIK for this ticker"
+            skipped.append(symbol)
             continue
-        found = fetch_filings(client, symbol, (ciks[symbol], *FORMER_CIKS.get(symbol, ())))
-        if not found:
+        found = fetch_filings(
+            client, symbol, (cik, *FORMER_CIKS.get(symbol, ())), with_reports=with_reports
+        )
+        events = sum(1 for r in found if r["form"] == "8-K")
+        if not events:
             missing[symbol] = "no 8-K Item 2.02 filings"
         rows += found
-        counts[symbol] = len(found)
-        print(f"{symbol:<6} {len(found):>4} filings", flush=True)
+        counts[symbol] = events
+        reports[symbol] = len(found) - events
+        print(f"{symbol:<6} {events:>4} filings", flush=True)
     folder.mkdir(parents=True, exist_ok=True)
     table = pa.Table.from_pylist(rows, schema=SCHEMA)
     temporary = path.with_suffix(".parquet.tmp")
@@ -201,21 +252,46 @@ def download_filings(symbols: Sequence[str], root, client: EdgarClient) -> Path:
         "downloaded_at": datetime.now(UTC).isoformat(),
         "source": [TICKERS_URL, SUBMISSIONS_URL.format(name="CIK##########.json")],
         "first_filing": FIRST_FILING.isoformat(),
-        "filings": counts,
+        "filings": counts,  # 8-K Item 2.02 events per symbol
+        "reports": reports,  # 10-Q/10-K rows per symbol (with_reports only)
         "missing": missing,
+        "skipped": skipped,
+        "symbols": len(symbols),
+        "with_reports": with_reports,
         "sha256": _sha256(path),
     }
-    (folder / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+    (folder / _manifest_name(file_name)).write_text(
+        json.dumps(manifest, indent=1, sort_keys=True) + "\n"
+    )
     return path
 
 
-def read_filings(root) -> pa.Table:
+def read_manifest(root, file_name: str = FILE_NAME) -> dict:
+    """The manifest written beside a cache."""
+    return json.loads((Path(root) / _manifest_name(file_name)).read_text())
+
+
+def read_filings(root, file_name: str = FILE_NAME) -> pa.Table:
     """The cached filings, refusing a file that differs from its manifest."""
     folder = Path(root)
-    manifest = json.loads((folder / "manifest.json").read_text())
-    if _sha256(folder / FILE_NAME) != manifest["sha256"]:
+    manifest = read_manifest(folder, file_name)
+    if _sha256(folder / file_name) != manifest["sha256"]:
         raise ValueError("earnings filings do not match their manifest")
-    return pq.read_table(folder / FILE_NAME, schema=SCHEMA)
+    return pq.read_table(folder / file_name, schema=SCHEMA)
+
+
+def earnings_8k(filings: pa.Table) -> pa.Table:
+    """Only the 8-K rows (drops the 10-Q/10-K rows kept `with_reports`)."""
+    return filings.filter(pc.equal(filings.column("form"), "8-K"))
+
+
+def event_counts(filings: pa.Table) -> dict[int, int]:
+    """8-K events per filing year."""
+    counts: dict[int, int] = {}
+    for filed in earnings_8k(filings).column("filing_date").to_pylist():
+        year = int(str(filed)[:4])
+        counts[year] = counts.get(year, 0) + 1
+    return dict(sorted(counts.items()))
 
 
 # Headlines ---------------------------------------------------------------------------
@@ -316,7 +392,7 @@ def earnings_events(filings: pa.Table, news: pa.Table, symbols: Sequence[str]):
     for rows in tagged.values():
         rows.sort()
     events = []
-    for row in filings.to_pylist():
+    for row in earnings_8k(filings).to_pylist():  # report rows are never events
         if row["symbol"] not in universe:
             continue
         accepted = row["acceptance_ns"]

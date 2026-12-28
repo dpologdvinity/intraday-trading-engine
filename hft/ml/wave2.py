@@ -27,6 +27,15 @@ ACTIVE days (at least one entry), exactly like the harness's `_daily_means` seri
   the CSCV Sharpe is NaN-aware, so a variant that idles more (a higher meta tau) is ranked
   on the same active-day basis as its DSR rather than diluted by zeros;
 - a fold with no active day (`zero_active_folds`) fails the pass rule;
+- event rules (earnings drift) may score with `per_fold_3x=False`: the pass rule is then
+  `ci_low > 0`, pooled 3x mean > 0 and mean difference > 0, with no per-year 3x
+  requirement (the summary records `per_fold_3x`);
+- `pbo_per_session=True` builds the PBO matrix on a per-session basis (each cohort value
+  divided by the variant's `hold`, idle days NaN) so variants with different holds rank
+  on comparable returns; the summary records `pbo_basis` (`per_session` or `cohort`);
+- a config with a truthy `control` flag marks a control variant: it is scored and
+  written but excluded from the trial count, the PBO matrix and the ledger rows, and is
+  listed separately under the summary's `controls`;
 - candidate: pass, DSR >= 0.9 (trials = ledger trials + the method's variants) and CSCV
   PBO < 0.5 over the complete variant set.
 """
@@ -41,6 +50,7 @@ from pathlib import Path
 import numpy as np
 
 from ..ideas.harness import append_ledger_row, ledger_trials
+from ..ideas.signals import REGISTRY
 from .evaluate import TRADING_DAYS, deflated_sharpe
 from .rl_train import pbo
 from .rule_tests import block_interval
@@ -101,9 +111,10 @@ def write_json_atomic(path: Path, value, **dump) -> None:
     """Write `value` as JSON to `path` via a temp file in the same folder and `os.replace`.
 
     A crash (or a preempted VM) before the replace leaves any previous file intact, so a
-    reader never sees a truncated summary or config.
+    reader never sees a truncated summary or config. Missing parent folders are created.
     """
     path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     try:
         temp.write_text(json.dumps(value, **dump))
@@ -122,8 +133,12 @@ def write_variant(
     dates: np.ndarray,
     *,
     hold: int = HOLD,
+    per_fold_3x: bool = True,
 ) -> dict:
     """Write one variant's artifacts under `out/<variant_id>/` and return its summary.
+
+    `per_fold_3x` (default True) requires every validation year's 3x mean to be positive;
+    False requires only the pooled 3x mean (`net_bp_3x`) to be positive.
 
     `hold` is the sessions each value spans (21 for cohort series, 1 for daily returns);
     it sets the Sharpe annualisation and the bootstrap block `max(3, hold)`.
@@ -207,20 +222,20 @@ def write_variant(
         ),
         "per_trade": float(trades.mean()) if len(trades) else 0.0,
         "hit_rate": float((trades > 0).mean()) if len(trades) else 0.0,
-        "passed": bool(
-            values
-            and not zero
-            and ci_low > 0
-            and mean_diff > 0
-            and all(f["at_3x"]["mean_bp"] > 0 for f in values)
-        ),
     }
+    net_3x = summary["net_bp_3x"]
+    cost_ok = all(f["at_3x"]["mean_bp"] > 0 for f in values) if per_fold_3x else bool(net_3x > 0)
+    summary["per_fold_3x"] = per_fold_3x
+    summary["passed"] = bool(values and not zero and ci_low > 0 and mean_diff > 0 and cost_ok)
     write_json_atomic(target / "summary.json", summary, indent=2)
     return summary
 
 
-def _variants(out: Path, method: str | None = None) -> list[str]:
+def _variants(out: Path, method: str | None = None, *, controls: bool = False) -> list[str]:
     """Variant folders under `out`; with `method`, only configs whose `method` matches.
+
+    Configs with a truthy `control` flag are left out unless `controls` is True, in which
+    case only those are returned.
 
     Configs without a `method` key always count, so other methods are unaffected. A
     control written with a different method key (e.g. `volmom-control`) is skipped.
@@ -229,10 +244,10 @@ def _variants(out: Path, method: str | None = None) -> list[str]:
     for p in sorted(Path(out).iterdir()):
         if not (p.is_dir() and (p / "summary.json").exists() and (p / "config.json").exists()):
             continue
-        if (
-            method is not None
-            and json.loads((p / "config.json").read_text()).get("method", method) != method
-        ):
+        config = json.loads((p / "config.json").read_text())
+        if method is not None and config.get("method", method) != method:
+            continue
+        if bool(config.get("control")) != controls:
             continue
         names.append(p.name)
     return names
@@ -250,14 +265,16 @@ def _num(value: float, fmt: str, unit: str) -> str:
 def ledger_row(method: str, summary: dict, config: dict, trials: int, day: date) -> str:
     """One idea-ledger row for a wave-2 variant, with the units written into each cell.
 
-    The signal cell is always `sleeve` (so `hft.ideas.proposer.parse_ledger` accepts it;
+    The signal cell is `sleeve` (so `hft.ideas.proposer.parse_ledger` accepts it;
     `meta`/`rank` are not idea-harness signals) and the idea cell starts with the method.
+    Method `earnings` uses `earnings_drift` once that signal is in the idea registry.
 
     Series-based methods C and D (`volmom`, `xsec`) use the sleeve-row layout of existing
     `sleeve` rows: per-trade net (bp/trade), "<level>%/day: a .. b bp" interval, 3x and
     excess per active day (bp/day). Methods A and B (`meta`, `rank`) use the rule-row
-    layout: cohort net, 3x and excess in bp/trade and an "a to b" interval. Values that
-    are not finite (a zero-active fold) print "n/a", never "+nan".
+    layout: cohort net, 3x and excess in bp/trade and an "a to b" interval; method
+    `earnings` does too. Values that are not finite (a zero-active fold) print "n/a",
+    never "+nan".
     """
     broad = BROAD_MARKER if config.get("universe") == "broad" else ""
     params = ", ".join(f"{k}={config[k]}" for k in sorted(config)) or "-"
@@ -273,10 +290,11 @@ def ledger_row(method: str, summary: dict, config: dict, trials: int, day: date)
         ci = f"{low:+.1f} to {high:+.1f}" if finite_ci else "n/a"
         net3 = _num(summary["net_bp_3x"], "+.1f", "bp/trade")
         excess = _num(summary["excess_bp"], "+.1f", "bp/trade")
+    signal = "earnings_drift" if method == "earnings" and "earnings_drift" in REGISTRY else "sleeve"
     cells = [
         day.isoformat(),
         f"{method} {summary['variant']} {summary['name']}{broad}",
-        "sleeve",
+        signal,
         params,
         summary.get("hold", HOLD),
         summary["trades"],
@@ -292,8 +310,22 @@ def ledger_row(method: str, summary: dict, config: dict, trials: int, day: date)
     return "| " + " | ".join(str(c).replace("|", "\\|") for c in cells) + " |"
 
 
-def pbo_matrix(out: Path, variants: list[str]) -> np.ndarray:
+def _recorded_hold(folder: Path) -> int:
+    """Sessions per value for a variant: summary.json's `hold`, else config.json's."""
+    for name in ("summary.json", "config.json"):
+        path = folder / name
+        if path.exists():
+            hold = json.loads(path.read_text()).get("hold")
+            if hold:
+                return int(hold)
+    raise ValueError(f"variant {folder.name} records no hold; cannot score per session")
+
+
+def pbo_matrix(out: Path, variants: list[str], *, per_session: bool = False) -> np.ndarray:
     """(days, variants) PBO matrix on the pooled calendar, idle and missing days NaN.
+
+    With `per_session`, each variant's cohort series is divided by its recorded `hold`
+    (summary.json, else config.json) before alignment; ValueError when neither has one.
 
     Uses `oos-active.npy` when present (older artifacts without it count every day).
     """
@@ -302,6 +334,8 @@ def pbo_matrix(out: Path, variants: list[str]) -> np.ndarray:
     matrix = np.full((len(calendar), len(variants)), np.nan)
     for column, (v, day) in enumerate(zip(variants, dates, strict=True)):
         value = np.load(out / v / "oos-daily.npy").astype(float)
+        if per_session:
+            value = value / _recorded_hold(out / v)
         path = out / v / "oos-active.npy"
         if path.exists():
             value = np.where(np.load(path), value, np.nan)
@@ -319,8 +353,13 @@ def wave2_summarize(
     record: bool = False,
     blocks: int = PBO_BLOCKS,
     day: date | None = None,
+    pbo_per_session: bool = False,
 ) -> dict:
     """Score every variant under `out`, write `out/summary.json` and return it.
+
+    Control variants (config `control` true) are scored but kept out of the trials, PBO and
+    ledger rows; they are listed under `controls`. `pbo_per_session` selects the per-session
+    PBO basis (recorded as `pbo_basis`).
 
     Trials = max(`trials`, ledger trials + `expected`). PBO is computed only when all
     `expected` variants exist and the aligned matrix has at least `blocks` rows (else
@@ -335,9 +374,15 @@ def wave2_summarize(
     configs = {v: json.loads((out / v / "config.json").read_text()) for v in names}
     value = None
     if names and len(names) == expected:
-        matrix = pbo_matrix(out, names)
+        matrix = pbo_matrix(out, names, per_session=pbo_per_session)
         if len(matrix) >= blocks:
             value = float(pbo(matrix, blocks=blocks, nan_aware=True))
+    controls = []
+    for v in _variants(out, method, controls=True):
+        c = json.loads((out / v / "summary.json").read_text())
+        controls.append(
+            {k: c.get(k) for k in ("name", "passed", "net_bp", "excess_bp")} | {"id": v}
+        )
     for v, s in summaries.items():
         s["deflated_sharpe"] = deflated_sharpe(s["mean_sharpe"], count, s["days"])
         if "control_sharpe" in s:  # meta: the control gain at the final trial count
@@ -358,7 +403,9 @@ def wave2_summarize(
         "expected": expected,
         "complete": len(names) == expected,
         "pbo": value,
+        "pbo_basis": "per_session" if pbo_per_session else "cohort",
         "variants": summaries,
+        "controls": controls,
     }
     write_json_atomic(out / "summary.json", result, indent=2)
     if record:
@@ -371,3 +418,23 @@ def wave2_summarize(
             )
             append_ledger_row(ledger, row)
     return result
+
+
+def _nan(value: float | None) -> float:
+    """`value`, or NaN when it is missing."""
+    return float("nan") if value is None else float(value)
+
+
+def controls_table(result: dict) -> str:
+    """Markdown table of a summary's control variants, or "" when it has none."""
+    rows = result.get("controls") or []
+    if not rows:
+        return ""
+    lines = ["", "Controls (not trials)", "", "| id | name | passed | net bp | excess bp |"]
+    lines.append("| --- | --- | --- | --- | --- |")
+    for c in rows:
+        lines.append(
+            f"| {c['id']} | {c['name']} | {c['passed']} | {_num(_nan(c.get('net_bp')), '+.1f', '')}"
+            f" | {_num(_nan(c.get('excess_bp')), '+.1f', '')} |"
+        )
+    return "\n".join(lines)

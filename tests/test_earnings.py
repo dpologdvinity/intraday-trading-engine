@@ -15,8 +15,10 @@ from hft.ml.earnings import (
     acceptance_ns,
     cik_map,
     download_filings,
+    earnings_8k,
     earnings_events,
     earnings_filings,
+    event_counts,
     first_close_after,
     first_open_after,
     parse_eps_headline,
@@ -265,3 +267,82 @@ def test_entry_after_a_pre_open_report_is_that_morning_after_the_close_the_next(
     assert first_close_after(closes[0], closes) == 1  # at the close: the next session
     assert first_close_after(after_close, closes) == 1
     assert datetime.fromtimestamp(after_close / 1e9, UTC).hour == 20
+
+
+def test_unknown_ticker_counted(tmp_path):
+    download_filings(["AAPL", "ZZZZ"], tmp_path, FakeEdgar(), file_name="b.parquet")
+    manifest = json.loads((tmp_path / "b.parquet.manifest.json").read_text())
+    assert manifest["skipped"] == ["ZZZZ"]
+    assert manifest["symbols"] == 2
+    assert list(manifest["filings"]) == ["AAPL"]
+
+
+def test_dotted_ticker_maps_to_dashed_cik_entry(tmp_path):
+    client = FakeEdgar()
+    key = "https://www.sec.gov/files/company_tickers.json"
+    client.payloads[key]["1"] = {"cik_str": 320193, "ticker": "BRK-B", "title": "x"}
+    download_filings(["BRK.B"], tmp_path, client, file_name="b.parquet")
+    manifest = json.loads((tmp_path / "b.parquet.manifest.json").read_text())
+    assert manifest["skipped"] == []
+    assert set(read_filings(tmp_path, "b.parquet").column("symbol").to_pylist()) == {"BRK.B"}
+
+
+def test_older_files_pages_followed(tmp_path):
+    client = FakeEdgar()
+    download_filings(["AAPL"], tmp_path, client, file_name="b.parquet")
+    table = read_filings(tmp_path, "b.parquet")
+    assert table.column("accession").to_pylist() == ["0001-16-1", "0001-24-1"]
+    assert "CIK0000320193-submissions-001.json" in " ".join(client.calls)
+
+
+def test_file_name_separates_caches(tmp_path):
+    download_filings(["AAPL"], tmp_path, FakeEdgar())
+    download_filings(["AAPL", "ZZZZ"], tmp_path, FakeEdgar(), file_name="edgar-8k-broad.parquet")
+    assert read_filings(tmp_path).num_rows == 2
+    assert read_filings(tmp_path, "edgar-8k-broad.parquet").num_rows == 2
+    assert (tmp_path / "manifest.json").exists()
+    assert (tmp_path / "edgar-8k-broad.parquet.manifest.json").exists()
+
+
+def test_with_reports_keeps_10q_rows_and_earnings_8k_filters_them(tmp_path):
+    client = FakeEdgar()
+    older = client.payloads["https://data.sec.gov/submissions/CIK0000320193-submissions-001.json"]
+    client.payloads["https://data.sec.gov/submissions/CIK0000320193-submissions-001.json"] = _block(
+        *zip(
+            older["accessionNumber"],
+            older["form"],
+            older["items"],
+            older["acceptanceDateTime"],
+            older["filingDate"],
+            strict=True,
+        ),
+        ("0001-18-1", "10-K", "", "2018-02-01T10:00:00.000Z", "2018-02-01"),
+    )
+    download_filings(["AAPL"], tmp_path, client, file_name="r.parquet", with_reports=True)
+    table = read_filings(tmp_path, "r.parquet")
+    assert sorted(table.column("form").to_pylist()) == ["10-K", "10-Q", "8-K", "8-K"]
+    assert set(table.column("items").to_pylist()) >= {""}
+    assert earnings_8k(table).num_rows == 2
+    assert event_counts(table) == {2016: 1, 2024: 1}  # no 2018 from the 10-K
+    manifest = json.loads((tmp_path / "r.parquet.manifest.json").read_text())
+    assert manifest["with_reports"] is True
+    assert manifest["filings"] == {"AAPL": 2}
+    assert manifest["reports"] == {"AAPL": 2}
+
+
+def test_report_rows_never_become_events():
+    accepted = _ns("2024-08-01T20:31:00+00:00")
+    filings = _filings(("AAPL", "a1", accepted))
+    reports = filings.to_pylist() + [dict(filings.to_pylist()[0], accession="q1", form="10-Q")]
+    mixed = pa.Table.from_pylist(reports, schema=SCHEMA)
+    events = earnings_events(mixed, _news(), ["AAPL"])
+    assert [e.accession for e in events] == ["a1"]
+
+
+def test_get_text_returns_the_decoded_body_and_keeps_the_host_guard():
+    client = EdgarClient(
+        AGENT, transport=lambda u, h: "EPS €1.23 <b>x</b>".encode(), sleep=lambda s: None
+    )
+    assert client.get_text("https://www.sec.gov/Archives/edgar/data/1/2/a.htm").startswith("EPS")
+    with pytest.raises(EdgarError):
+        client.get_text("https://example.com/a.htm")
