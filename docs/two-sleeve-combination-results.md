@@ -67,7 +67,7 @@ inverse-volatility blend is slightly negative in 2017. But the daily-series Shar
 gives a DSR of about 0.2 at 370 trials, nowhere near 0.9.
 
 The correlation of 0.44 limits the diversification. The theoretical equal-weight Sharpe is about
-0.78 * sqrt(2 / 1.437) = 0.92, where 0.78 is the mean of the two sleeve Sharpes, which matches the
+0.77 * sqrt(2 / 1.437) = 0.91, where 0.77 is the mean of the two sleeve Sharpes, which matches the
 measured 0.88 to 0.92. Accruals alone fails in 2017 and 2022 and momentum alone is strongest in
 2022, so the blend smooths years but does not lift the Sharpe far enough.
 
