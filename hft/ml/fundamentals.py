@@ -17,11 +17,20 @@ Rules (pre-registered in docs/specs/2026-12-28-fundamentals-factors-preregistrat
 - ``prior_assets`` is the same accession's assets instant about 365 days earlier, else the
   previous fiscal year's assets when that year ended about 365 days earlier, else NaN.
 - Rows missing ``filed`` or ``accn`` are skipped.
+
+Point-in-time use (``usable_index`` / ``factor_matrix``): a fiscal year becomes usable on the
+SECOND session after its filing date (the first session strictly after ``filed``, plus one),
+so a filing never feeds a decision on the day it appears. All four factors of a fiscal year
+switch together at that index, one value per year from ``factor_values``. The latest usable
+fiscal year is held until the next one becomes usable, but a year whose period ``end`` is more
+than 548 days before the session date is stale and yields NaN.
 """
 
 import math
 from datetime import date, timedelta
 from typing import NamedTuple
+
+import numpy as np
 
 CONCEPTS: dict[str, tuple[str, ...]] = {
     "revenue": (
@@ -163,3 +172,85 @@ def extraction_counts(tables: dict[str, list[FiscalYear]]) -> dict:
         "counts": {c: len(v) for c, v in with_min.items()},
         "no_10k": sorted(name for name, years in tables.items() if not years),
     }
+
+
+FACTORS = ("gp_a", "roa", "accruals", "asset_growth")
+GOOD_HIGH = {"gp_a": True, "roa": True, "accruals": False, "asset_growth": False}
+MAX_AGE_DAYS = 548
+
+
+def _ratio(num: float, den: float) -> float:
+    """num/den, NaN when either is not finite or the denominator is not positive."""
+    if not (math.isfinite(num) and math.isfinite(den)) or den <= 0:
+        return math.nan
+    return num / den
+
+
+def factor_values(year: FiscalYear) -> dict[str, float]:
+    """The four factors of one fiscal year; any missing component or assets <= 0 gives NaN.
+
+    gp_a = (revenue - cogs) / assets when both are finite, else gross_profit / assets;
+    roa = net_income / assets; accruals = (net_income - cfo) / assets;
+    asset_growth = assets / prior_assets - 1 (needs prior_assets > 0).
+    """
+    v = year.values
+    assets = v["assets"]
+    if math.isfinite(v["revenue"]) and math.isfinite(v["cogs"]):
+        gross = v["revenue"] - v["cogs"]
+    else:
+        gross = v["gross_profit"]
+    growth = _ratio(assets, year.prior_assets) if assets > 0 else math.nan
+    return {
+        "gp_a": _ratio(gross, assets),
+        "roa": _ratio(v["net_income"], assets),
+        "accruals": _ratio(v["net_income"] - v["cfo"], assets),
+        "asset_growth": growth - 1.0,
+    }
+
+
+def usable_index(filed: str, dates: np.ndarray) -> int | None:
+    """Index of the second session after ``filed``; None when it lies past the data.
+
+    The first session whose date is strictly after the filing date is index ``i``; the year is
+    usable from ``i + 1``. ``dates`` is a sorted array of 'YYYY-MM-DD' strings.
+    """
+    first = int(np.searchsorted(dates, filed[:10], side="right"))
+    index = first + 1
+    return index if index < len(dates) else None
+
+
+def factor_matrix(
+    tables: dict[str, list[FiscalYear]],
+    symbols: tuple[str, ...],
+    dates: np.ndarray,
+    factor: str,
+    *,
+    max_age_days: int = MAX_AGE_DAYS,
+) -> np.ndarray:
+    """(D, S) point-in-time values of ``factor``; NaN where nothing usable and fresh exists.
+
+    For each symbol and session d the value comes from the latest fiscal year (by ``end``)
+    whose ``usable_index`` is <= d, provided its ``end`` is within ``max_age_days`` of the
+    session date. The whole fiscal year switches in at once; a symbol without a table is NaN.
+    """
+    out = np.full((len(dates), len(symbols)), np.nan)
+    if factor not in FACTORS:
+        raise ValueError(f"unknown factor {factor!r}")
+    session_days = np.array([_day(str(d)).toordinal() for d in dates])
+    for col, symbol in enumerate(symbols):
+        entries = []  # (usable index, end ordinal, value), by increasing end
+        for year in sorted(tables.get(symbol, []), key=lambda y: y.end):
+            index = usable_index(year.filed, dates)
+            if index is not None:
+                entries.append((index, _day(year.end).toordinal(), factor_values(year)[factor]))
+        for pos, (index, end_ord, value) in enumerate(entries):
+            # Held until a later fiscal year that is already usable supersedes it.
+            stop = len(dates)
+            for later_index, _, _ in entries[pos + 1 :]:
+                stop = min(stop, later_index)
+            start = index
+            if stop <= start:
+                continue
+            fresh = session_days[start:stop] - end_ord <= max_age_days
+            out[start:stop, col] = np.where(fresh, value, np.nan)
+    return out
