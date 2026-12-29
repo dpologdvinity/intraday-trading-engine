@@ -590,3 +590,14 @@ sleeve's first decision falls on the next month start (2027-01-04). The shadow r
 probation needs 20 paper sessions with a positive sum (allocator rule) or a research
 candidate at DSR >= 0.9 and PBO < 0.5. The owner installs the cron watchdog and record
 lines (owner steps file).
+
+**Addendum (2026-12-29, 10:05 ET).** The owner asked for a wider universe the same morning.
+PR #60 added a momentum validation series on the 493-name S&P list (development split,
+1,489 sessions, mean +14.24 bp/day, no PBO, so probation weight) and
+`configs/portfolio-broad.toml`. The 68-name run had already bought its ten probation
+momentum names at 09:31 (about $247 in total); the runner has no liquidation command and
+starts only on a flat account, so those ten paper positions were closed by hand at about
+10:00 ET and the run `portfolio` was retired after one morning. The real run is now
+`portfolio-broad` (started 10:03 ET, same allocator and limits, momentum picks from 493
+names, fallback basket from the ML names with measured spreads); its first decisions fall
+on 2026-12-30.
