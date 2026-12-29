@@ -566,3 +566,27 @@ estimable. Turnover 4.03% and 0.57% of sleeve capital per session.
 the +0.2 bar, so the live momentum sleeve stays monthly, as does accruals. Owner item: align the live
 12-1 sleeve to the ledger's 126/21 (needs a pre-registration) and re-test tranches with the signal fixed.
 Nothing frozen, holdout and test unread. Results: `docs/tranche-sleeves-results.md`.
+
+## 2026-12-29: real portfolio paper run started (account 1)
+
+**Idea.** Move the multi-sleeve portfolio runner from shadow to real paper orders after one
+clean shadow session, so the forward paper record (the only remaining route to funding a
+sleeve) starts accumulating.
+
+**Method.** The shadow run of 2026-12-28 was verified clean (bars refresh under the shared
+lock, allocator row, picks and shadow rows for every name, no errors). The news-picks bot
+was retired after its 15:55 flat so account 1 holds nothing else. Paper account 1 was flat
+with no open orders and about $100k cash. The run `portfolio` started at 08:21 ET on
+2026-12-29 with `configs/portfolio-paper.toml`: fallback sleeve (trend-filtered, lowest
+spread) and the monthly momentum sleeve, $5,000 budget, allocator weights fallback 0.95 /
+momentum 0.05 (probation: the momentum validation series has a positive mean but no PBO
+below 0.5 and no paper record yet).
+
+**Result.** Operational only; the paper record begins with this session. The momentum
+sleeve's first decision falls on the next month start (2027-01-04). The shadow run
+`portfolio-shadow` is retired; `portfolio-accruals` continues as a shadow pre-check.
+
+**Decision.** Real paper orders are authorised on account 1 for this run only. Funding above
+probation needs 20 paper sessions with a positive sum (allocator rule) or a research
+candidate at DSR >= 0.9 and PBO < 0.5. The owner installs the cron watchdog and record
+lines (owner steps file).
