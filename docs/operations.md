@@ -328,6 +328,20 @@ Only after the owner approves the real start, prefix `SHADOW=0 PORTFOLIO_ACCOUNT
 shadow and a real run alike, so a running shadow process suppresses a real start and the
 reverse; switch by stopping the shadow run first.
 
+`configs/portfolio-broad.toml` is the same two sleeves with momentum picking from the 493 S&P 500
+names in `data/ml-broad` (the fallback sleeve still ranks ML-universe names only; its validation series
+is `artifacts/portfolio/momentum-broad-oos`, from `scripts/momentum_validation_series.py --root
+data/ml-broad --symbols-file configs/sp500-2026-12-26.txt --out artifacts/portfolio/momentum-broad-oos`).
+It has its own run identity, `portfolio-broad`:
+
+```bash
+SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-broad.toml RUN=portfolio-broad tmp/start-portfolio.sh
+.venv/bin/python scripts/paper_report.py --run portfolio-broad
+*/10 7-16 * * 1-5 cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:configs/portfolio-broad.toml --name portfolio-broad$" >/dev/null || SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-broad.toml RUN=portfolio-broad tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
+@reboot sleep 90; cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:configs/portfolio-broad.toml --name portfolio-broad$" >/dev/null || SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-broad.toml RUN=portfolio-broad tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
+40 16 * * 1-5 cd ~/git/hft && taskset -c 4,5 nice -n 19 scripts/record_paper_day.sh portfolio-broad >> tmp/record.log 2>&1
+```
+
 Resetting a halted sleeve's multi-day guard is a load-edit-save of the saved state through
 `AccountStateStore` (never a hand edit: the file's checksum would fail closed with "corrupt
 account state"); the exact command is in the trading spec under "Multi-day sleeves". With no sleeve funded, the first weeks hold

@@ -47,7 +47,8 @@ sys.path.insert(0, str(ROOT))
 
 from hft.ideas.harness import load_bars
 from hft.ideas.signals import Bars
-from hft.ml.universe import UNIVERSE
+from hft.ml.sleeve_search import universe_half_spreads
+from hft.ml.universe import UNIVERSE, read_symbol_file
 from hft.ml.wave2 import FoldResult, write_variant
 from hft.portfolio.backtest import BacktestConfig, simulate
 from hft.portfolio.sleeves.fallback import FallbackSleeve
@@ -154,8 +155,17 @@ def volmom_variant(
     return write_variant(out_root, name, config, folds, series[keep], dates[keep], hold=1)
 
 
-def write_series(folder: Path, dates: np.ndarray, daily: np.ndarray, top: int = TOP) -> None:
-    """Save the series files; the config records the split, the rule and that no PBO exists."""
+def write_series(
+    folder: Path,
+    dates: np.ndarray,
+    daily: np.ndarray,
+    top: int = TOP,
+    extra: dict | None = None,
+) -> None:
+    """Save the series files; the config records the split, the rule and that no PBO exists.
+
+    `extra` adds provenance keys (root, symbols, symbols_file) to the config.
+    """
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     np.save(folder / "oos-daily.npy", np.asarray(daily, float))
@@ -170,6 +180,7 @@ def write_series(folder: Path, dates: np.ndarray, daily: np.ndarray, top: int = 
         "last_date": str(dates[-1]),
         "rows": len(daily),
         "pbo": None,
+        **(extra or {}),
     }
     (folder / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
@@ -180,22 +191,43 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--root", type=Path, default=ROOT / "data" / "ml")
     parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument(
+        "--symbols-file",
+        type=Path,
+        default=None,
+        help="one symbol per line; default is the ML universe",
+    )
+    parser.add_argument("--half-spread-default", type=float, default=5.0)
     parser.add_argument("--vol-target", type=float, action="append", default=None)
     parser.add_argument("--out-root", type=Path, default=WAVE2_OUT)
     args = parser.parse_args(argv)
-    symbols = [s.ticker for s in UNIVERSE if not s.trade_only]
-    spreads = {s.ticker: float(s.half_spread_bps) for s in UNIVERSE if not s.trade_only}
+    if args.symbols_file is None:
+        symbols = [s.ticker for s in UNIVERSE if not s.trade_only]
+        spreads = {s.ticker: float(s.half_spread_bps) for s in UNIVERSE if not s.trade_only}
+    else:
+        symbols = read_symbol_file(args.symbols_file)
+        spreads = {}
     try:
         bars = load_bars(args.root, symbols, SPLIT)
     except FileNotFoundError as error:
         parser.exit(2, f"error: {error}\n")
+    if args.symbols_file is not None:
+        values = universe_half_spreads(bars.symbols, args.half_spread_default).tolist()
+        spreads = dict(zip(bars.symbols, values))
     if args.vol_target:
         for target in [*args.vol_target, None]:  # None: the unscaled control
             summary = volmom_variant(bars, spreads, args.out_root, target)
             print(f"{summary['name']} {summary['variant']}: passed={summary['passed']}")
         return 0
     dates, daily = momentum_series(bars, spreads)
-    write_series(args.out, dates, daily)
+    extra = None
+    if args.symbols_file is not None:
+        extra = {
+            "root": str(args.root),
+            "symbols": len(bars.symbols),
+            "symbols_file": str(args.symbols_file),
+        }
+    write_series(args.out, dates, daily, extra=extra)
     total = float(np.prod(1 + daily) - 1)
     print(
         f"momentum validation series: {len(daily)} sessions {dates[0]}..{dates[-1]}, "

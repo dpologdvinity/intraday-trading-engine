@@ -127,3 +127,41 @@ def test_main_without_vol_target_keeps_default_and_with_it_writes_wave2(monkeypa
     args = ["--root", str(tmp_path), "--vol-target", "0.1", "--out-root", str(tmp_path / "w")]
     assert script.main(args) == 0
     assert seen == [(tmp_path / "w", 0.1), (tmp_path / "w", None)]
+
+
+def test_symbols_file_selects_universe_and_records_it(monkeypatch, tmp_path):
+    script = _module()
+    names = tuple(f"S{chr(65 + i)}" for i in range(SYMBOLS))  # letters only: file tickers
+    symbols_file = tmp_path / "syms.txt"
+    symbols_file.write_text("\n".join(names) + "\n")
+    seen = []
+
+    def fake_load(root, symbols, split):
+        seen.append(tuple(symbols))
+        return _bars(symbols=names)
+
+    monkeypatch.setattr(script, "load_bars", fake_load)
+    out = tmp_path / "out"
+    args = ["--root", str(tmp_path), "--symbols-file", str(symbols_file), "--out", str(out)]
+    assert script.main([*args, "--half-spread-default", "7.5"]) == 0
+    assert seen == [names]
+    config = json.loads((out / "config.json").read_text())
+    assert config["symbols"] == SYMBOLS and config["symbols_file"] == str(symbols_file)
+    assert config["root"] == str(tmp_path) and config["pbo"] is None
+
+
+def test_default_path_still_uses_the_ml_universe(monkeypatch, tmp_path):
+    from hft.ml.universe import UNIVERSE
+
+    script = _module()
+    seen = []
+
+    def fake_load(root, symbols, split):
+        seen.append(list(symbols))
+        return _bars(symbols=tuple(symbols[:SYMBOLS]))
+
+    monkeypatch.setattr(script, "load_bars", fake_load)
+    assert script.main(["--root", str(tmp_path), "--out", str(tmp_path / "out")]) == 0
+    assert seen == [[s.ticker for s in UNIVERSE if not s.trade_only]]
+    config = json.loads((tmp_path / "out" / "config.json").read_text())
+    assert "symbols_file" not in config
