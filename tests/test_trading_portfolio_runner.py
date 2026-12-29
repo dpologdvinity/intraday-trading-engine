@@ -1202,6 +1202,18 @@ def test_accruals_config_file_parses():
     assert config.allocate_weekday == 0 and accruals.shadow_when_unfunded
 
 
+def test_broad_config_file_parses():
+    from hft.trading.command import ROOT
+
+    config = load_config(ROOT / "configs" / "portfolio-broad.toml")
+    assert config.data_root == ROOT / "data" / "ml-broad"
+    assert config.half_spread_default_bps == 5.0 and len(config.symbols) == 493
+    assert {s.kind for s in config.sleeves} == {"fallback", "momentum"}
+    momentum = next(s for s in config.sleeves if s.kind == "momentum")
+    assert momentum.validation_series == ROOT / "artifacts/portfolio/momentum-broad-oos"
+    assert config.multiday_drawdown == {"momentum": 0.08, "fallback": 0.10}
+
+
 @pytest.mark.parametrize("value", [float("nan"), -5.0, 0, "lots", True])
 def test_edge_claim_sanity_falls_back(tmp_path, value):
     from hft.portfolio.sleeves.accruals import EDGE_BPS

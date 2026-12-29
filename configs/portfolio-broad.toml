@@ -1,0 +1,51 @@
+# Broad-universe portfolio paper run: the same two sleeves as portfolio-paper.toml, but
+# momentum picks from the 493 S&P 500 names in data/ml-broad. The fallback sleeve still
+# ranks only ML-universe names (the ones with known half-spreads). This config has its own
+# run identity (run name `portfolio-broad`); never reuse the `portfolio` name for it.
+#
+#   python -m hft trade --paper --strategy portfolio:configs/portfolio-broad.toml \
+#       --name portfolio-broad                   # real paper orders
+#   python -m hft trade --paper --strategy portfolio:configs/portfolio-broad.toml \
+#       --name portfolio-broad-shadow --shadow-only # shadow only; never reuse a real run name
+#
+# Field reference: hft/trading/portfolio_config.py. Changing this file changes the run
+# identity, so a changed portfolio needs a new run name.
+
+total_budget = 5000                 # dollars the portfolio sizes against
+k = 2.0                             # edge gate: claimed edge >= k x round-trip cost
+symbols_file = "configs/sp500-2026-12-26.txt"   # 493 S&P 500 names (survivorship-biased)
+data_root = "data/ml-broad"         # broad daily bars, refreshed in place
+half_spread_default_bps = 5.0       # edge-gate half-spread of names outside the ML universe
+refresh_time = "08:55"              # New York time of the daily bar refresh
+trade_window = ["09:31", "10:30"]   # rebalance orders only inside this window
+allocate_weekday = 0                # weekly allocator step on Monday (or the first
+                                    # session after it), before the open
+
+[allocator]                         # the merged allocator policy (plan 1)
+probation = 0.05
+cap = 0.40
+dsr_min = 0.9
+pbo_max = 0.5
+paper_sessions_min = 20
+defund_window = 40
+
+[multiday_drawdown]                 # rolling 60-session limits (recovery study);
+momentum = 0.08
+fallback = 0.10
+
+[[sleeves]]
+name = "fallback"
+kind = "fallback"
+fraction = 1.0                      # receives the remainder of the allocation
+names = 5                           # ML-universe names only
+trend_window = 200
+
+[[sleeves]]
+name = "momentum"
+kind = "momentum"
+fraction = 0.40                     # never more than the allocator's cap
+top = 10
+# Development-split daily returns of the momentum sleeve on the 493 names, written by
+# scripts/momentum_validation_series.py --symbols-file (git-ignored artifacts). No PBO
+# estimate exists, so the deflated Sharpe cannot fund it: probation or paper route only.
+validation_series = "artifacts/portfolio/momentum-broad-oos"
