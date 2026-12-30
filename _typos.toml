@@ -9,9 +9,11 @@ extend-exclude = [
 ]
 
 [default.extend-words]
-# Ticker symbol BA (Boeing) and VLUE (iShares MSCI USA Value ETF).
+# Ticker symbols BA (Boeing), VLUE (iShares MSCI USA Value ETF) and HPE (Hewlett Packard
+# Enterprise), which appear in paper-run records.
 "ba" = "ba"
 "vlue" = "vlue"
+"hpe" = "hpe"
 # PnL (profit and loss) is split by the tokenizer into "Pn" + "L".
 "pn" = "pn"
 # "marginable" is the Alpaca API field/term for margin-eligible assets.
