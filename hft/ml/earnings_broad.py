@@ -212,10 +212,20 @@ def control_picks(
 
 
 def evaluate_variant(
-    bars: Bars, half_spreads: np.ndarray, picks: np.ndarray, *, hold: int
+    bars: Bars,
+    half_spreads: np.ndarray,
+    picks: np.ndarray,
+    *,
+    hold: int,
+    universe: np.ndarray | None = None,
 ) -> tuple[dict[int, FoldResult], np.ndarray, np.ndarray]:
     """One `FoldResult` per development year 2016-2022 (years with sessions), pooled daily
     series and dates. Entries are rows of the year; exits may read the next year's opens.
+
+    `universe` (D, S) bool, when given, restricts the cost-free holding benchmark to the
+    names in it on each entry date (the point-in-time universe of
+    `hft.ml.membership.pit_mask`); None holds every valid name, as before. It does not
+    filter `picks`: callers mask those themselves (`picks & universe`).
 
     Raises ValueError unless `bars` end by 2022-12-31 (development bars only), so no exit
     reads a reserved open. `active` marks rows with a pick that has a finite net. `extra`
@@ -230,7 +240,13 @@ def evaluate_variant(
     picks = np.asarray(picks, bool)
     h1 = hold_matrices(bars, half_spreads, hold=hold)
     h3 = hold_matrices(bars, half_spreads, hold=hold, multiple=3.0)
-    base = holding_series(h1)
+    if universe is None:
+        base = holding_series(h1)
+    else:
+        universe = np.asarray(universe, bool)
+        if universe.shape != picks.shape:
+            raise ValueError("universe must have the picks' (D, S) shape")
+        base = cohort_series(h1.gross, h1.valid & universe)
     daily_all = cohort_series(h1.net, picks)
     net3_all = cohort_series(h3.net, picks)
     years = np.array([int(str(d)[:4]) for d in bars.dates])
