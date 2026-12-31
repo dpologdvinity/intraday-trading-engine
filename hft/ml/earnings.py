@@ -126,6 +126,11 @@ class EdgarClient:
                 if error.code not in (429, 500, 502, 503) or attempt == 4:
                     raise EdgarError(f"EDGAR answered {error.code} for {url}") from error
                 self._sleep(10.0 * (attempt + 1))  # EDGAR asks clients to back off
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+                # Transient network failure (unreachable, reset, timeout): retry with back-off.
+                if attempt == 4:
+                    raise EdgarError(f"network error for {url}: {error}") from error
+                self._sleep(10.0 * (attempt + 1))
         raise EdgarError(f"no answer from {url}")  # pragma: no cover - loop always returns
 
 
