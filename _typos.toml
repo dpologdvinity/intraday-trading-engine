@@ -24,3 +24,5 @@ extend-exclude = [
 "gae" = "gae"
 # Deliberate near-miss input ("abd" vs "abc") in the hash tests.
 "abd" = "abd"
+# DuPont / DowDuPont (company names in the point-in-time membership overrides).
+"pont" = "pont"
