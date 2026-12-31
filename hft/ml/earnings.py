@@ -60,6 +60,13 @@ SCHEMA = pa.schema(
 )
 
 
+# Detailed cache (sprint family B): every 8-K with its item codes, plus every 10-Q, each with
+# the period of report and the primary document name from the submissions API.
+DETAIL_SCHEMA = SCHEMA.append(pa.field("report_date", pa.string())).append(
+    pa.field("primary_document", pa.string())
+)
+
+
 class EdgarError(RuntimeError):
     """EDGAR refused a request or returned something unexpected."""
 
@@ -149,6 +156,7 @@ def earnings_filings(
     *,
     with_reports: bool = False,
     forms: tuple[str, ...] | None = None,
+    detail: bool = False,
 ) -> list[dict]:
     """8-K filings with Item 2.02 from columnar submission blocks (`filings.recent` and
     the older `filings.files` pages), from FIRST_FILING on, oldest first.
@@ -158,19 +166,33 @@ def earnings_filings(
 
     With `forms` the 8-K rule is replaced: exactly the filings whose form string is in
     `forms` are kept (items empty). `4/A` is a different string, so `("4",)` excludes it.
+
+    With `detail` every 8-K (items kept, whatever they are) and every 10-Q (items empty) is
+    kept, and each row also carries `report_date` (period of report) and
+    `primary_document` (file name); `forms` and `with_reports` are ignored.
     """
     rows = {}
     for block in blocks:
+        count = len(block["accessionNumber"])
+        report_dates = block.get("reportDate") or [""] * count
+        documents = block.get("primaryDocument") or [""] * count
         columns = zip(
             block["accessionNumber"],
             block["form"],
             block["items"],
             block["acceptanceDateTime"],
             block["filingDate"],
+            report_dates,
+            documents,
             strict=True,
         )
-        for accession, form, items, accepted, filed in columns:
-            if forms is not None:
+        for accession, form, items, accepted, filed, report_date, document in columns:
+            if detail:
+                if form not in ("8-K", "10-Q"):
+                    continue
+                if form == "10-Q":
+                    items = ""
+            elif forms is not None:
                 if form not in forms:
                     continue
                 items = ""
@@ -189,6 +211,9 @@ def earnings_filings(
                 "acceptance_ns": acceptance_ns(accepted),
                 "filing_date": filed,
             }
+            if detail:
+                rows[accession]["report_date"] = report_date or ""
+                rows[accession]["primary_document"] = document or ""
     return sorted(rows.values(), key=lambda r: (r["acceptance_ns"], r["accession"]))
 
 
@@ -199,6 +224,7 @@ def fetch_filings(
     *,
     with_reports: bool = False,
     forms: tuple[str, ...] | None = None,
+    detail: bool = False,
 ) -> list[dict]:
     """Every 8-K Item 2.02 filing (and, with `with_reports`, every 10-Q/10-K) of one
     company under any of its registrants, following older pages as needed. With `forms`
@@ -211,7 +237,9 @@ def fetch_filings(
         for page in filings.get("files", []):
             if page["filingTo"] >= FIRST_FILING.isoformat():
                 blocks.append(client.get(SUBMISSIONS_URL.format(name=page["name"])))
-        rows += earnings_filings(symbol, cik, blocks, with_reports=with_reports, forms=forms)
+        rows += earnings_filings(
+            symbol, cik, blocks, with_reports=with_reports, forms=forms, detail=detail
+        )
     return sorted(rows, key=lambda r: (r["acceptance_ns"], r["accession"]))
 
 
@@ -237,6 +265,7 @@ def download_filings(
     file_name: str = FILE_NAME,
     with_reports: bool = False,
     forms: tuple[str, ...] | None = None,
+    detail: bool = False,
 ) -> Path:
     """Fetch and cache the filings once; an existing cache is kept as it is.
 
@@ -246,9 +275,14 @@ def download_filings(
 
     `forms` (for example `("4",)`) stores exactly the filings of those forms instead of
     the 8-K Item 2.02 rule; it cannot be combined with `with_reports`.
+
+    `detail` stores every 8-K and 10-Q with `DETAIL_SCHEMA` (read it back with
+    `read_filings(..., detail=True)`); it cannot be combined with `forms` or `with_reports`.
     """
     if forms is not None and with_reports:
         raise ValueError("forms and with_reports cannot be combined")
+    if detail and (forms is not None or with_reports):
+        raise ValueError("detail cannot be combined with forms or with_reports")
     folder = Path(root)
     path = folder / file_name
     if path.exists():
@@ -267,18 +301,21 @@ def download_filings(
             (cik, *FORMER_CIKS.get(symbol, ())),
             with_reports=with_reports,
             forms=forms,
+            detail=detail,
         )
         events = len(found) if forms is not None else sum(1 for r in found if r["form"] == "8-K")
         if not events:
             missing[symbol] = (
-                "no 8-K Item 2.02 filings" if forms is None else f"no {'/'.join(forms)} filings"
+                ("no 8-K filings" if detail else "no 8-K Item 2.02 filings")
+                if forms is None
+                else f"no {'/'.join(forms)} filings"
             )
         rows += found
         counts[symbol] = events
         reports[symbol] = len(found) - events
         print(f"{symbol:<6} {events:>4} filings", flush=True)
     folder.mkdir(parents=True, exist_ok=True)
-    table = pa.Table.from_pylist(rows, schema=SCHEMA)
+    table = pa.Table.from_pylist(rows, schema=DETAIL_SCHEMA if detail else SCHEMA)
     temporary = path.with_suffix(".parquet.tmp")
     pq.write_table(table, temporary)
     temporary.replace(path)
@@ -293,6 +330,7 @@ def download_filings(
         "symbols": len(symbols),
         "with_reports": with_reports,
         "forms": list(forms) if forms is not None else None,
+        "detail": detail,
         "sha256": _sha256(path),
     }
     (folder / _manifest_name(file_name)).write_text(
@@ -306,13 +344,16 @@ def read_manifest(root, file_name: str = FILE_NAME) -> dict:
     return json.loads((Path(root) / _manifest_name(file_name)).read_text())
 
 
-def read_filings(root, file_name: str = FILE_NAME) -> pa.Table:
-    """The cached filings, refusing a file that differs from its manifest."""
+def read_filings(root, file_name: str = FILE_NAME, *, detail: bool = False) -> pa.Table:
+    """The cached filings, refusing a file that differs from its manifest.
+
+    `detail` reads a cache written with `detail=True` (adds `report_date`, `primary_document`).
+    """
     folder = Path(root)
     manifest = read_manifest(folder, file_name)
     if _sha256(folder / file_name) != manifest["sha256"]:
         raise ValueError("earnings filings do not match their manifest")
-    return pq.read_table(folder / file_name, schema=SCHEMA)
+    return pq.read_table(folder / file_name, schema=DETAIL_SCHEMA if detail else SCHEMA)
 
 
 def acceptance_by_accession(table: pa.Table) -> dict[str, int]:
