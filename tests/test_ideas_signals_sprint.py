@@ -355,3 +355,22 @@ def test_sprint_signals_pick_exactly_top_names_or_none(name):
     assert set(counts.tolist()) <= {0, 2}
     with pytest.raises(ValueError):
         REGISTRY[name](bars, {})
+
+
+def test_zero_volume_counts_as_missing_in_the_volume_signals():
+    days, names = 150, 5
+    closes = np.full((days, names), 50.0)
+    volumes = np.tile((np.arange(names) + 1) * 1e5, (days, 1))
+    d = 100
+    volumes[d - 30, 4] = 0.0  # a dead bar in the window: name 4 has no usable volume history
+    volumes[:, 0] = 0.0  # a name that never trades must not rank as the least liquid
+    bars = _bars(closes, volumes=volumes)
+    picked = _picked(REGISTRY["illiquidity"](bars, {"top": 2}), d)
+    assert picked == {1, 2}
+    # A zero-volume bar inside the 5-row window must not make a volume "spike" ratio either.
+    spiky = np.full((days, names), 1e6)
+    spiky[d - 3, 2] = 0.0
+    spiky[d - 5 : d, 3] = 3e6
+    got = _picked(REGISTRY["high_volume"](_bars(closes, volumes=spiky), {"top": 1}), d)
+    assert got == {3}
+    assert 2 not in _picked(REGISTRY["high_volume"](_bars(closes, volumes=spiky), {"top": 4}), d)

@@ -421,15 +421,21 @@ def low_max(bars: Bars, params: dict) -> np.ndarray:
     return _pick(score, bars.opens, top, largest=False)
 
 
+def _usable_volume(volumes: np.ndarray) -> np.ndarray:
+    """Volumes with every non-positive (dead or zero-volume) bar replaced by NaN."""
+    return np.where(volumes > 0, volumes, np.nan)
+
+
 def high_volume(bars: Bars, params: dict) -> np.ndarray:
     """Gervais-Kaniel-Mingelgrin high-volume premium: buy the `top` names with the largest volume ratio.
 
-    Score = mean(volume[d-5..d-1]) / mean(volume[d-63..d-1]); any missing volume in the 63
-    sessions, or a non-positive mean, gives no score.
+    Score = mean(volume[d-5..d-1]) / mean(volume[d-63..d-1]); any missing or non-positive
+    volume (a dead bar counts as missing) in the 63 sessions gives no score.
     """
     top = _top_param("high_volume", params)
-    short = _rolling_ending(bars.volumes, 5, "mean")
-    long_ = _rolling_ending(bars.volumes, 63, "mean")
+    volumes = _usable_volume(bars.volumes)
+    short = _rolling_ending(volumes, 5, "mean")
+    long_ = _rolling_ending(volumes, 63, "mean")
     with np.errstate(divide="ignore", invalid="ignore"):
         score = np.where(long_ > 0, short / long_, np.nan)
     return _pick(score, bars.opens, top, largest=True)
@@ -438,11 +444,11 @@ def high_volume(bars: Bars, params: dict) -> np.ndarray:
 def illiquidity(bars: Bars, params: dict) -> np.ndarray:
     """Size/illiquidity premium: buy the `top` names with the lowest 63-session mean dollar volume.
 
-    Dollar volume is close * volume on each of rows d-63 .. d-1; any missing value in the
-    window gives no score. "Top" means the lowest.
+    Dollar volume is close * volume on each of rows d-63 .. d-1; any missing value, or any
+    non-positive volume (a dead bar counts as missing), gives no score. "Top" means the lowest.
     """
     top = _top_param("illiquidity", params)
-    score = _rolling_ending(bars.closes * bars.volumes, 63, "mean")
+    score = _rolling_ending(bars.closes * _usable_volume(bars.volumes), 63, "mean")
     return _pick(score, bars.opens, top, largest=False)
 
 
