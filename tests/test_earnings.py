@@ -138,6 +138,24 @@ def test_client_backs_off_on_rate_limit_then_gives_up_on_other_errors():
         client.get("https://data.sec.gov/a.json")
 
 
+def test_client_retries_transient_network_errors():
+    answers = [urllib.error.URLError("Network is unreachable"), TimeoutError(), None]
+    slept = []
+
+    def transport(url, headers):
+        error = answers.pop(0)
+        if error:
+            raise error
+        return b'{"ok": 1}'
+
+    client = EdgarClient(AGENT, transport=transport, sleep=slept.append)
+    assert client.get("https://data.sec.gov/a.json") == {"ok": 1}
+    assert slept.count(10.0) == 1 and slept.count(20.0) == 1
+    answers[:] = [urllib.error.URLError("down")] * 5
+    with pytest.raises(EdgarError, match="network error"):
+        client.get("https://data.sec.gov/a.json")
+
+
 def test_cik_map_upper_cases_tickers():
     assert cik_map({"0": {"cik_str": 1, "ticker": "brk-b"}}) == {"BRK-B": 1}
 
