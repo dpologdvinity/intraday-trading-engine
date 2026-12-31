@@ -39,6 +39,10 @@ from ..ml.prices import adjustment_factors
 from ..ml.universe import DATA_START, UNIVERSE
 
 
+class RefreshStoppedError(HistoryError):
+    """The refresh ended early because its runner is shutting down (`stop()` was True)."""
+
+
 class PartialRefreshError(HistoryError):
     """Some symbols failed while `succeeded` others were written; the bars are loadable.
 
@@ -135,6 +139,7 @@ def refresh_daily(
     lock_timeout: float = REFRESH_LOCK_TIMEOUT,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Any] = time.sleep,
+    stop: Callable[[], bool] | None = None,
 ) -> None:
     """Download `1Day` and `1DayRaw` through `end` for `symbols` plus SPY and QQQ.
 
@@ -151,12 +156,19 @@ def refresh_daily(
     other files are current. Above `PACED_ABOVE` symbols, download calls start at least
     `PACE_SECONDS` apart (a refresh fetches about one request per call: only the last
     stored year), keeping a 493-name refresh under Alpaca's 200 requests a minute.
+
+    `stop()` is checked before each symbol and while waiting for the lock; when it
+    returns True the refresh rewrites the manifest for the names already written and
+    raises `RefreshStoppedError`, so a runner's shutdown never waits out the whole refresh.
     """
     root = Path(root)
     wanted = sorted({*symbols, *BENCHMARKS})
     starts = {s.ticker: s.first_date for s in UNIVERSE}
     # Other bots refresh the same files at the same time (`refresh_lock`): one at a time.
-    with refresh_lock(root, lock_timeout) as locked:
+    stopping = stop if stop is not None else (lambda: False)
+    with refresh_lock(root, lock_timeout, stop=stopping) as locked:
+        if not locked and stopping():
+            raise RefreshStoppedError("refresh stopped while waiting for the refresh lock")
         if not locked:
             log(f"warning: refresh lock busy for {lock_timeout:.0f} s; using the data on disk")
             return
@@ -171,7 +183,12 @@ def refresh_daily(
             last_call[0] = clock()
 
         failed: list[str] = []
-        for symbol in wanted:
+        for done, symbol in enumerate(wanted):
+            if stopping():
+                _refresh_manifest(root)
+                raise RefreshStoppedError(
+                    f"refresh stopped after {done} of {len(wanted)} symbols for shutdown"
+                )
             try:
                 pace()
                 # An empty window list is enough: only minute bars are cut at session closes.

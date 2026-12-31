@@ -390,14 +390,37 @@ def _run_overnight(args, name, budgets, strategy, identity, client, calendar, po
 
 
 async def _run_until_signal(runner):
+    """Run `runner` until it ends or SIGINT/SIGTERM arrives; returns its summary.
+
+    The handlers are plain `signal.signal` handlers, not `loop.add_signal_handler`
+    callbacks: those run only when the event loop regains control, and a runner's tick
+    is synchronous (a 495-name bar refresh, a lock wait, slow DNS lookups), so on
+    2026-12-31 a SIGTERM went unanswered for minutes. A plain handler runs in the main
+    thread between bytecodes, sets the runner's stop flag (`request_stop`, which
+    synchronous steps check) and schedules the task's cancellation for the next await.
+    The previous handlers are restored afterwards.
+    """
     task = asyncio.create_task(runner.run())
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, task.cancel)
+    request_stop = getattr(runner, "request_stop", None)
+    signalled = []
+
+    def stop(signum, frame):
+        signalled.append(signum)
+        if request_stop is not None:
+            request_stop()
+        loop.call_soon_threadsafe(task.cancel)
+
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        return await task
+        summary = await task
     except asyncio.CancelledError:
         return {"stopped": True, **runner.summary()}
+    else:  # the run saw the stop flag and ended before the cancellation landed
+        return {"stopped": True, **summary} if signalled else summary
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def tail_rows(path, limit=200):

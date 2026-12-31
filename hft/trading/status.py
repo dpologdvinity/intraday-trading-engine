@@ -24,6 +24,8 @@ SLEEVE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 JOURNAL_NAME = re.compile(
     r"(?P<symbol>[A-Za-z0-9.]+)-(?P<start>[0-9]+|[0-9]{4}-[0-9]{2}-[0-9]{2})\.jsonl"
 )
+# The runners' own plain JSON-lines logs in a run folder: skipped without a warning.
+RUN_LOGS = frozenset({"allocator.jsonl", "errors.jsonl"})
 LOG = logging.getLogger(__name__)
 
 
@@ -39,13 +41,13 @@ def journal_paths(folder: Path, symbol: str | None = None, *, warn=None) -> list
     """The journals directly in `folder` (of `symbol` only when given), sorted by name.
 
     Files that do not match `JOURNAL_NAME` are skipped; `warn(path)` is called for each
-    (default: a log warning), except `allocator.jsonl`, the runner's known plain log.
+    (default: a log warning), except the runners' known plain logs (`RUN_LOGS`).
     """
     found = []
     for path in sorted(Path(folder).glob("*.jsonl")):
         match = JOURNAL_NAME.fullmatch(path.name)
         if match is None:
-            if path.name != "allocator.jsonl":
+            if path.name not in RUN_LOGS:
                 (warn or (lambda p: LOG.warning("skipped non-journal file %s", p.name)))(path)
             continue
         if symbol is None or match["symbol"] == symbol:
