@@ -69,3 +69,35 @@ document does not start a run.
   Sharpe, exactly as for the 12-1 broad series.
 - Development bars only; the evidence is development evidence on a survivorship-biased
   universe, not an untouched holdout.
+
+## Result (2026-12-31)
+
+Run exactly as pre-registered: `scripts/momentum_validation_series.py --root data/ml-broad
+--symbols-file configs/sp500-2026-12-26.txt --lookback 126 --skip 21 --out
+artifacts/portfolio/momentum-broad-126-oos` (1,593 rows 2016-09-02..2022-12-30; the first fill is
+earlier than the 12-1 sleeve's because 148 rows of history suffice). The 12-1 control was re-run
+into `artifacts/portfolio/momentum-broad-oos-check/` so both series come from the same data and
+code: 1,489 rows 2017-02-02..2022-12-30, mean +14.235 bp/day, matching the live
+`momentum-broad-oos` series' +14.235 bp/day (disclosure: 455 rows from 2020-12-03 on differ by up to
+1.5 bp, from a later refresh of `data/ml-broad`; the means differ by 0.00006 bp and the control is
+used for every comparison below).
+
+Aligned window 2017-02-02..2022-12-30, 1,489 rows, holding = equal-weight universe open-to-open
+(+6.63 bp/day):
+
+| Series | Mean bp/day | Excess over holding bp/day | Daily Sharpe | 3x-cost mean bp/day | Total return |
+| --- | --- | --- | --- | --- | --- |
+| 12-1 (live sleeve) | +14.24 | +7.61 | 1.003 | +13.88 | +468% |
+| 126/21 | +15.86 | +9.23 | 1.143 | +15.39 | +636% |
+
+By year (mean bp/day, 12-1 vs 126/21): 2017 10.9 / 14.1, 2018 9.6 / 17.4, 2019 16.1 / 15.4, 2020
+26.4 / 31.9, 2021 14.8 / 11.6, 2022 7.2 / 4.5. The 126/21 series wins in 3 of 6 years; its lead
+comes from 2017, 2018 and 2020 and it is behind in 2021 and 2022. Over its full 1,593 rows it
+has mean +16.37 bp/day, excess +9.64, Sharpe 1.194, 3x mean +15.89.
+
+Verdict under the decision rule: (1) excess +9.23 > +7.61, yes; (2) Sharpe 1.143 > 1.003, yes;
+(3) 3x-cost mean +15.39 > 0, yes. All three hold, so the rule says the live sleeve moves to
+126/21. Limits: development evidence on one survivorship-biased universe, no PBO (probation), a
+difference that is not independently significant (12-1 and 126/21 share most picks and the same
+years), and weaker in 2021-2022. Moving is an owner-approved switch to the new run name
+`portfolio-broad-126`; nothing live changed.
