@@ -175,7 +175,17 @@ def extraction_counts(tables: dict[str, list[FiscalYear]]) -> dict:
 
 
 FACTORS = ("gp_a", "roa", "accruals", "asset_growth")
-GOOD_HIGH = {"gp_a": True, "roa": True, "accruals": False, "asset_growth": False}
+GOOD_HIGH = {
+    "gp_a": True,
+    "roa": True,
+    "accruals": False,
+    "asset_growth": False,
+    # Sprint 2 family F value ratios (hft/ml/value_ratios.py): a higher yield is cheaper.
+    "btm": True,
+    "ep": True,
+    "fcfp": True,
+    "value_composite": True,
+}
 MAX_AGE_DAYS = 548
 
 
