@@ -110,6 +110,7 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-28 | NBIS, SNDK, MU | SNDK | 83.82 | 87.47 | +46.24 | +436 |
 | 2026-12-29 | bot not running | - | | | | |
 | 2026-12-30 | bot not running | - | | | | |
+| 2026-12-31 | bot not running | - | | | | |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
