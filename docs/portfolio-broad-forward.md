@@ -17,6 +17,7 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-30 | momentum | AMD, DELL, HPE, LITE, MPC, MRNA, MU, OKTA, SNDK, STX | OKTA | 251.46 | - | open | |
 | 2026-12-30 | momentum | AMD, DELL, HPE, LITE, MPC, MRNA, MU, OKTA, SNDK, STX | SNDK | 89.19 | - | open | |
 | 2026-12-30 | momentum | AMD, DELL, HPE, LITE, MPC, MRNA, MU, OKTA, SNDK, STX | STX | 608.99 | - | open | |
+| 2026-12-31 | - | - | - | | | | |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
@@ -45,8 +46,9 @@ with the sleeve's return index versus the peak the halt began at.
 | Session | fallback | momentum |
 | --- | ---: | ---: |
 | 2026-12-29 | 95.0% | 5.0% |
+| 2027-01-04 | 95.0% | 5.0% |
 
-Reasons of the latest allocation (2026-12-29):
+Reasons of the latest allocation (2027-01-04):
 
 - momentum: probation
 
@@ -66,15 +68,15 @@ than two marks.
 
 | Sleeve | Symbol | Entered | Sessions | Quantity | Entry | Last | Unrealised % | Unrealised $ |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| momentum | AMD | 2026-12-30 | 1 | 0.051108 | 484.30 | 484.30 | +0.00% | +0.00 |
-| momentum | DELL | 2026-12-30 | 1 | 0.068508 | 361.97 | 361.97 | +0.00% | +0.00 |
-| momentum | HPE | 2026-12-30 | 1 | 0.501002 | 49.46 | 49.46 | +0.00% | +0.00 |
-| momentum | LITE | 2026-12-30 | 1 | 0.03951 | 631.44 | 631.44 | +0.00% | +0.00 |
-| momentum | MPC | 2026-12-30 | 1 | 0.066374 | 373.75 | 373.75 | +0.00% | +0.00 |
-| momentum | MRNA | 2026-12-30 | 1 | 0.097553 | 254.30 | 254.30 | +0.00% | +0.00 |
-| momentum | MU | 2026-12-30 | 1 | 0.034491 | 719.24 | 719.24 | +0.00% | +0.00 |
-| momentum | OKTA | 2026-12-30 | 1 | 0.099407 | 251.46 | 251.46 | +0.00% | +0.00 |
-| momentum | SNDK | 2026-12-30 | 1 | 0.277839 | 89.19 | 89.19 | +0.00% | +0.00 |
-| momentum | STX | 2026-12-30 | 1 | 0.040698 | 608.99 | 608.99 | +0.00% | +0.00 |
+| momentum | AMD | 2026-12-30 | 2 | 0.051108 | 484.30 | 484.30 | +0.00% | +0.00 |
+| momentum | DELL | 2026-12-30 | 2 | 0.068508 | 361.97 | 361.97 | +0.00% | +0.00 |
+| momentum | HPE | 2026-12-30 | 2 | 0.501002 | 49.46 | 49.46 | +0.00% | +0.00 |
+| momentum | LITE | 2026-12-30 | 2 | 0.03951 | 631.44 | 631.44 | +0.00% | +0.00 |
+| momentum | MPC | 2026-12-30 | 2 | 0.066374 | 373.75 | 373.75 | +0.00% | +0.00 |
+| momentum | MRNA | 2026-12-30 | 2 | 0.097553 | 254.30 | 254.30 | +0.00% | +0.00 |
+| momentum | MU | 2026-12-30 | 2 | 0.034491 | 719.24 | 719.24 | +0.00% | +0.00 |
+| momentum | OKTA | 2026-12-30 | 2 | 0.099407 | 251.46 | 251.46 | +0.00% | +0.00 |
+| momentum | SNDK | 2026-12-30 | 2 | 0.277839 | 89.19 | 89.19 | +0.00% | +0.00 |
+| momentum | STX | 2026-12-30 | 2 | 0.040698 | 608.99 | 608.99 | +0.00% | +0.00 |
 
 Unrealised +0.00% (+0.00) on 248.26; marks from each stock's newest equity row, latest 2026-12-30.
