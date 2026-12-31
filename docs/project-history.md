@@ -601,3 +601,23 @@ starts only on a flat account, so those ten paper positions were closed by hand 
 `portfolio-broad` (started 10:03 ET, same allocator and limits, momentum picks from 493
 names, fallback basket from the ML names with measured spreads); its first decisions fall
 on 2026-12-30.
+
+## 2026-12-31: idea sprint across untested families (A price/volume, B filing events, C long/short)
+
+- Idea: owner asked to try everything still untested on free daily data. Pre-registered 26 trials
+  in three families before any return (docs/specs/2026-12-31-idea-sprint-preregistration.md).
+- Method: broad universe (493 names), development years 2016-2022, harness costs, 3x costs, DSR at
+  the running ledger count, CSCV PBO per family; `--record` once per family.
+- Family A (17): 16 fail; `illiquidity-top25-h63` passes the ledger rule (+298 bp excess, DSR 0.67
+  at 407 trials, below the 0.9 gate). Review: survivorship (today's S&P members that were small in
+  2016-2022) and ticker reuse (issue #63); with those names dropped and a flat 25 bp half-spread,
+  +279 bp remains, so it counts as no evidence until re-tested on a point-in-time universe.
+- Family B (5): all fail; EAP -11.3/-9.6, filing lag -18.5, Item 8.01 -25.5 (interval below zero),
+  repurchase +4.9 on 293 trades (3,000-document cap reached on 2016-12-14, covers 2016 only). PBO 0.41.
+- Family C (4, research only): three fail; `ls_accruals-25x25-h63` passes the absolute rule
+  (+345.9 bp, interval +86.8 to +698.3) at Sharpe 0.85, DSR 0.22; borrow cost 0.
+- Alongside: the momentum 126/21 alignment passed its own pre-registration (excess +9.23 vs +7.61
+  bp/day); the live run moves to it at the next restructure.
+- Decision: no candidate from 26 trials, ledger about 400 trials, free-daily-data long-only lever
+  set exhausted. Remaining routes: forward paper record (momentum, accruals) and a point-in-time
+  universe (#63). Nothing frozen; holdout and test unopened. Results: docs/idea-sprint-results.md.
