@@ -9,6 +9,7 @@ broker; results over a few days cannot establish an edge.
 | 2026-12-28 | - | - | - | | | | |
 | 2026-12-29 | - | - | - | | | | |
 | 2026-12-30 | - | - | - | | | | |
+| 2026-12-31 | | bot not running | - | | | | |
 
 | Session | Net $ | Return on invested | Cumulative $ |
 | --- | ---: | ---: | ---: |
@@ -37,8 +38,9 @@ with the sleeve's return index versus the peak the halt began at.
 | Session | accruals | fallback |
 | --- | ---: | ---: |
 | 2026-12-28 | 5.0% | 95.0% |
+| 2027-01-04 | 5.0% | 95.0% |
 
-Reasons of the latest allocation (2026-12-28):
+Reasons of the latest allocation (2027-01-04):
 
 - accruals: probation
 
