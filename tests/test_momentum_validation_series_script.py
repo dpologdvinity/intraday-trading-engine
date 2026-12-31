@@ -165,3 +165,64 @@ def test_default_path_still_uses_the_ml_universe(monkeypatch, tmp_path):
     assert seen == [[s.ticker for s in UNIVERSE if not s.trade_only]]
     config = json.loads((tmp_path / "out" / "config.json").read_text())
     assert "symbols_file" not in config
+
+
+def test_lookback_mode_runs_the_126_21_sleeve_and_records_it(tmp_path):
+    script = _module()
+    bars = _bars()
+    spreads = {s: 1.5 for s in bars.symbols}
+    run = script.momentum_run(bars, spreads, lookback=126, skip=21)
+    full = simulate(
+        bars,
+        [MomentumSleeve(top=10, lookback=126, skip=21)],
+        FallbackSleeve(spreads),
+        spreads,
+        BacktestConfig(),
+    )
+    first = len(bars.dates) - len(run["daily"])
+    assert first < 252  # 148 rows of history, not 13 months
+    assert np.array_equal(run["daily"], full.sleeve_daily["momentum"][first:])
+    assert np.array_equal(run["holding"], np.asarray(full.holding_daily)[first:])
+    stress = simulate(
+        bars,
+        [MomentumSleeve(top=10, lookback=126, skip=21)],
+        FallbackSleeve(spreads),
+        spreads,
+        BacktestConfig(cost_multiple=3.0),
+    )
+    assert np.array_equal(run["daily_3x"], stress.sleeve_daily["momentum"][first:])
+    default = script.momentum_run(bars, spreads)
+    assert not np.array_equal(default["daily"], run["daily"])  # a different rule
+    out = tmp_path / "out"
+    script.write_series(
+        out,
+        run["dates"],
+        run["daily"],
+        lookback=126,
+        skip=21,
+        holding=run["holding"],
+        daily_3x=run["daily_3x"],
+    )
+    config = json.loads((out / "config.json").read_text())
+    assert "126/21 daily lookback, monthly" in config["rule"]
+    assert (config["lookback"], config["skip"]) == (126, 21)
+    assert config["mean_3x_bp_per_day"] == pytest.approx(run["daily_3x"].mean() * 1e4)
+    assert np.array_equal(np.load(out / "oos-holding.npy"), run["holding"])
+    assert np.array_equal(np.load(out / "oos-daily-3x.npy"), run["daily_3x"])
+    loaded, pbo = load_validation(out)  # still readable by the runner
+    assert np.array_equal(loaded, run["daily"]) and pbo is None
+
+
+def test_main_passes_lookback_and_skip_through(monkeypatch, tmp_path):
+    script = _module()
+    monkeypatch.setattr(
+        script, "load_bars", lambda root, symbols, split: _bars(symbols=tuple(symbols[:SYMBOLS]))
+    )
+    out = tmp_path / "out"
+    argv = ["--root", str(tmp_path), "--out", str(out), "--lookback", "126", "--skip", "21"]
+    assert script.main(argv) == 0
+    config = json.loads((out / "config.json").read_text())
+    assert (config["lookback"], config["skip"]) == (126, 21)
+    assert "126/21 daily lookback, monthly" in config["rule"]
+    with pytest.raises(SystemExit):
+        script.main(["--root", str(tmp_path), "--out", str(out), "--lookback", "126"])

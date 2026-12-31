@@ -277,3 +277,78 @@ def test_vol_scale_is_one_with_short_history():
     bars, row = _vol_setup()
     sleeve = MomentumSleeve(top=4, vol_target=0.05, vol_window=10_000)
     assert sum(t.weight for t in sleeve.targets(SleeveView(bars, row))) == pytest.approx(1.0)
+
+
+def _noisy(rows: int, symbols: int, seed: int = 3) -> np.ndarray:
+    """Random-walk closes so every name has a distinct trailing return."""
+    rng = np.random.default_rng(seed)
+    return 100.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.02, size=(rows, symbols)), axis=0))
+
+
+def test_momentum_lookback_mode_picks_the_harness_ranking():
+    from hft.ideas.signals import _lookback_return
+
+    rows = 420
+    bars = _bars(_noisy(rows, 15))
+    sleeve = MomentumSleeve(top=4, lookback=126, skip=21)
+    score = _lookback_return(bars.closes, 126, 21)
+    checked = 0
+    for r in _first_rows_of_month(bars.dates):
+        targets = sleeve.targets(SleeveView(bars, r))
+        if r < 126 + 21:
+            assert targets == []
+            continue
+        expected = list(np.argsort(-score[r + 1], kind="stable")[:4])  # harness row r + 1
+        assert [t.symbol for t in targets] == [bars.symbols[i] for i in expected]
+        assert all(t.weight == pytest.approx(0.25) for t in targets)
+        assert all(t.expected_edge_bps == MOMENTUM_EDGE_BPS for t in targets)
+        checked += 1
+    assert checked >= 5
+
+
+def test_momentum_lookback_mode_needs_lookback_plus_skip_rows_and_a_month_start():
+    bars = _bars(_noisy(420, 12))
+    sleeve = MomentumSleeve(top=3, lookback=126, skip=21)
+    starts = _first_rows_of_month(bars.dates)
+    short = [r for r in starts if r < 147]
+    assert short and all(sleeve.targets(SleeveView(bars, r)) == [] for r in short)
+    off_month = next(r for r in range(200, 400) if r not in set(starts))
+    assert sleeve.targets(SleeveView(bars, off_month)) == []
+
+
+def test_momentum_lookback_mode_ignores_the_future():
+    bars = _bars(_noisy(420, 12))
+    row = max(_first_rows_of_month(bars.dates))
+    base = MomentumSleeve(top=3, lookback=126, skip=21).targets(SleeveView(bars, row))
+    scrambled = bars.closes.copy()
+    scrambled[row + 1 :] = 1.0
+    other = MomentumSleeve(top=3, lookback=126, skip=21).targets(
+        SleeveView(bars._replace(closes=scrambled), row)
+    )
+    assert base and base == other
+
+
+def test_momentum_default_path_is_unchanged_and_records_no_lookback():
+    bars = _bars(_trending(420, 12, 0.5))
+    row = max(_first_rows_of_month(bars.dates))
+    plain = MomentumSleeve(top=3)
+    assert plain.lookback is None and plain.skip is None
+    from hft.trading.momentum import choose
+
+    picks = choose(bars.dates, bars.closes, str(bars.dates[row])[:7], 3)
+    assert [t.symbol for t in plain.targets(SleeveView(bars, row))] == [
+        bars.symbols[i] for i in picks
+    ]
+
+
+def test_momentum_lookback_and_skip_come_together_and_are_valid():
+    with pytest.raises(ValueError):
+        MomentumSleeve(lookback=126)
+    with pytest.raises(ValueError):
+        MomentumSleeve(skip=21)
+    with pytest.raises(ValueError):
+        MomentumSleeve(lookback=0, skip=0)
+    with pytest.raises(ValueError):
+        MomentumSleeve(lookback=126, skip=-1)
+    sleeve = MomentumSleeve(lookback=126, skip=21)
+    assert (sleeve.lookback, sleeve.skip) == (126, 21)

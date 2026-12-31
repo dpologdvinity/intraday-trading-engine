@@ -342,6 +342,17 @@ SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-broad.toml RUN=portfolio-b
 40 16 * * 1-5 cd ~/git/hft && taskset -c 4,5 nice -n 19 scripts/record_paper_day.sh portfolio-broad >> tmp/record.log 2>&1
 ```
 
+The momentum sleeve scores by 12-1 month-end momentum unless the config sets `lookback` and `skip`
+(both, whole numbers; `skip` may be 0). Then the month's first row ranks names by the ledger's daily
+lookback score `close[r-skip] / close[r-skip-lookback] - 1` (closes through the decision row), and fewer
+than `lookback + skip + 1` rows of history means no targets. `configs/portfolio-broad-126.toml` is the
+broad config with `lookback = 126`, `skip = 21` and its own run identity, `portfolio-broad-126`; its
+validation series (`scripts/momentum_validation_series.py --root data/ml-broad --symbols-file
+configs/sp500-2026-12-26.txt --lookback 126 --skip 21 --out artifacts/portfolio/momentum-broad-126-oos`)
+and the rule for moving the live sleeve are in
+[the pre-registration](specs/2026-12-31-momentum-lookback-alignment-preregistration.md). No run uses it
+unless the owner starts one.
+
 Resetting a halted sleeve's multi-day guard is a load-edit-save of the saved state through
 `AccountStateStore` (never a hand edit: the file's checksum would fail closed with "corrupt
 account state"); the exact command is in the trading spec under "Multi-day sleeves". With no sleeve funded, the first weeks hold
