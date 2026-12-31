@@ -601,7 +601,9 @@ class PortfolioRunner(OvernightRunner):
         params = sleeve_config.params
         kind = sleeve_config.kind
         if kind == "momentum":
-            sleeve = MomentumSleeve(top=params["top"])
+            sleeve = MomentumSleeve(
+                top=params["top"], lookback=params.get("lookback"), skip=params.get("skip")
+            )
         elif kind == "fallback":
             symbols = self.portfolio.sleeve_symbols(sleeve_config)
             spreads = {s: self.universe_spreads[s] for s in symbols if s in self.universe_spreads}

@@ -26,6 +26,12 @@ identical; the fallback trend check sees one more close in the backtest.
 
     .venv/bin/python scripts/momentum_validation_series.py --root data/ml
 
+Aligned-signal option (docs/specs/2026-12-31-momentum-lookback-alignment-preregistration.md):
+`--lookback 126 --skip 21` runs the sleeve with the ledger's daily-lookback score instead of
+the 12-1 month-end one. Every run also saves `oos-holding.npy` (the backtester's equal-weight
+holding on the same rows) and `oos-daily-3x.npy` (the 3x-cost series) beside the series, and
+the config gains `mean_excess_bp_per_day` and `mean_3x_bp_per_day`.
+
 Wave 2 method C (volatility-managed momentum, docs/specs/2026-12-27-research-wave-2-design.md):
 `--vol-target 0.10 --vol-target 0.15` (repeatable, annualised) writes, instead of the
 default series, wave-2 variants `volmom-t10` and `volmom-t15` plus the unscaled control
@@ -67,24 +73,61 @@ def _run(
     top: int,
     vol_target: float | None,
     cost_multiple: float = 1.0,
+    lookback: int | None = None,
+    skip: int | None = None,
 ):
-    """Backtest the (optionally vol-managed) momentum sleeve; returns (sleeve, result)."""
-    sleeve = MomentumSleeve(top=top, vol_target=vol_target)
+    """Backtest the (optionally vol-managed) momentum sleeve; returns (sleeve, result).
+
+    `lookback`/`skip` (both or neither) select the 126/21-style daily-lookback score."""
+    sleeve = MomentumSleeve(top=top, vol_target=vol_target, lookback=lookback, skip=skip)
     fallback = FallbackSleeve(half_spreads=half_spreads)
     config = BacktestConfig(cost_multiple=cost_multiple)
     return sleeve, simulate(bars, [sleeve], fallback, half_spreads, config)
 
 
-def momentum_series(
-    bars: Bars, half_spreads: dict[str, float], top: int = TOP, vol_target: float | None = None
-) -> tuple[np.ndarray, np.ndarray]:
-    """(dates, daily) of the momentum sleeve in the nested backtest, from its first fill.
+def momentum_run(
+    bars: Bars,
+    half_spreads: dict[str, float],
+    top: int = TOP,
+    vol_target: float | None = None,
+    lookback: int | None = None,
+    skip: int | None = None,
+) -> dict[str, np.ndarray]:
+    """Dates, 1x daily returns, equal-weight holding and 3x-cost returns from the first fill.
 
     The backtester books 0 on every row before a sleeve's first fill, and the fill row
     itself pays the entry cost, so the first non-zero entry is where evidence starts.
-    Raises `ValueError` when the sleeve never trades on these bars.
+    `holding` is the backtester's equal-weight universe open-to-open return (fallback-free)
+    and `daily_3x` the same sleeve under 3x costs, both on the same rows. Raises `ValueError`
+    when the sleeve never trades on these bars.
     """
-    sleeve, result = _run(bars, half_spreads, top, vol_target)
+    sleeve, result = _run(bars, half_spreads, top, vol_target, lookback=lookback, skip=skip)
+    daily = result.sleeve_daily[sleeve.name]
+    traded = np.flatnonzero(daily != 0.0)
+    if not len(traded):
+        raise ValueError("the momentum sleeve never traded on these bars")
+    first = int(traded[0])
+    _, stress = _run(
+        bars, half_spreads, top, vol_target, cost_multiple=3.0, lookback=lookback, skip=skip
+    )
+    return {
+        "dates": np.asarray(result.dates[first:]).astype(str),
+        "daily": np.asarray(daily[first:], float),
+        "holding": np.asarray(result.holding_daily[first:], float),
+        "daily_3x": np.asarray(stress.sleeve_daily[sleeve.name][first:], float),
+    }
+
+
+def momentum_series(
+    bars: Bars,
+    half_spreads: dict[str, float],
+    top: int = TOP,
+    vol_target: float | None = None,
+    lookback: int | None = None,
+    skip: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """(dates, daily) of the momentum sleeve in the nested backtest, from its first fill."""
+    sleeve, result = _run(bars, half_spreads, top, vol_target, lookback=lookback, skip=skip)
     daily = result.sleeve_daily[sleeve.name]
     traded = np.flatnonzero(daily != 0.0)
     if not len(traded):
@@ -161,27 +204,51 @@ def write_series(
     daily: np.ndarray,
     top: int = TOP,
     extra: dict | None = None,
+    *,
+    lookback: int | None = None,
+    skip: int | None = None,
+    holding: np.ndarray | None = None,
+    daily_3x: np.ndarray | None = None,
 ) -> None:
     """Save the series files; the config records the split, the rule and that no PBO exists.
 
-    `extra` adds provenance keys (root, symbols, symbols_file) to the config.
+    `extra` adds provenance keys (root, symbols, symbols_file) to the config. With
+    `lookback`/`skip` the rule string names the daily-lookback definition. `holding` and
+    `daily_3x` (same rows as `daily`) are saved as `oos-holding.npy` and `oos-daily-3x.npy`
+    and the config gains the 3x-cost mean and the 1x mean excess over holding; the runner's
+    reader ignores these extra files.
     """
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     np.save(folder / "oos-daily.npy", np.asarray(daily, float))
     np.save(folder / "oos-dates.npy", np.asarray(dates).astype(str))
-    config = {
+    if lookback is not None and skip is not None:
+        rule = (
+            f"momentum {lookback}/{skip} daily lookback, monthly, top {top} "
+            "(hft.portfolio.sleeves.momentum)"
+        )
+    else:
+        rule = f"12-1 month momentum, top {top}, monthly (hft.portfolio.sleeves.momentum)"
+    config: dict = {
         "variant": "momentum",
         "horizon": "weeks",
         "split": SPLIT,
-        "rule": f"12-1 month momentum, top {top}, monthly (hft.portfolio.sleeves.momentum)",
+        "rule": rule,
         "source": "hft.portfolio.backtest.simulate, 1x costs, with the fallback sleeve",
         "first_date": str(dates[0]),
         "last_date": str(dates[-1]),
         "rows": len(daily),
         "pbo": None,
-        **(extra or {}),
     }
+    if lookback is not None and skip is not None:
+        config.update(lookback=lookback, skip=skip)
+    if holding is not None:
+        np.save(folder / "oos-holding.npy", np.asarray(holding, float))
+        config["mean_excess_bp_per_day"] = float((np.asarray(daily) - holding).mean() * 1e4)
+    if daily_3x is not None:
+        np.save(folder / "oos-daily-3x.npy", np.asarray(daily_3x, float))
+        config["mean_3x_bp_per_day"] = float(np.asarray(daily_3x).mean() * 1e4)
+    config.update(extra or {})
     (folder / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
 
@@ -200,7 +267,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--half-spread-default", type=float, default=5.0)
     parser.add_argument("--vol-target", type=float, action="append", default=None)
     parser.add_argument("--out-root", type=Path, default=WAVE2_OUT)
+    parser.add_argument(
+        "--lookback", type=int, default=None, help="daily-lookback momentum rows (with --skip)"
+    )
+    parser.add_argument(
+        "--skip", type=int, default=None, help="most recent rows left out (with --lookback)"
+    )
     args = parser.parse_args(argv)
+    if (args.lookback is None) != (args.skip is None):
+        parser.error("--lookback and --skip go together")
+    if args.lookback is not None and (args.lookback < 1 or args.skip < 0):
+        parser.error("--lookback must be at least 1 and --skip not negative")
     if args.symbols_file is None:
         symbols = [s.ticker for s in UNIVERSE if not s.trade_only]
         spreads = {s.ticker: float(s.half_spread_bps) for s in UNIVERSE if not s.trade_only}
@@ -219,7 +296,8 @@ def main(argv: list[str] | None = None) -> int:
             summary = volmom_variant(bars, spreads, args.out_root, target)
             print(f"{summary['name']} {summary['variant']}: passed={summary['passed']}")
         return 0
-    dates, daily = momentum_series(bars, spreads)
+    run = momentum_run(bars, spreads, lookback=args.lookback, skip=args.skip)
+    dates, daily = run["dates"], run["daily"]
     extra = None
     if args.symbols_file is not None:
         extra = {
@@ -227,7 +305,16 @@ def main(argv: list[str] | None = None) -> int:
             "symbols": len(bars.symbols),
             "symbols_file": str(args.symbols_file),
         }
-    write_series(args.out, dates, daily, extra=extra)
+    write_series(
+        args.out,
+        dates,
+        daily,
+        extra=extra,
+        lookback=args.lookback,
+        skip=args.skip,
+        holding=run["holding"],
+        daily_3x=run["daily_3x"],
+    )
     total = float(np.prod(1 + daily) - 1)
     print(
         f"momentum validation series: {len(daily)} sessions {dates[0]}..{dates[-1]}, "

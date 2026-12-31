@@ -1214,6 +1214,62 @@ def test_broad_config_file_parses():
     assert config.multiday_drawdown == {"momentum": 0.08, "fallback": 0.10}
 
 
+def test_broad_126_config_file_is_the_aligned_variant_of_the_broad_config():
+    from hft.portfolio.sleeves.momentum import MomentumSleeve
+    from hft.trading.command import ROOT
+
+    broad = load_config(ROOT / "configs" / "portfolio-broad.toml")
+    config = load_config(ROOT / "configs" / "portfolio-broad-126.toml")
+    assert config.data_root == broad.data_root and config.symbols == broad.symbols
+    assert config.multiday_drawdown == broad.multiday_drawdown
+    assert [s.name for s in config.sleeves] == [s.name for s in broad.sleeves]
+    momentum = next(s for s in config.sleeves if s.kind == "momentum")
+    assert (momentum.params["lookback"], momentum.params["skip"], momentum.params["top"]) == (
+        126,
+        21,
+        10,
+    )
+    assert momentum.validation_series == ROOT / "artifacts/portfolio/momentum-broad-126-oos"
+    old = next(s for s in broad.sleeves if s.kind == "momentum")
+    assert "lookback" not in old.params and "skip" not in old.params  # 12-1 stays the default
+    assert momentum.fraction == old.fraction
+    sleeve = MomentumSleeve(
+        top=momentum.params["top"],
+        lookback=momentum.params.get("lookback"),
+        skip=momentum.params.get("skip"),
+    )
+    assert (sleeve.lookback, sleeve.skip) == (126, 21)
+
+
+def test_momentum_lookback_and_skip_parse_and_reach_the_live_sleeve(tmp_path):
+    text = CONFIG.replace('kind = "momentum"', 'kind = "momentum"\nlookback = 126\nskip = 21')
+    assert text != CONFIG
+    path = tmp_path / "p.toml"
+    path.write_text(text)
+    config = load_config(path, root=tmp_path)
+    momentum = next(s for s in config.sleeves if s.kind == "momentum")
+    assert (momentum.params["lookback"], momentum.params["skip"]) == (126, 21)
+    clock = Clock(PRE_OPEN)
+    broker, runner, _ = make(tmp_path, clock, Exchange(clock, quotes))
+    try:
+        sleeve = runner._make_sleeve(momentum)
+        assert (sleeve.lookback, sleeve.skip) == (126, 21) and sleeve.name == momentum.name
+    finally:
+        broker.close()
+    for bad in (
+        "lookback = 126",
+        "skip = 21",
+        "lookback = 0\nskip = 0",
+        "lookback = 126\nskip = -1",
+    ):
+        path.write_text(CONFIG.replace('kind = "momentum"', f'kind = "momentum"\n{bad}'))
+        with pytest.raises(ValueError):
+            load_config(path, root=tmp_path)
+    path.write_text(CONFIG.replace('kind = "fallback"', 'kind = "fallback"\nlookback = 126'))
+    with pytest.raises(ValueError, match="unknown settings"):
+        load_config(path, root=tmp_path)
+
+
 @pytest.mark.parametrize("value", [float("nan"), -5.0, 0, "lots", True])
 def test_edge_claim_sanity_falls_back(tmp_path, value):
     from hft.portfolio.sleeves.accruals import EDGE_BPS

@@ -97,6 +97,10 @@ KIND_PARAMS: dict[str, dict[str, int]] = {
     "accruals": {"top": 25},
     "series": {},
 }
+# Optional per-kind parameters with no default: absent unless the file sets them. The momentum
+# sleeve's `lookback` and `skip` (both or neither) select the daily-lookback score instead of
+# the 12-1 month-end one; `skip` may be 0.
+OPTIONAL_PARAMS: dict[str, tuple[str, ...]] = {"momentum": ("lookback", "skip")}
 DEFAULT_DATA_ROOT = "data/ml"  # the one default of `data_root`, relative to the root
 SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}")
 CLOCK_TIME = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
@@ -153,7 +157,8 @@ class SleeveConfig:
             raise ValueError(f"invalid sleeve name: {self.name!r}")
         if self.kind not in KINDS:
             raise ValueError(f"sleeve {self.name}: unknown kind {self.kind!r}; use {KINDS}")
-        allowed = {"fraction", "pbo", *KIND_PARAMS[self.kind]}
+        optional = OPTIONAL_PARAMS.get(self.kind, ())
+        allowed = {"fraction", "pbo", *KIND_PARAMS[self.kind], *optional}
         unknown = set(self.params) - allowed
         if unknown:
             raise ValueError(f"sleeve {self.name}: unknown settings {sorted(unknown)}")
@@ -161,6 +166,17 @@ class SleeveConfig:
         params["fraction"] = _fraction(f"sleeve {self.name}: fraction", params["fraction"])
         for key in KIND_PARAMS[self.kind]:
             params[key] = _positive_int(f"sleeve {self.name}: {key}", params[key])
+        if optional:
+            given = [key for key in optional if key in params]
+            if given and len(given) != len(optional):
+                raise ValueError(f"sleeve {self.name}: {' and '.join(optional)} go together")
+            if given:
+                params["lookback"] = _positive_int(
+                    f"sleeve {self.name}: lookback", params["lookback"]
+                )
+                skip = params["skip"]
+                if not isinstance(skip, int) or isinstance(skip, bool) or skip < 0:
+                    raise ValueError(f"sleeve {self.name}: skip must be a whole number, 0 or more")
         if params.get("pbo") is not None:
             pbo = params["pbo"]
             if isinstance(pbo, bool) or not isinstance(pbo, (int, float)) or not 0 <= pbo <= 1:
