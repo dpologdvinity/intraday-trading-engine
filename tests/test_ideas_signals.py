@@ -5,7 +5,14 @@ import itertools
 import numpy as np
 import pytest
 
-from hft.ideas.signals import REGISTRY, REQUIRED_PARAMS, SPACES, Bars, missing_params
+from hft.ideas.signals import (
+    REGISTRY,
+    REQUIRED_PARAMS,
+    SPACES,
+    SPRINT_FAMILIES,
+    Bars,
+    missing_params,
+)
 
 # One valid parameter set per family, used by the generic causality and NaN tests.
 DEFAULTS: dict[str, dict] = {
@@ -184,7 +191,7 @@ def _poison_from(bars: Bars, d: int, rng: np.random.Generator) -> Bars:
     )
 
 
-@pytest.mark.parametrize("name", sorted(REGISTRY))
+@pytest.mark.parametrize("name", sorted(set(REGISTRY) - set(SPRINT_FAMILIES)))
 def test_every_family_is_causal_and_nan_safe(name):
     params = DEFAULTS[name]
     bars = _bars([0.003, 0.002, 0.001, 0.0, -0.001, -0.002], days=420, noise=0.01)
@@ -225,7 +232,11 @@ def test_spaces_cover_every_registry_entry():
     assert SPACES["low_vol"] == {"window": [20, 60], "bottom": [5, 10]}
     assert SPACES["turn_of_month"] == {"days_before": [1, 2], "days_after": [1, 2]}
     assert SPACES["regime"]["window"] == [100, 200]
-    assert set(SPACES["regime"]["inner"]) == set(REGISTRY) - {"regime", "always"}
+    # The sprint families are not regime inners; their causality is tested in
+    # tests/test_ideas_signals_sprint.py.
+    assert set(SPACES["regime"]["inner"]) == (
+        set(REGISTRY) - {"regime", "always"} - set(SPRINT_FAMILIES)
+    )
     for name, space in SPACES.items():
         assert all(values for values in space.values()), name
         # Everything a family cannot run without is something the proposer can vary.

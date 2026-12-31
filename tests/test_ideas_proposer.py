@@ -9,6 +9,7 @@ import pytest
 
 from hft.ideas.harness import IdeaResult, IdeaSpec, append_ledger_row, result_row
 from hft.ideas.proposer import (
+    NOT_PROPOSED,
     LedgerRow,
     candidate_space,
     parse_ledger,
@@ -316,7 +317,7 @@ def test_seed_rows_rank_by_sharpe_not_ci_low():
 
 
 def test_random_third_draws_families_uniformly():
-    families = [f for f in SPACES if f != "always"]
+    families = [f for f in SPACES if f not in NOT_PROPOSED]
     counts = {f: 0 for f in families}
     total = 0
     for seed in range(20):

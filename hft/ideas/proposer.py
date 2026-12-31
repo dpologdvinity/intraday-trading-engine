@@ -54,13 +54,15 @@ import numpy as np
 
 from ..ml.rule_tests import SPLITS
 from .harness import LEDGER_COLUMNS, IdeaSpec, param_value
-from .signals import SPACES
+from .signals import SPACES, SPRINT_FAMILIES
 
 DEFAULT_HOLDS = (1, 5, 21)
 TOP_ROWS = 5  # how many best ledger rows seed the neighbour third
 # Families that are references, not ideas: the harness still runs them (buy-and-hold is the
-# yardstick), but the proposer never spends a trial on them.
-NOT_PROPOSED = ("always",)
+# yardstick), but the proposer never spends a trial on them. The idea sprint's Family A
+# signals are here too: that pre-registration fixes their 17 variants, so the loop must not
+# add its own trials on them.
+NOT_PROPOSED = ("always", *SPRINT_FAMILIES)
 SLEEVE = "sleeve"
 
 _CELL_SPLIT = re.compile(r"(?<!\\)\|")
