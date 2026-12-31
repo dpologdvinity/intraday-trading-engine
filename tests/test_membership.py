@@ -12,11 +12,13 @@ from hft.ideas.signals import Bars
 from hft.ml.earnings_broad import evaluate_variant
 from hft.ml.membership import (
     INCEPTION,
+    MANUAL_OVERRIDES,
     Change,
     Constituent,
     Interval,
     build_intervals,
     coverage,
+    dead_bar_mask,
     html_tables,
     is_member,
     load_membership,
@@ -27,6 +29,7 @@ from hft.ml.membership import (
     pit_mask,
     save_membership,
     ticker_reuse_suspects,
+    zero_volume_stretches,
 )
 
 CURRENT = """
@@ -129,6 +132,9 @@ def test_intervals_add_remove_readd_and_assumed_starts():
     assert counts["constituents"] == 3 and counts["changes"] == 4
     assert counts["removals_without_addition"] == 3  # EEE, FFF, CCC in 2017
     assert counts["open_not_current"] == []
+    # AAA's 2018 "Date added" has no change-table addition near it; CCC's has one
+    assert counts["date_added_unverified"] == ["AAA"]
+    assert counts["overrides"] == sorted(MANUAL_OVERRIDES)
 
 
 def test_symbol_added_but_not_current_is_flagged():
@@ -241,3 +247,53 @@ def test_evaluate_variant_restricts_holding_to_the_universe():
     np.testing.assert_allclose(full[2016].daily, pit[2016].daily)
     with pytest.raises(ValueError, match="shape"):
         evaluate_variant(bars, spreads, picks, hold=5, universe=universe[:, :1])
+
+
+def test_date_added_override_replaces_the_parsed_interval():
+    current = [Constituent("D", "Dominion", "2016-11-30"), Constituent("T", "Tee", "2018-01-02")]
+    changes = [Change("2017-12-26", "T", None)]  # within 10 days of T's date added
+    parsed, counts = build_intervals(current, changes, overrides={})
+    assert parsed["D"] == [Interval("2016-11-30", None)]
+    assert counts["date_added_unverified"] == ["D"]  # kept as parsed, but listed
+    fixed, counts = build_intervals(current, changes)
+    assert fixed["D"] == [Interval(INCEPTION, None, assumed=True)]
+    assert is_member(fixed["D"], "2016-01-04") and is_member(fixed["DD"], "2018-06-01")
+    assert counts["overrides"] == ["D", "DD", "SRE"]
+    assert fixed["T"] == [Interval("2018-01-02", None)]  # verified, untouched
+
+
+def test_rename_keeps_the_current_ticker_membership():
+    # FB was added in 2013 and renamed META in 2022 with no change-table row; Wikipedia
+    # lists META with FB's date added, so META is a member from 2013-12-23 on.
+    current = [Constituent("META", "Meta Platforms", "2013-12-23")]
+    changes = [Change("2013-12-23", "FB", "TRIP")]
+    intervals, counts = build_intervals(current, changes, overrides={})
+    assert intervals["META"] == [Interval("2013-12-23", None)]
+    assert is_member(intervals["META"], "2016-01-04")
+    assert counts["open_not_current"] == ["FB"]  # left out of coverage member counts
+    rows = coverage(intervals, (2016,), ["META"], skip=counts["open_not_current"])
+    assert rows["2016"] == {
+        "members": 1,
+        "skipped": 1,
+        "missing": [],
+        "in_data": 1,
+        "share": 1.0,
+    }
+
+
+def test_dead_bar_mask_covers_only_the_stretch_and_buffer():
+    days = 60
+    dates = [str(np.datetime64("2016-01-04") + np.timedelta64(i, "D")) for i in range(days)]
+    volumes = np.full((days, 2), 1e6)
+    volumes[5:30, 0] = 0  # 25-session dead stretch, then a live company
+    volumes[40:50, 1] = 0  # 10 sessions: too short to count
+    bars = _bars(dates, np.full((days, 2), 50.0), volumes, ("DOW", "X"))
+    assert zero_volume_stretches(bars) == {"DOW": [(5, 29)]}
+    dead = dead_bar_mask(bars, buffer=20)
+    assert not dead[:5, 0].any() and dead[5:50, 0].all() and not dead[50:, 0].any()
+    assert not dead[:, 1].any()
+    intervals = {"DOW": [Interval(INCEPTION, None)], "X": [Interval(INCEPTION, None)]}
+    mask = pit_mask(intervals, bars, dead=dead)
+    assert mask[50:, 0].all() and not mask[5:50, 0].any()  # stays in after the stretch
+    with pytest.raises(ValueError, match="shape"):
+        pit_mask(intervals, bars, dead=dead[:, :1])

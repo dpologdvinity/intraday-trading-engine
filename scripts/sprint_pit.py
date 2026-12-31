@@ -5,7 +5,9 @@ Implements docs/specs/2026-12-31-idea-sprint-2-preregistration.md, Family H (iss
 * `fetch`: parse the cached Wikipedia pages (download them once when missing) into
   membership intervals and write `data/ml-broad/membership.json` with the parse counts.
 * `coverage`: BEFORE any return is computed, the per-year coverage of historical members
-  by `data/ml-broad`, the ticker-reuse suspects (excluded entirely) and the names whose
+  by `data/ml-broad`, the ticker-reuse suspects (zero-volume stretches masked with a
+  20-session buffer; tickers with a traded close below $1 excluded entirely), the
+  unverified "Date added" values and manual overrides, and the names whose
   bars predate their membership; writes `<out>/coverage.json`. Reads development bars
   (volumes, closes, adjustment factors) only; no returns.
 * `run`: the 2 trials with the point-in-time mask (`picks & pit_mask`, holding benchmark
@@ -43,8 +45,10 @@ from hft.ml.evaluate import deflated_sharpe
 from hft.ml.fundamentals import FiscalYear, factor_matrix
 from hft.ml.fundamentals_rank import factor_percentile, top_picks
 from hft.ml.membership import (
+    MIN_MEMBER_PRICE,
     build_intervals,
     coverage,
+    dead_bar_mask,
     load_membership,
     member_mask,
     parse_changes,
@@ -52,6 +56,7 @@ from hft.ml.membership import (
     pit_mask,
     save_membership,
     ticker_reuse_suspects,
+    zero_volume_stretches,
 )
 from hft.ml.sleeve_search import universe_half_spreads
 from hft.ml.universe import read_symbol_file
@@ -147,12 +152,26 @@ def coverage_cmd(args: argparse.Namespace) -> int:
     bars = load_bars(args.root, symbols, "development")
     suspects = ticker_reuse_suspects(bars)
     mask = member_mask(membership, bars.symbols, bars.dates)
+    dead = dead_bar_mask(bars)
     in_sp = {}
     for col, symbol in enumerate(bars.symbols):
         if symbol in suspects:  # evidence inside membership: impossible for a member
             v = bars.volumes[:, col]
             member_rows = mask[:, col] & np.isfinite(v)
             in_sp[symbol] = int((member_rows & (v == 0)).sum())
+    stretches = {
+        symbol: [
+            {"first": str(bars.dates[a]), "last": str(bars.dates[b]), "sessions": b - a + 1}
+            for a, b in runs
+        ]
+        for symbol, runs in zero_volume_stretches(bars).items()
+    }
+    dead_members = {
+        s: int((dead[:, c] & mask[:, c]).sum())
+        for c, s in enumerate(bars.symbols)
+        if dead[:, c].any()
+    }
+    excluded = sorted(s for s, i in suspects.items() if i["min_traded_close"] < MIN_MEMBER_PRICE)
     table = coverage(
         membership, YEARS, symbols, bars, skip=raw["counts"].get("open_not_current", [])
     )
@@ -163,7 +182,11 @@ def coverage_cmd(args: argparse.Namespace) -> int:
         "coverage": table,
         "suspects": suspects,
         "suspect_zero_volume_member_sessions": in_sp,
-        "excluded": sorted(suspects),
+        "zero_volume_stretches": stretches,
+        "dead_member_sessions_masked": dead_members,
+        "excluded": excluded,
+        "date_added_unverified": raw["counts"].get("date_added_unverified", []),
+        "overrides": raw["counts"].get("overrides", []),
         "no_membership_interval": no_interval,
         "predating_membership": _predating(membership, bars),
         "symbols": len(symbols),
@@ -175,9 +198,13 @@ def coverage_cmd(args: argparse.Namespace) -> int:
             f"{year:<6}{row['members']:>9}{row['in_data']:>9}{row['with_bars']:>11}"
             f"{row['share_with_bars']:>8.2f}"
         )
-    print(f"excluded (ticker-reuse suspects): {', '.join(sorted(suspects)) or 'none'}")
+    print(f"ticker-reuse suspects: {', '.join(sorted(suspects)) or 'none'}")
     for symbol, info in suspects.items():
         print(f"  {symbol}: {'; '.join(info['reasons'])} (first bar {info['first_bar']})")
+    print(f"excluded entirely (traded close below $1): {excluded}")
+    print(f"member sessions masked as dead bars: {dead_members}")
+    print(f"date added unverified: {result['date_added_unverified']}")
+    print(f"overrides: {result['overrides']}")
     print(f"no membership interval: {no_interval}")
     print(f"bars predate membership (masked rows): {len(result['predating_membership'])} names")
     return 0
@@ -242,7 +269,7 @@ def run(args: argparse.Namespace) -> int:
     bars = load_bars(args.root, _symbols(args), "development")
     resolve_sessions(args.calendar_root, args.root, bars)  # calendar identity check
     spreads = universe_half_spreads(bars.symbols, args.half_spread_default)
-    mask = pit_mask(membership, bars, excluded)
+    mask = pit_mask(membership, bars, excluded, dead=dead_bar_mask(bars))
     accruals = factor_percentile(
         factor_matrix(tables, bars.symbols, bars.dates, "accruals"), "accruals"
     )
@@ -328,10 +355,15 @@ def summarize(args: argparse.Namespace) -> int:
         record=args.record is not None,
         pbo_per_session=True,
     )
-    rows = comparison(args.out, result["trials"])
+    rows = comparison(args.out, args.dsr_trials or result["trials"])
     write_json_atomic(
         args.out / "comparison.json",
-        {"trials": result["trials"], "pbo": result["pbo"], "rows": rows},
+        {
+            "trials": result["trials"],
+            "dsr_trials": args.dsr_trials or result["trials"],
+            "pbo": result["pbo"],
+            "rows": rows,
+        },
         indent=2,
     )
     print(_table(rows))
@@ -347,7 +379,7 @@ def summarize(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     """Argument parser with `fetch`, `coverage`, `run` and `summarize`."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     out = Path("artifacts/sprint-h")
     root = Path("data/ml-broad")
@@ -381,6 +413,11 @@ def build_parser() -> argparse.ArgumentParser:
     summ.add_argument("--out", type=Path, default=out)
     summ.add_argument("--expected", type=int, default=EXPECTED)
     summ.add_argument("--record", type=Path, help="append ledger rows to this file")
+    summ.add_argument(
+        "--dsr-trials",
+        type=int,
+        help="trial count for the comparison table's DSR (e.g. the recorded rows' count)",
+    )
     return parser
 
 

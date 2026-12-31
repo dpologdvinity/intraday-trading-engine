@@ -40,6 +40,10 @@ from .prices import traded_price
 INCEPTION = "1957-03-04"  # first day of the S&P 500; start of every `assumed` interval
 ZERO_VOLUME_RUN = 20  # consecutive zero-volume sessions that mark a ticker-reuse suspect
 MIN_MEMBER_PRICE = 1.0  # a traded close below this is impossible for an S&P member
+DEAD_BUFFER = 20  # sessions after a zero-volume stretch that stay masked (re-listing noise)
+VERIFY_YEARS = (2016, 2022)  # "Date added" values in these years are checked against changes
+VERIFY_DAYS = 10  # a change-table addition this close to "Date added" verifies it
+
 _DATE_FORMATS = ("%Y-%m-%d", "%B %d, %Y", "%b %d, %Y", "%d %B %Y", "%B %d %Y")
 _FOOTNOTE = re.compile(r"\[[^\]]*\]")  # "[3]" reference markers left in cell text
 
@@ -51,6 +55,23 @@ class Interval:
     start: str
     end: str | None
     assumed: bool = False  # start unknown: set to the index inception
+
+
+# Manual membership overrides, replacing the parsed intervals of these symbols. Source: the
+# Family H code review of 2026-12-31 (sprint 2, issue #63), which found Wikipedia "Date added"
+# values inside the development years that no change-table addition supports, for companies
+# that were index members throughout 2016-2022:
+# * D (Dominion Energy) and SRE (Sempra): long-standing members; "Date added" 2016-11-30 and
+#   2017-03-17 are not their index additions. Start unknown, so `assumed` at the inception.
+# * DD: old DuPont until 2017-09-01, then DowDuPont (ticker DWDP, the same issuer and the DD
+#   bar history) 2017-09..2019-06, renamed DuPont de Nemours (DD) on 2019-06-03; the DD
+#   ticker's bars therefore belong to a member throughout.
+# FOX/FOXA (added 2019-03-19 after the Disney deal) are correct as parsed.
+MANUAL_OVERRIDES: dict[str, tuple[Interval, ...]] = {
+    "D": (Interval(INCEPTION, None, assumed=True),),
+    "SRE": (Interval(INCEPTION, None, assumed=True),),
+    "DD": (Interval(INCEPTION, None, assumed=True),),
+}
 
 
 @dataclass(frozen=True)
@@ -277,8 +298,29 @@ def parse_changes(html: str) -> tuple[list[Change], int]:
 # Intervals ----------------------------------------------------------------------------
 
 
+def _unverified(constituents: Sequence[Constituent], changes: Sequence[Change]) -> list[str]:
+    """Current members whose "Date added" lies in `VERIFY_YEARS` with no change-table
+    addition of the same ticker within `VERIFY_DAYS` days of it."""
+    added: dict[str, list[np.datetime64]] = defaultdict(list)
+    for change in changes:
+        if change.added:
+            added[change.added].append(np.datetime64(change.date, "D"))
+    first, last = VERIFY_YEARS
+    out = []
+    for c in constituents:
+        if c.date_added is None or not first <= int(c.date_added[:4]) <= last:
+            continue
+        day = np.datetime64(c.date_added, "D")
+        near = [abs(int((d - day).astype(int))) <= VERIFY_DAYS for d in added.get(c.symbol, [])]
+        if not any(near):
+            out.append(c.symbol)
+    return sorted(set(out))
+
+
 def build_intervals(
-    constituents: Sequence[Constituent], changes: Sequence[Change]
+    constituents: Sequence[Constituent],
+    changes: Sequence[Change],
+    overrides: Mapping[str, Sequence[Interval]] | None = None,
 ) -> tuple[dict[str, list[Interval]], dict]:
     """`(intervals, counts)`: membership spells per symbol from the two tables.
 
@@ -294,6 +336,11 @@ def build_intervals(
     otherwise `INCEPTION` (`assumed`). A symbol the sweep leaves open that is not a current
     constituent (a ticker change or an unlisted removal) is closed at nothing: it stays
     open-ended and is counted as `open_not_current` so coverage can disclose it.
+
+    Current members whose "Date added" in 2016-2022 has no change-table addition within
+    10 days are kept as parsed but listed in `date_added_unverified`. `overrides` (default
+    `MANUAL_OVERRIDES`) then replace the parsed spells of their symbols; they are listed in
+    `overrides`.
     """
     events: dict[str, list[tuple[str, int]]] = defaultdict(list)
     for change in changes:
@@ -351,6 +398,11 @@ def build_intervals(
     counts["symbols"] = len(intervals)
     counts["assumed_starts"] = sum(any(s.assumed for s in v) for v in intervals.values())
     counts["date_added_conflicts"] = sorted(set(counts["date_added_conflicts"]))
+    counts["date_added_unverified"] = _unverified(constituents, changes)
+    table = MANUAL_OVERRIDES if overrides is None else overrides
+    for symbol, spells in table.items():
+        intervals[symbol] = list(spells)
+    counts["overrides"] = sorted(table)
     return intervals, counts
 
 
@@ -442,12 +494,56 @@ def ticker_reuse_suspects(
     return out
 
 
-def pit_mask(
-    membership: Mapping[str, Sequence[Interval]], bars: Bars, excluded: Iterable[str] = ()
-) -> np.ndarray:
-    """(D, S) bool point-in-time universe: a member on that session and not `excluded`.
+def zero_volume_stretches(
+    bars: Bars, *, zero_run: int = ZERO_VOLUME_RUN
+) -> dict[str, list[tuple[int, int]]]:
+    """Per symbol, `(first, last)` row indices of every run of at least `zero_run`
+    consecutive sessions whose bar has zero volume (missing bars break a run)."""
+    volumes = np.asarray(bars.volumes, float)
+    out: dict[str, list[tuple[int, int]]] = {}
+    for col, symbol in enumerate(bars.symbols):
+        zero = np.isfinite(volumes[:, col]) & (volumes[:, col] == 0)
+        runs, start = [], None
+        for row, flag in enumerate([*zero, False]):
+            if flag and start is None:
+                start = row
+            elif not flag and start is not None:
+                if row - start >= zero_run:
+                    runs.append((start, row - 1))
+                start = None
+        if runs:
+            out[symbol] = runs
+    return out
 
-    `excluded` names (ticker-reuse suspects) are False on every session. Apply it as
+
+def dead_bar_mask(
+    bars: Bars, *, zero_run: int = ZERO_VOLUME_RUN, buffer: int = DEAD_BUFFER
+) -> np.ndarray:
+    """(D, S) bool, True on dead bars: each zero-volume stretch of `zero_run`+ sessions and
+    the `buffer` sessions after it (a re-listed ticker's first weeks are not trusted).
+
+    This masks only the stretch, so a ticker that was dead before its current company
+    listed (DOW before Dow Inc. on 2019-04-01) keeps its later member sessions.
+    """
+    dead = np.zeros(np.shape(bars.opens), bool)
+    for symbol, runs in zero_volume_stretches(bars, zero_run=zero_run).items():
+        col = bars.symbols.index(symbol)
+        for first, last in runs:
+            dead[first : last + 1 + buffer, col] = True
+    return dead
+
+
+def pit_mask(
+    membership: Mapping[str, Sequence[Interval]],
+    bars: Bars,
+    excluded: Iterable[str] = (),
+    dead: np.ndarray | None = None,
+) -> np.ndarray:
+    """(D, S) bool point-in-time universe: a member on that session, not `excluded` and
+    not a dead bar (`dead`, from `dead_bar_mask`).
+
+    `excluded` names are False on every session (sprint 2 uses it for tickers with a
+    traded close below $1, another company's history). Apply it as
     `picks & mask` before scoring; `hft.ml.earnings_broad.evaluate_variant(universe=mask)`
     restricts the holding benchmark the same way.
     """
@@ -456,6 +552,11 @@ def pit_mask(
     for col, symbol in enumerate(bars.symbols):
         if symbol in drop:
             mask[:, col] = False
+    if dead is not None:
+        dead = np.asarray(dead, bool)
+        if dead.shape != mask.shape:
+            raise ValueError("dead must have the bars' (D, S) shape")
+        mask &= ~dead
     return mask
 
 
