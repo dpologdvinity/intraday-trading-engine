@@ -24,13 +24,9 @@ Nothing in them changed after results existed, except the dated items listed und
 - Artifacts: `artifacts/sprint-a/`, `artifacts/sprint-b/`, `artifacts/sprint-c/` (`summary.json`;
   family B also `counts.json`).
 
-```bash
-# family summaries are read from the artifact directories above
-```
-
 ## Family A: price and volume rules
 
-Trials 407 in the final summary, PBO 0.04, 16 of 17 fail. Net is bp per trade; interval and
+The 17 rows were recorded once at 390 trials; the post-fix summary below shows deflated Sharpe at 407 because the ledger already held those rows. PBO 0.04, 16 of 17 fail. Net is bp per trade; interval and
 excess are bp per trade over holding the same names; 3x is the mean of per-year 3x-cost means.
 
 | Variant | Trades | Net bp | Interval (excess) | 3x bp | Excess bp | Sharpe | DSR | Ledger rule |
@@ -150,10 +146,9 @@ re-tested on a point-in-time universe. Families B and C are closed.
 
 ## Disclosures
 
-- `--record` ran once per family. Trial counts at record time differ per family (A 390, then 407
-  after the re-record described below; B 399; C 377) because the families were recorded
+- `--record` ran once per family. Trial counts at record time differ per family (A 390; B 399; C 377) because the families were recorded
   sequentially against a growing ledger. The tables show each family's final summary.
-- Family A, after the first record: zero volume bars were counted as missing in the volume signals
+- Family A, after its single record (nothing was re-recorded): zero volume bars were counted as missing in the volume signals
   (commit f587810). Three volume variants were re-run on that code (the two `high_volume` variants and
   `illiquidity-top25-h63`), which is why illiquidity moved from +306 to +298 bp and DSR from 0.65 to
   0.67. The family ledger rows were kept alongside family C rows after a rebase.
