@@ -142,6 +142,7 @@ def refresh_lock(
     poll: float = 1.0,
     clock: Callable[[], float] = time_module.monotonic,
     sleep: Callable[[float], Any] = time_module.sleep,
+    stop: Callable[[], bool] | None = None,
 ) -> Iterator[bool]:
     """Try an exclusive `fcntl.flock` on `<root>/.refresh.lock` for at most `timeout` s.
 
@@ -151,7 +152,7 @@ def refresh_lock(
     True while holding the lock, or False when the wait ran out (a degraded data API can
     hold it for minutes): the caller then skips its refresh and uses the data on disk
     rather than blocking its trading loop. The lock is released when the holder exits or
-    dies.
+    dies. `stop()` returning True (a runner shutting down) also ends the wait with False.
     """
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
@@ -162,7 +163,7 @@ def refresh_lock(
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if clock() >= deadline:
+                if clock() >= deadline or (stop is not None and stop()):
                     yield False
                     return
                 sleep(poll)

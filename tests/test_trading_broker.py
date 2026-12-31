@@ -905,3 +905,14 @@ def test_checked_in_pre_split_ids_state_migrates_by_adding_split_ids(tmp_path):
     broker, saved = _resave(tmp_path, legacy, exchange)
     assert broker.book("NVDA").account.position == Decimal("2.999700")
     assert saved == {**legacy, "split_ids": []}
+
+
+def test_journal_readers_skip_the_run_level_error_log_without_a_warning(tmp_path):
+    """`errors.jsonl` (the runners' backoff log) sits beside the legacy-layout journals."""
+    from hft.trading.status import journal_paths
+
+    for name in ("AAPL-1.jsonl", "errors.jsonl", "allocator.jsonl", "backup.jsonl"):
+        (tmp_path / name).write_text("{}\n")
+    warned = []
+    assert [p.name for p in journal_paths(tmp_path, warn=warned.append)] == ["AAPL-1.jsonl"]
+    assert [p.name for p in warned] == ["backup.jsonl"]

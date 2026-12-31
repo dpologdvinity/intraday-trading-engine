@@ -119,10 +119,12 @@ def make(
     prices=None,
     refresh_error=None,
     fundamentals=None,
+    default_refresh=False,
 ):
     """A broker and runner on the fake exchange; `calls` records refreshes and bar loads.
 
-    With `refresh_error`, every daily refresh raises it (a failed morning download)."""
+    With `refresh_error`, every daily refresh raises it (a failed morning download). With
+    `default_refresh`, the runner builds its own refresh from `refresh_daily`."""
     path = tmp_path / "portfolio.toml"
     if not path.exists():
         path.write_text(CONFIG)
@@ -174,7 +176,7 @@ def make(
         clock=clock,
         sleep=clock.sleep,
         prices=lambda symbols: {s: (latest(s, clock()), clock()) for s in symbols},
-        refresh=refresh,
+        refresh=None if default_refresh else refresh,
         load_bars=load,
         shadow_only=shadow_only,
         trials=1,
@@ -533,7 +535,9 @@ def test_shadow_only_flag_sends_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(
         command, "run_paths", lambda name: (tmp_path / "state" / name, tmp_path / "logs")
     )
-    monkeypatch.setattr(portfolio_runner, "refresh_daily", lambda root, symbols, *, end: None)
+    monkeypatch.setattr(
+        portfolio_runner, "refresh_daily", lambda root, symbols, *, end, stop=None: None
+    )
     monkeypatch.setattr(
         portfolio_runner, "load_live_bars", lambda root, s, *, through: history(through)
     )
@@ -1417,3 +1421,69 @@ def test_a_total_history_failure_leaves_no_bars(tmp_path):
     broker, runner, calls = make(tmp_path, clock, Exchange(clock, quotes), refresh_error=error)
     run(broker, runner, DAY1.open_ns + 30 * MINUTE)
     assert len(calls["refresh"]) >= 3 and calls["bars"] == [] and runner.bars is None
+
+
+def test_a_broker_outage_halts_the_portfolio_run_with_two_rows_per_book(tmp_path):
+    """2026-12-31: eight hours of failing GETs wrote 312,400 quality rows over 550 books."""
+    from test_trading_overnight import OutageExchange
+
+    from hft.trading.overnight import RunHaltedError
+
+    clock = Clock(PRE_OPEN)
+    exchange = OutageExchange(clock, quotes)
+    broker, runner, calls = make(tmp_path, clock, exchange)
+    exchange.failing = -1  # every GET fails from the first tick on
+    with pytest.raises(RunHaltedError):
+        run(broker, runner, DAY2.close_ns)
+    errors = [
+        json.loads(line) for line in (tmp_path / "logs" / "errors.jsonl").read_text().splitlines()
+    ]
+    assert errors[-1]["event"] == "halted" and len(errors) <= 14
+    assert "Temporary failure in name resolution" in errors[0]["reason"]
+    for sleeve, symbol in runner.keys:
+        quality = [r["reason"] for r in rows(tmp_path, sleeve, symbol) if r["event"] == "quality"]
+        assert len(quality) == 2 and quality[1].startswith("halted:")
+        assert rows(tmp_path, sleeve, symbol)[-1]["event"] == "finish"
+    assert exchange.posts == [] and calls["refresh"] == []  # nothing ran past the broker
+
+
+def test_a_stop_request_during_the_refresh_skips_the_decisions(tmp_path):
+    clock = Clock(PRE_OPEN)
+    exchange = Exchange(clock, quotes)
+    broker, runner, calls = make(tmp_path, clock, exchange)
+    stopped_refresh = runner.refresh
+
+    def refresh(root, symbols, *, end):
+        from hft.portfolio.live_bars import RefreshStoppedError
+
+        stopped_refresh(root, symbols, end=end)
+        runner.request_stop()  # SIGTERM arrives while the refresh runs
+        raise RefreshStoppedError("refresh stopped after 1 of 5 symbols for shutdown")
+
+    runner.refresh = refresh
+    run(broker, runner, DAY1.close_ns)
+    assert len(calls["refresh"]) == 1
+    assert calls["bars"] == [] and exchange.posts == []  # no decision after the stop
+    assert clock() < DAY1.open_ns  # the loop ended at once, not at the run's end
+    for sleeve, symbol in runner.keys:
+        assert rows(tmp_path, sleeve, symbol)[-1]["event"] == "finish"
+
+
+def test_the_default_refresh_passes_the_stop_flag(tmp_path, monkeypatch):
+    from hft.trading import portfolio_runner
+
+    seen = []
+    monkeypatch.setattr(
+        portfolio_runner,
+        "refresh_daily",
+        lambda root, symbols, *, end, stop: seen.append(stop()),
+    )
+    clock = Clock(PRE_OPEN)
+    broker, runner, _calls = make(tmp_path, clock, Exchange(clock, quotes), default_refresh=True)
+    try:
+        runner.refresh(tmp_path, [], end=date(2025, 1, 5))
+        runner.request_stop()
+        runner.refresh(tmp_path, [], end=date(2025, 1, 5))
+    finally:
+        broker.close()
+    assert seen == [False, True]

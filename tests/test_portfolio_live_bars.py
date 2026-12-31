@@ -324,3 +324,44 @@ def test_a_total_failure_raises_plain_history_error(tmp_path):
     with pytest.raises(HistoryError) as caught:
         refresh_daily(tmp_path, ["AAA"], end=date(2024, 1, 4), client=_DeadClient(), log=print)
     assert not isinstance(caught.value, PartialRefreshError)
+
+
+def test_a_stop_request_ends_the_refresh_before_the_next_symbol(tmp_path, monkeypatch):
+    """2026-12-31: SIGTERM waited out a 495-name refresh; the refresh now checks `stop`."""
+    from hft.portfolio import live_bars
+    from hft.portfolio.live_bars import RefreshStoppedError
+
+    calls, manifests = [], []
+    monkeypatch.setattr(live_bars, "download_bars", lambda *a, **k: calls.append(a[0]))
+    monkeypatch.setattr(live_bars, "download_raw_daily", lambda *a, **k: None)
+    monkeypatch.setattr(live_bars, "_refresh_manifest", manifests.append)
+    with pytest.raises(RefreshStoppedError, match="stopped after 2 of"):
+        refresh_daily(
+            tmp_path,
+            ["AAA", "BBB", "CCC", "DDD"],
+            end=date(2024, 1, 4),
+            log=lambda *a: None,
+            stop=lambda: len(calls) >= 2,
+        )
+    assert len(calls) == 2
+    assert manifests == [tmp_path]  # the names already written keep a current manifest
+
+
+def test_a_stop_request_ends_the_refresh_lock_wait(tmp_path):
+    import time
+
+    from hft.ml.download import refresh_lock
+    from hft.portfolio.live_bars import RefreshStoppedError
+
+    started = time.monotonic()
+    busy = pytest.raises(RefreshStoppedError, match="waiting for the refresh lock")
+    with refresh_lock(tmp_path), busy:  # another bot holds the lock for minutes
+        refresh_daily(
+            tmp_path,
+            ["AAA"],
+            end=date(2024, 1, 4),
+            log=lambda *a: None,
+            stop=lambda: True,
+            lock_timeout=600.0,
+        )
+    assert time.monotonic() - started < 5  # not the 600 s lock timeout

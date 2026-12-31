@@ -119,6 +119,7 @@ import time
 from datetime import date, datetime, timedelta
 from datetime import time as clock_time
 from decimal import ROUND_DOWN, Decimal
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -160,10 +161,13 @@ from .multiday_guard import MULTIDAY_KINDS, MultiDayGuard
 from .overnight import (
     CASH_USE,
     DAY_LIMIT,
+    ERROR_BUDGET_SECONDS,
     MINIMUM_NOTIONAL,
     MINUTE,
     NS,
     QUANTITY_STEP,
+    RETRY_FIRST_SECONDS,
+    RETRY_MAX_SECONDS,
     STUCK_ORDER_NS,
     OvernightRunner,
     last_trade_prices,
@@ -486,6 +490,9 @@ class PortfolioRunner(OvernightRunner):
         shadow_only=False,
         trials=None,
         fundamentals=None,
+        retry_first=RETRY_FIRST_SECONDS,
+        retry_max=RETRY_MAX_SECONDS,
+        error_budget=ERROR_BUDGET_SECONDS,
     ):
         if config.strategy.name != "portfolio":
             raise ValueError("the portfolio runner trades a portfolio:<config.toml> strategy")
@@ -494,7 +501,12 @@ class PortfolioRunner(OvernightRunner):
         self.clock, self.sleep, self.calendar_source = clock, sleep, calendar_source
         self.portfolio, self.data_root = portfolio, Path(data_root)
         self.log_dir = Path(log_dir if log_dir is not None else config.log_dir)
-        self.refresh = refresh if refresh is not None else refresh_daily
+        self._init_retry(self.log_dir, retry_first, retry_max, error_budget)
+        # The default refresh checks the stop flag before each name and while it waits
+        # for the shared refresh lock, so a SIGTERM never waits out a 495-name refresh.
+        self.refresh = (
+            refresh if refresh is not None else partial(refresh_daily, stop=self.stopping)
+        )
         self.load_bars = load_bars if load_bars is not None else load_live_bars
         self.shadow_only = shadow_only
         self.started_ns = clock()
@@ -899,6 +911,8 @@ class PortfolioRunner(OvernightRunner):
                 if self.bars_session == sid:
                     return  # bars already loaded from an earlier partial refresh
             except (OSError, RuntimeError, ValueError, KeyError) as error:
+                if self.stopping():
+                    return  # the refresh stopped early for shutdown; nothing to journal
                 self._note(f"refresh: {error}; retrying in 10 minutes")
                 self.retry_after[key] = self.clock() + RETRY_NS
                 return
@@ -1623,10 +1637,16 @@ class PortfolioRunner(OvernightRunner):
             self.session_id = window.session_id
             self.broker.start_session()
         if window:
-            self._refresh_step(window, self.clock())
-            self._fundamentals_step(window, self.clock())
-            self._allocate_step(window, self.clock())
-            self._trade_step(window, self.clock())
+            # A stop request skips the remaining steps: no decision runs on a stopped refresh.
+            for step in (
+                self._refresh_step,
+                self._fundamentals_step,
+                self._allocate_step,
+                self._trade_step,
+            ):
+                if self.stopping():
+                    return window
+                step(window, self.clock())
         if (
             self.calendar_source
             and (window is None or now < self._at(window, self.portfolio.refresh_time) - MINUTE)

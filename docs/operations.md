@@ -209,10 +209,19 @@ guard decisions survive restarts. A market-on-close fill above its sizing cap is
 recorded (the stock's cash goes negative and its entries wait) and sold at the open.
 Overnight entries have no spread guard: auctions trade at the official price and day
 buys are capped 1% above the last trade. Dividends on the stocks are booked to their
-ledgers during reconciliation. Broker, network and market-data errors are logged as
-`quality` rows and retried; a broker report that contradicts the ledger, a
-reconciliation mismatch that survives a fresh poll, or an order unresolved for three
-hours stops the run. Stopping the run
+ledgers during reconciliation. Market-data errors are logged as `quality` rows and
+retried. A failed loop step (broker, network or DNS errors) is retried with one backoff
+per run, 5 s doubling to 5 min: each attempt writes one row, with the underlying
+exception (for example `URLError: gaierror: [Errno -3] Temporary failure in name
+resolution`), to the run-level `logs/trade/<run>/errors.jsonl` (`retry`, `recovered`,
+`halted`). Every stock's journal gets one `quality` row once the errors have lasted
+5 minutes. After 30 minutes of consecutive errors the run writes a `halted:` quality
+row on every stock, cancels open orders and exits with status 1, so the watchdog
+restarts it with a fresh client and full startup checks. A broker report that
+contradicts the ledger, a reconciliation mismatch that survives a fresh poll, or an
+order unresolved for three hours stops the run. SIGTERM or Ctrl-C is honoured even
+while a loop step runs synchronously: the daily bar refresh stops before its next
+symbol (or its wait for the shared refresh lock) and the run shuts down. Stopping the run
 cancels open orders but keeps positions, because the market is usually closed;
 restarting it sells them at the next open.
 
