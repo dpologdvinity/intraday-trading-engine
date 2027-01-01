@@ -47,6 +47,12 @@ git-ignored `.env`; never print or commit the values): `TIINGO_API_KEY` for
 Both adapters are acquisition only: they store the provider responses and a manifest with
 row counts, date spans, checksums and fetch times, and compute no returns or statistics.
 
+The survivorship-free all-US panel (`data/us-all/`, built by `scripts/us_all_download.py`; see
+[us-all-panel.md](research/us-all-panel.md)) also reads `MASSIVE_API_KEY` (security types;
+free tier, one request per 12 s) and `ALPHAVANTAGE_API_KEY` (listing snapshots; free tier,
+25 requests a day, capped at 20 by a persistent ledger). Tiingo requests stay at or below two
+per second, and the download resumes by running the same command again.
+
 ## Train and compare
 
 ```bash
