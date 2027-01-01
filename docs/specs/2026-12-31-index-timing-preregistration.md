@@ -59,3 +59,14 @@ separate leveraged-ETF implementation study. `--record` once for the family.
 Candidate: pre-register the paper implementation (orders at 15:59/09:31, SPY, the rolling guard)
 and the leveraged-ETF sizing study. Pass below the gate: forward paper evidence on the plain ETF
 only. Fail: the timing lever is closed and the record says so.
+
+## Amendment (2026-12-31, before any return in this family)
+
+A pre-run review noted that SPY was quoted in fractions of a dollar before 2001, so its
+half-spread was roughly 3-7 bp rather than the modelled 0.5-1.15 bp, and the rules that trade
+twice a day could pass on that era alone. Tightening, fixed before the run: a trial that passes
+on the full window but whose 2002-2022 sub-period excess interval includes zero (or lies below
+it) is recorded as pass-on-early-data-only and leads to no paper step. Likewise, a trial that
+passes but not once the sessions with a carried open (Tiingo open equal to the previous close,
+a vendor fill in 18 of 19 checked 2016-2017 cases) are dropped is recorded as
+pass-on-suspect-opens and leads to no paper step. Neither rule can promote a trial.

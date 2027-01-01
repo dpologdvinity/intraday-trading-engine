@@ -179,3 +179,26 @@ def test_spread_sample_sessions_and_half_spreads():
     values, dropped = it.half_spreads_bps(quotes)
     assert dropped == 3
     assert values == pytest.approx([0.01 / 200.01 * 1e4, 0.02 / 100.02 * 1e4])
+
+
+def test_verdict_applies_the_two_pre_run_tightenings():
+    good = {"ci_low_bp": 0.4, "ci_high_bp": 2.0}
+    weak = {"ci_low_bp": -0.3, "ci_high_bp": 2.0}
+    below = {"ci_low_bp": -2.0, "ci_high_bp": -0.5}  # not "including" zero, still no support
+    assert ti.verdict({"passed": False}, good, good) == "fail"
+    assert ti.verdict({"passed": True}, weak, good) == "pass-on-early-data-only"
+    assert ti.verdict({"passed": True}, below, good) == "pass-on-early-data-only"
+    assert ti.verdict({"passed": True}, None, good) == "pass-on-early-data-only"
+    assert ti.verdict({"passed": True}, good, weak) == "pass-on-suspect-opens"
+    assert ti.verdict({"passed": True, "candidate": True}, good, good) == "candidate"
+    assert ti.verdict({"passed": True, "candidate": False}, good, good) == "pass below the gate"
+
+
+def test_masked_excess_and_sub_period():
+    dates = np.array(["2001-12-31", "2002-01-02", "2002-01-03"] * 20, "datetime64[D]")
+    e = np.tile([1e-4, 2e-4, 4e-4], 20)
+    part = ti.sub_period(dates, e, 2002)
+    assert part["from"] == 2002 and part["days"] == 40
+    assert part["excess_bp"] == pytest.approx(3.0)
+    keep = np.tile([True, True, False], 20)
+    assert ti.masked_excess(e, keep)["excess_bp"] == pytest.approx(1.5)

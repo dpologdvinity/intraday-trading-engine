@@ -264,3 +264,14 @@ def test_excess_pbo_runs_on_a_small_matrix():
     matrix = rng.normal(0, 1e-3, (320, 5))
     value = it.excess_pbo(matrix)
     assert 0.0 <= value <= 1.0
+
+
+def test_stale_opens_flag_an_open_equal_to_the_previous_close():
+    dates = _calendar("2021-01-04", "2021-01-08", set())
+    m = _market(dates, price=100.0)
+    prices = np.array([100.0, 101.0, 102.0, 102.5, 103.0])
+    m = it.Market(m.symbol, m.dates, m.overnight, m.intraday, prices, prices, prices)
+    assert it.stale_opens(m).all()
+    opens = prices + np.array([0.0, 0.5, 0.0, -0.2, 0.0])
+    m = it.Market(m.symbol, m.dates, m.overnight, m.intraday, prices, opens, prices)
+    assert it.stale_opens(m).tolist() == [True, False, True, False, True]

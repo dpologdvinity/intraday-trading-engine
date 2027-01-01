@@ -24,7 +24,7 @@ family's rows already there), the DSRs and the candidate flags, prints the table
 import argparse
 import json
 import sys
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -45,10 +45,15 @@ FIRST_FOMC_YEAR, LAST_FOMC_YEAR = 1994, 2022
 SYMBOLS = ("SPY", "QQQ")
 POST_DECIMAL_FROM = 2002  # first full calendar year of decimal quotes (disclosed split)
 SPREAD_NOTE = (
-    "measured separately by `spread` (artifacts/index-timing/spread.json) from a read-only "
-    "Alpaca IEX quote sample; the spec's 0.5 bp half-spread with the half-cent floor is used"
+    "measured separately by `spread` (artifacts/index-timing/spread-<feed>.json) from "
+    "read-only Alpaca quote samples; the spec's 0.5 bp half-spread with the half-cent floor "
+    "is used unchanged"
 )
 NEW_YORK = ZoneInfo("America/New_York")
+FEEDS = {
+    "iex": "iex (IEX's own top of book, not the NBBO)",
+    "sip": "sip (consolidated quotes of all exchanges, as served by Alpaca)",
+}
 
 
 def _default(*parts: str) -> Path:
@@ -238,14 +243,14 @@ def cmd_check(args: argparse.Namespace) -> int:
 # -- quote spread sample (read-only market data) --------------------------------------------
 
 
-def _quotes(client, symbol: str, start: datetime, end: datetime) -> list[dict]:
-    """Every IEX quote of `symbol` in [start, end) through the read-only client's pages."""
+def _quotes(client, symbol: str, start: datetime, end: datetime, feed: str = "iex") -> list:
+    """Every `feed` quote of `symbol` in [start, end) through the read-only client's pages."""
     from hft.history import DATA_BASE, HistoryError
 
     params = {
         "start": start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "end": end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "feed": "iex",
+        "feed": feed,
         "sort": "asc",
         "limit": 10000,
     }
@@ -279,19 +284,24 @@ def _spread_stats(values: np.ndarray) -> dict:
 
 
 def cmd_spread(args: argparse.Namespace) -> int:
-    """Measure SPY's IEX half-spread near 09:31 and 15:59 on the fixed sample sessions."""
+    """Measure SPY's quoted half-spread from 09:31:00 and 15:59:00 on the sample sessions.
+
+    `--feed iex` is IEX's own top of book (Alpaca's free real-time feed); `--feed sip` is
+    the consolidated quote. Each window lasts `--seconds` from the order time.
+    """
     from hft.history import HistoryError, ReadOnlyClient
 
     calendar = it.load_tiingo(args.tiingo / "SPY.parquet", "SPY").dates
     sessions = it.spread_sessions(calendar)
     client = ReadOnlyClient()  # market-data keys from the environment; never printed
-    windows, pooled = [], {name: [] for name in it.SPREAD_WINDOWS}
+    windows, pooled = [], {name: [] for name in it.SPREAD_STARTS}
     try:
         for day in sessions:
-            for name, ((h0, m0), (h1, m1)) in it.SPREAD_WINDOWS.items():
-                start = datetime.combine(day, time(h0, m0), NEW_YORK)
-                end = datetime.combine(day, time(h1, m1), NEW_YORK)
-                values, dropped = it.half_spreads_bps(_quotes(client, "SPY", start, end))
+            for name, (hour, minute) in it.SPREAD_STARTS.items():
+                start = datetime.combine(day, time(hour, minute), NEW_YORK)
+                end = start + timedelta(seconds=args.seconds)
+                quotes = _quotes(client, "SPY", start, end, args.feed)
+                values, dropped = it.half_spreads_bps(quotes)
                 pooled[name].append(values)
                 windows.append(
                     {"date": day.isoformat(), "window": name, "dropped": dropped}
@@ -308,16 +318,17 @@ def cmd_spread(args: argparse.Namespace) -> int:
                     [v for v, d in zip(pooled[name], sessions, strict=True) if str(d)[:4] == year]
                 )
             )
-            for name in it.SPREAD_WINDOWS
+            for name in it.SPREAD_STARTS
         }
     medians = [w["median_bp"] for w in windows if w["quotes"]]
     result = {
         "symbol": "SPY",
-        "feed": "iex (IEX's own top of book, not the NBBO)",
+        "feed": FEEDS[args.feed],
         "sessions": [d.isoformat() for d in sessions],
-        "windows_new_york": {
-            k: [f"{a:02d}:{b:02d}" for a, b in v] for k, v in it.SPREAD_WINDOWS.items()
+        "window_starts_new_york": {
+            k: f"{h:02d}:{m:02d}:00" for k, (h, m) in it.SPREAD_STARTS.items()
         },
+        "window_seconds": args.seconds,
         "rule": "first session on or after the 15th of Feb, May, Aug and Nov, 2016-2022",
         "weighting": "each quote update counts once (event-weighted)",
         "pooled": {name: _spread_stats(np.concatenate(v)) for name, v in pooled.items()},
@@ -327,7 +338,7 @@ def cmd_spread(args: argparse.Namespace) -> int:
         "windows": windows,
         "measured_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    write_json_atomic(args.out / "spread.json", result, indent=1)
+    write_json_atomic(args.out / f"spread-{args.feed}.json", result, indent=1)
     print(json.dumps({k: result[k] for k in ("pooled", "median_of_window_medians_bp")}, indent=1))
     print(json.dumps(by_year, indent=1))
     return 0
@@ -360,18 +371,38 @@ def _write_variant(out: Path, summary: dict, m: it.Market, net: np.ndarray, hold
     write_json_atomic(target / "summary.json", summary, indent=2)
 
 
-def sub_period(dates, e: np.ndarray, first_year: int, seed: int = 0) -> dict:
-    """Mean excess and its 98.75% block interval over the years from `first_year` on."""
-    years = np.asarray(dates, "datetime64[Y]").astype(int) + 1970
-    part = e[years >= first_year]
+def masked_excess(e: np.ndarray, keep: np.ndarray, seed: int = 0) -> dict:
+    """Mean excess and its 98.75% block interval (bp/day) over the sessions in `keep`."""
+    part = np.asarray(e, float)[np.asarray(keep, bool)]
     low, high = block_bootstrap_ci(part, block=it.BLOCK, level=it.LEVEL, seed=seed)
     return {
-        "from": first_year,
         "days": len(part),
         "excess_bp": float(part.mean() * 1e4),
         "ci_low_bp": low * 1e4,
         "ci_high_bp": high * 1e4,
     }
+
+
+def sub_period(dates, e: np.ndarray, first_year: int, seed: int = 0) -> dict:
+    """Mean excess and its 98.75% block interval over the years from `first_year` on."""
+    years = np.asarray(dates, "datetime64[Y]").astype(int) + 1970
+    return {"from": first_year} | masked_excess(e, years >= first_year, seed)
+
+
+def verdict(summary: dict, post: dict | None, stale: dict | None) -> str:
+    """The family's reading of one trial under the spec plus the two pre-run tightenings.
+
+    fail; pass-on-early-data-only (passes, but the 2002-2022 interval does not lie above
+    zero); pass-on-suspect-opens (passes, but not once the carried-open sessions are
+    dropped); candidate; pass below the gate. The two tightenings lead to no paper step.
+    """
+    if not summary["passed"]:
+        return "fail"
+    if post is None or not post["ci_low_bp"] > 0:
+        return "pass-on-early-data-only"
+    if stale is None or not stale["ci_low_bp"] > 0:
+        return "pass-on-suspect-opens"
+    return "candidate" if summary.get("candidate") else "pass below the gate"
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -385,13 +416,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     trials = family_trials(LEDGER, [], args.expected)
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
-    variants, controls, holding, excess, post, placebo = {}, {}, {}, {}, {}, {}
+    variants, controls, holding, excess, post, placebo, stale = {}, {}, {}, {}, {}, {}, {}
     for symbol in SYMBOLS:
         first = it.FIRST if symbol == "SPY" else date.fromisoformat(str(bars[symbol].dates[1]))
         m = it.market(bars[symbol], first)
         tom = it.turn_of_month(m.dates, calendar)
         a, b = it.fomc_windows(m.dates, days)
         never = np.zeros(len(m), bool)
+        carried = it.stale_opens(m)
         bh = it.exposures("buy-and-hold", never, never, never)
         bh1, bh3 = it.daily(m, *bh, 1.0), it.daily(m, *bh, 3.0)
         holding[symbol] = {
@@ -401,6 +433,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "net_bp": float(bh1.net.mean() * 1e4),
             "sharpe": float(it.sharpe(bh1.net)),
             "total_return": float(np.prod(1 + bh1.net) - 1),
+            "carried_open_sessions": int(carried.sum()),
         }
         for rule in it.RULES + ("intraday-only",):
             control = symbol != "SPY" or rule not in it.RULES
@@ -419,6 +452,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 e = r1.net - bh1.net
                 excess[rule] = e
                 post[rule] = sub_period(m.dates, e, POST_DECIMAL_FROM)
+                stale[rule] = masked_excess(e, ~carried)
             print(
                 f"{name}: excess {summary['excess_bp']:+.2f} bp/day, "
                 f"3x {summary['net_bp_3x']:+.2f}, pass {summary['passed']}",
@@ -444,6 +478,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "controls": controls,
         "placebo": placebo,
         "post_decimal": post,
+        "without_carried_opens": stale,
         "holding": holding,
         "fomc_days": len(days),
         "seed": args.seed,
@@ -493,6 +528,10 @@ def summarize(
             and value is not None
             and value < PBO_LIMIT
         )
+    posts, stales = result.get("post_decimal", {}), result.get("without_carried_opens", {})
+    for s in variants.values():
+        rule = s["config"]["rule"]
+        s["verdict"] = verdict(s, posts.get(rule), stales.get(rule))
     result.update(trials=trials, complete=complete)
     write_json_atomic(out / "summary.json", result, indent=2)
     header = (
@@ -517,11 +556,18 @@ def summarize(
             f"placebo {rule}: real {p['real_excess_bp']:+.2f} bp/day, percentile "
             f"{p['percentile']:.1f} of {p['draws']} (placebo mean {p['placebo_mean_bp']:+.2f})"
         )
-    for rule, p in result["post_decimal"].items():
+    for rule, p in posts.items():
         print(
             f"{rule} from {p['from']}: excess {p['excess_bp']:+.2f} bp/day "
             f"({p['ci_low_bp']:+.2f} .. {p['ci_high_bp']:+.2f})"
         )
+    for rule, p in stales.items():
+        print(
+            f"{rule} without carried opens ({p['days']} days): excess {p['excess_bp']:+.2f} "
+            f"bp/day ({p['ci_low_bp']:+.2f} .. {p['ci_high_bp']:+.2f})"
+        )
+    for s in variants.values():
+        print(f"verdict {s['name']}: {s['verdict']}")
     if record is not None:
         record = Path(record)
         stamp = day or datetime.now(UTC).date()
@@ -555,6 +601,8 @@ def main(argv: list[str] | None = None) -> int:
     q = sub.add_parser("spread", help="measure SPY's IEX half-spread (read-only market data)")
     q.add_argument("--tiingo", type=Path, default=_default("data", "tiingo"))
     q.add_argument("--out", type=Path, default=_default("artifacts", "index-timing"))
+    q.add_argument("--feed", choices=sorted(FEEDS), default="iex")
+    q.add_argument("--seconds", type=int, default=60, help="window length from the order time")
     q.set_defaults(func=cmd_spread)
     s = sub.add_parser("summarize", help="print the tables; --record appends ledger rows")
     s.add_argument("--out", type=Path, default=_default("artifacts", "index-timing"))

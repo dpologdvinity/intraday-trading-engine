@@ -43,9 +43,16 @@ also hold rows after 2022, which the loader never returns.
 - QQQ's sessions are exactly SPY's sessions from QQQ's first day, so both use one calendar.
 - The calendar ends on 2022-12-30, the last session of 2022, so month-end positions at the
   end of the window are complete.
-- The open-equals-previous-close counts fall as quotes move from fractions to cents. They fit
-  price discreteness more than vendor fills, but they cannot be told apart here and are
-  disclosed.
+- The open-equals-previous-close counts fall as quotes move from fractions to cents. Before
+  2001 price discreteness explains part of them. After that they are mostly carried prices: in
+  2016-2017, 18 of the 19 such Tiingo opens differ from the Alpaca SIP open (`data/ml-broad`)
+  by $0.10 to $1.98, so the vendor copied the previous close into the open. The repository
+  treats a carried price as no executable quote, so a pre-declared sensitivity drops these
+  sessions (below).
+- Price check against the Alpaca SIP daily bars, 2016-2017 (503 sessions): Tiingo's open
+  differs from the SIP open by more than one cent on 43 sessions (the 18 carried opens
+  included). Closes differ by more than one cent on 255 sessions, at most $0.21, which fits
+  an official closing-auction price against the SIP bar's last trade.
 - No reserved final-test session belongs to SPY or QQQ (the 30 reserved sessions are MCD).
 
 ### FOMC calendar
@@ -74,8 +81,28 @@ page refused scripted access. Pages, sha256 and fetch times are in `data/fomc/ra
   The 3x check triples it.
 - The spec lists only the half-spread and the floor. The harness's 1 bp slippage term is not
   added; the 3x check (1.5 bp per side at the 0.5 bp level) equals the harness's own 1x cost.
-- The 2016-2022 SPY quote spread was **not measured**: no SPY quotes are cached (the local
-  SPY data are bars). The pre-registered 0.5 bp is used unchanged.
+- The SPY quote spread was measured on a fixed sample with the repository's read-only
+  Alpaca client (`scripts/index_timing.py spread`, 2027-01-01 02:14 UTC). The sample is the
+  first session on or after the 15th of February, May, August and November, 2016-2022 (28
+  sessions), from the order times 09:31:00 and 15:59:00. Each quote update counts once.
+- Consolidated (SIP) quotes, 10 seconds from each order time: the median half-spread is
+  0.18 bp at 09:31 (interquartile range 0.12 to 0.25) and 0.15 bp at 15:59 (0.12 to 0.18),
+  about half a cent on a $190-$480 share. The pre-registered 0.5 bp is 2-4 times that.
+- IEX's own book (the spec's "Alpaca/IEX" source), one minute from each order time: Alpaca's
+  IEX quote archive is dense only from 2022 (45 of the 56 windows had no two-sided quote).
+  In 2022 the median half-spread was 9.8 bp at 09:31 and 0.50 bp at 15:59. IEX's book is
+  thin just after the open; a market order trades at the national best quote instead.
+- The pre-registered 0.5 bp with the half-cent floor is used unchanged.
+
+| Year | SIP 09:31 half-spread, bp | SIP 15:59 half-spread, bp |
+| --- | ---: | ---: |
+| 2016 | 0.24 | 0.23 |
+| 2017 | 0.20 | 0.20 |
+| 2018 | 0.19 | 0.18 |
+| 2019 | 0.18 | 0.18 |
+| 2020 | 0.18 | 0.15 |
+| 2021 | 0.12 | 0.11 |
+| 2022 | 0.25 | 0.13 |
 - No fees are charged, as pre-registered. Alpaca paper and live trades carry no commission;
   sells carry regulatory fees (SEC, FINRA TAF, CAT), which the paper runner books.
 
@@ -102,24 +129,40 @@ page refused scripted access. Pages, sha256 and fetch times are in `data/fomc/ra
   series, as in the combination and tranche tests (`hft.portfolio.series_stats`). It is
   deflated at `ledger_trials() + 5`, counted when the rows are recorded. The strategy's own
   Sharpe and its deflated value are reported for information.
-- **PBO.** The CSCV runs on the five trials' daily excess series in 16 blocks.
+- **PBO.** The CSCV runs on the five trials' daily excess series, split into 16 equal
+  blocks of sessions (about 470 each). The per-fold table uses calendar years; the PBO does
+  not.
 - **Candidate.** A trial is a candidate when it passes, its DSR is at least 0.9 and the PBO
   is below 0.5.
 - **Secondary.** The strategy's Sharpe minus buy-and-hold's comes with a paired block
   bootstrap interval (same blocks for both series). It cannot pass a trial.
 - **Placebo windows.** For turn-of-month and both pre-FOMC rules: 1,000 draws, each placing the
   rule's in-year window runs (same count and lengths per calendar year) at random, never
-  touching. The real rule's mean excess is reported as a percentile of the draws.
+  touching. The real rule's mean excess is reported as a percentile of the draws. The
+  December-January turn-of-month window is split at New Year into its two in-year parts of
+  3 sessions, so each year keeps its own count and lengths; placed apart, those two parts
+  pay one more round trip a year than the real window.
+- **Round trips.** The ledger's trade count, per-trade net and positive share are per round
+  trip (one run of consecutive long segments), not per day.
 - **QQQ.** The five rules run on QQQ from 1999-03-11 against buy-and-hold QQQ, on SPY's
   calendar. They are controls and cannot make a trial pass.
 
-### Disclosed sub-period, fixed before the run
+### Reading rules fixed before the run
 
-Before 2001 SPY was quoted in fractions of a dollar, so the true 1993-2000 spread was likely
-wider than the cost model; the rules that trade daily are exposed the most. For each trial,
-the mean excess and its interval over 2002-2022 (the first full decimal years onward) are
-reported next to the full-window result. This split is a disclosure; it does not change any
-verdict.
+Both rules only tighten the spec: they can demote a passing trial, never promote one.
+
+- **Early data.** Before 2001 SPY was quoted in fractions of a dollar, so its half-spread was
+  roughly 3-7 bp, not the modelled 0.5-1.15 bp. The rules that trade twice a day are exposed
+  the most, and a full-window pass could come from that era alone. For each trial the mean
+  excess and its interval over 2002-2022 (the first full decimal years onward) are reported.
+  A trial that passes on the full window but whose 2002-2022 interval does not lie above
+  zero is recorded as **pass-on-early-data-only** and leads to no paper step.
+- **Carried opens.** The mean excess and its interval are also reported without the sessions
+  whose Tiingo open equals the previous close (154 for SPY). A trial that passes but whose
+  interval without those sessions does not lie above zero is recorded as
+  **pass-on-suspect-opens** and leads to no paper step.
+- Otherwise a passing trial reads as the spec says: a candidate (DSR at least 0.9 and PBO
+  below 0.5) or a pass below the gate.
 
 ### Prior looks at the same data
 

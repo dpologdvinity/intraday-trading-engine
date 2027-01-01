@@ -172,6 +172,17 @@ def market(bars: Bars, first: date = FIRST) -> Market:
     )
 
 
+def stale_opens(m: Market) -> np.ndarray:
+    """Series sessions whose raw open equals the previous raw close (a possible carried price).
+
+    In 2016-2017, 18 of the 19 such SPY opens differ from the Alpaca SIP open by 10 cents to
+    $1.98, i.e. the vendor carried the previous close into the open. The repository treats a
+    carried price as no executable quote, so these sessions feed a disclosed sensitivity that
+    drops them (`scripts/index_timing.py`); the pre-registered series keeps them.
+    """
+    return m.open == m.prev_close
+
+
 # -- calendar and windows -------------------------------------------------------------------
 
 
@@ -398,7 +409,7 @@ def placebo(
 SPREAD_YEARS = tuple(range(2016, 2023))  # Alpaca history starts in 2016; development years only
 SPREAD_MONTHS = (2, 5, 8, 11)
 SPREAD_DAY = 15
-SPREAD_WINDOWS = {"open": ((9, 31), (9, 32)), "close": ((15, 59), (16, 0))}  # New York time
+SPREAD_STARTS = {"open": (9, 31), "close": (15, 59)}  # New York time of the market orders
 
 
 def spread_sessions(
