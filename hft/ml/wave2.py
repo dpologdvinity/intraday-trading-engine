@@ -253,7 +253,9 @@ def _variants(out: Path, method: str | None = None, *, controls: bool = False) -
     return names
 
 
-SLEEVE_METHODS = frozenset({"volmom", "xsec", "combo", "tranche"})
+# Methods scored on daily (or per-active-day) series: their ledger rows use per-day units.
+# `timing` is family K (hft.ml.index_timing: daily SPY timing rules with cash at zero).
+SLEEVE_METHODS = frozenset({"volmom", "xsec", "combo", "tranche", "timing"})
 
 
 def _num(value: float, fmt: str, unit: str) -> str:
