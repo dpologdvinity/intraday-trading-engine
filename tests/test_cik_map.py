@@ -35,6 +35,7 @@ SAME = [
     ("Dominion Resources Inc", "Dominion Energy Inc"),
     ("3M Co.", "3M Company"),
     ("Berkshire Hathaway Inc. Cl B", "Berkshire Hathaway Inc"),
+    ("TheCoca-ColaCo.", "Coca-Cola Company"),
 ]
 
 
@@ -226,7 +227,47 @@ def test_wikipedia_current_name_matches_a_later_filing():
     index = FilerIndex(names)
     assert cik_map.assign_cik(member, [1466258], index, Overrides()) == (
         1466258,
-        "ticker candidate, current name on a later filing",
+        "ticker candidate, name on another filing (rename)",
     )
-    snapshot = MemberYear("TT", 2017, ("Trane Technologies",), "snapshot")
-    assert cik_map.assign_cik(snapshot, [1466258], index, Overrides())[0] is None
+    ibm = MemberYear("IBM", 2017, ("IBM",), "wikipedia")
+    names[51143] = [("2017-02-28", "INTERNATIONAL BUSINESS MACHINES CORP", "")]
+    index = FilerIndex(names)
+    assert cik_map.assign_cik(ibm, [51143], index, Overrides()) == (
+        51143,
+        "ticker candidate with a 10-K in the window (current name)",
+    )
+    snapshot = MemberYear("IBM", 2017, ("IBM",), "snapshot")
+    assert cik_map.assign_cik(snapshot, [51143], index, Overrides())[0] is None
+
+
+def test_several_member_names_narrow_to_the_entity_behind_the_bars():
+    names = {
+        34088: [("2011-02-25", "EXXON MOBIL CORP", "EXXON CORP")],
+        1038357: [("2011-02-24", "PIONEER NATURAL RESOURCES CO", "")],
+    }
+    index = FilerIndex(names)
+    member = MemberYear(
+        "XOM", 2011, ("Exxon Mobil Corp.", "Pioneer Natural Resources Co."), "snapshot"
+    )
+    cik, why = cik_map.assign_cik(member, [2115436], index, Overrides())
+    assert cik is None and why.startswith("ambiguous")
+    assert cik_map.assign_cik(member, [2115436], index, Overrides(), "Exxon Mobil Corp") == (
+        34088,
+        "best name match",
+    )
+
+
+def test_name_score_ignores_legal_words_and_glued_the():
+    assert cik_map.name_score("Patterson Cos., Inc.", "PATTERSON COMPANIES, INC.") == 1.0
+    assert cik_map.name_score("Patterson Cos., Inc.", "PATTERSON UTI ENERGY INC") < 0.9
+    index = FilerIndex({21344: [("2011-02-28", "COCA COLA CO", "")]})
+    assert index.matches("TheCoca-ColaCo.", 2010, 2011) == {21344}
+
+
+def test_weak_name_matches_are_not_assigned():
+    index = FilerIndex({315853: [("2012-03-01", "RANGER GOLD CORP.", "")]})
+    member = MemberYear("RRC", 2012, ("Range Resources Corp.",), "snapshot")
+    winners, scores = cik_map.best_registrants(index, member.names, 2011, 2012)
+    assert winners == set() and 0 < scores[315853] < cik_map.MIN_SCORE
+    cik, why = cik_map.assign_cik(member, [], index, Overrides())
+    assert cik is None and why.startswith("weak name match")

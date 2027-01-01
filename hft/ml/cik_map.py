@@ -141,6 +141,11 @@ GENERIC = frozenset(
 MIN_SHARED = 4  # a shared distinctive token must have at least this many characters
 MIN_PREFIX = 4  # the shorter squashed form of a prefix match
 RATIO = 0.85  # difflib ratio of the squashed forms
+# A name-only registrant match needs at least this `name_score`: below it the winners were
+# wrong on the real data (Range Resources -> Ranger Gold 0.58, Phillips 66 -> Phillips-Van
+# Heusen 0.59, Welltower -> Well Power 0.89), typically when the true registrant had no
+# 10-K in the window (XBRL phase-in, a company listed that year).
+MIN_SCORE = 0.9
 
 
 def distinctive(name: str) -> list[str]:
@@ -148,8 +153,15 @@ def distinctive(name: str) -> list[str]:
     return [t for t in _tokens(name) if t not in GENERIC]
 
 
+def _unglue(squashed: str) -> str:
+    """A squashed form without a leading "the" glued to the name ("TheCoca-ColaCo.")."""
+    return squashed[3:] if squashed.startswith("the") and len(squashed) > 6 else squashed
+
+
 def _close(a: str, b: str) -> bool:
-    """Squashed forms equal, one a prefix of the other, or a difflib ratio >= RATIO."""
+    """Squashed forms equal, one a prefix of the other, or a difflib ratio >= RATIO (a
+    leading glued "the" is ignored)."""
+    a, b = _unglue(a), _unglue(b)
     if not a or not b:
         return False
     if a == b:
@@ -175,11 +187,20 @@ def same_entity(a: str, b: str) -> bool:
     return _close("".join(_tokens(a)), "".join(_tokens(b)))
 
 
+LEGAL = frozenset({"companies", "incorporated", "limited", "public"})  # beyond _STOP
+
+
+def _score_form(name: str) -> str:
+    """Squashed tokens without legal-form words (and a leading glued "the")."""
+    return _unglue("".join(t for t in _tokens(name) if t not in LEGAL))
+
+
 def name_score(a: str, b: str) -> float:
     """Similarity in [0, 1] of two names' squashed token forms (legal-form words removed,
     industry words kept): ranks the `same_entity` matches, so "Apple Inc." prefers Apple
-    Inc. (1.0) over Apple Hospitality REIT (0.4)."""
-    sa, sb = "".join(_tokens(a)), "".join(_tokens(b))
+    Inc. (1.0) over Apple Hospitality REIT (0.4), and "Patterson Cos." prefers Patterson
+    Companies over Patterson-UTI Energy."""
+    sa, sb = _score_form(a), _score_form(b)
     if not sa or not sb:
         return 0.0
     return difflib.SequenceMatcher(None, sa, sb).ratio()
@@ -189,7 +210,8 @@ def best_registrants(
     index: FilerIndex, names: Iterable[str], first_year: int, last_year: int
 ) -> tuple[set[int], dict[int, float]]:
     """`(winners, scores)`: the CIKs with the top score over `names` in the filing window
-    (ties kept) and every matching CIK's score."""
+    (ties kept; none when the top score is below `MIN_SCORE`) and every loosely matching
+    (`same_entity`) CIK's score."""
     scores: dict[int, float] = {}
     for name in names:
         for cik, score in index.scored(name, first_year, last_year).items():
@@ -197,6 +219,8 @@ def best_registrants(
     if not scores:
         return set(), scores
     top = max(scores.values())
+    if top < MIN_SCORE:
+        return set(), scores
     return {c for c, s in scores.items() if s >= top - 1e-9}, scores
 
 
@@ -357,6 +381,7 @@ class FilerIndex:
         full = "".join(_tokens(name))
         if full:
             keys.add(f"f:{full[:MIN_PREFIX]}")
+            keys.add(f"f:{_unglue(full)[:MIN_PREFIX]}")
         return keys
 
     def candidates(self, name: str) -> set[int]:
@@ -488,30 +513,43 @@ def assign_cik(
     ticker_ciks: Sequence[int],
     index: FilerIndex,
     overrides: Overrides,
+    tiingo_name: str | None = None,
 ) -> tuple[int | None, str]:
     """`(cik, reason)` of the member year's registrant, or `(None, reason)` when unmatched.
 
     Order: override; a ticker candidate with a matching 10-K name filed in year-1..year;
-    for Wikipedia years (their names are CURRENT names) a ticker candidate that filed a
-    10-K in the window and carries the name on any filing (a later rename); the unique
+    a ticker candidate that filed a 10-K in the window and carries the name on another
+    filing (a rename: CVS Caremark / CVS Health in 2014); for Wikipedia years (CURRENT
+    names) a ticker candidate with a 10-K in the window (family H's mapping); the unique
     best-scoring name match (`best_registrants`); among tied winners the one with a 10-K
-    filed inside the year; otherwise unmatched."""
+    filed inside the year; otherwise unmatched.
+
+    A member year with several names (the snapshots list acquired companies under the
+    acquirer's current ticker: Exxon, Pioneer and Denbury under XOM) keeps only the names
+    that match `tiingo_name`, the entity behind the ticker's bars, when any does."""
     key = (member.ticker, member.year)
     if key in overrides.cik:
         cik, reason = overrides.cik[key]
         return cik, f"override: {reason}"
+    names = list(member.names)
+    if len(names) > 1 and tiingo_name:
+        matching = [n for n in names if same_entity(n, tiingo_name)]
+        names = matching or names
     window = (member.year - 1, member.year)
-    winners, scores = best_registrants(index, member.names, *window)
+    winners, scores = best_registrants(index, names, *window)
+    in_window = set(range(window[0], window[1] + 1))
     for cik in ticker_ciks:
         if cik in scores:
             return int(cik), "ticker candidate, name matches"
+    for cik in ticker_ciks:
+        if index.filed_years(cik) & in_window and any(index.names_match(cik, n) for n in names):
+            return int(cik), "ticker candidate, name on another filing (rename)"
     if member.source == "wikipedia":
+        # Wikipedia names are current names (Cencora, Revvity, "IBM"); the SIP bars are the
+        # current ticker's history, so the current registrant stands, as in family H.
         for cik in ticker_ciks:
-            filed = index.filed_years(cik)
-            if filed & set(range(window[0], window[1] + 1)) and any(
-                index.names_match(cik, n) for n in member.names
-            ):
-                return int(cik), "ticker candidate, current name on a later filing"
+            if index.filed_years(cik) & in_window:
+                return int(cik), "ticker candidate with a 10-K in the window (current name)"
     if len(winners) == 1:
         return int(next(iter(winners))), "best name match"
     if len(winners) > 1:
@@ -519,6 +557,8 @@ def assign_cik(
         if len(inside) == 1:
             return int(next(iter(inside))), "best name match filing inside the year"
         return None, f"ambiguous: {sorted(winners)[:6]}"
+    if scores:
+        return None, f"weak name match (best {max(scores.values()):.2f} < {MIN_SCORE})"
     return None, "no registrant with a matching 10-K name"
 
 
@@ -533,7 +573,9 @@ def decide(
     out = []
     for m in members:
         ok, why = check_identity(m, tiingo_names.get(m.ticker), index, overrides)
-        cik, cik_why = assign_cik(m, ticker_ciks.get(m.ticker, ()), index, overrides)
+        cik, cik_why = assign_cik(
+            m, ticker_ciks.get(m.ticker, ()), index, overrides, tiingo_names.get(m.ticker)
+        )
         out.append(Verdict(m.ticker, m.year, ok, why, cik, cik_why))
     return out
 

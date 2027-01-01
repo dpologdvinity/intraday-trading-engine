@@ -295,8 +295,7 @@ def build(args: argparse.Namespace) -> int:
 def _members(args: argparse.Namespace) -> list[MemberYear]:
     """Member years 2010-2015 (snapshots) and 2016-2022 (Wikipedia) with their names."""
     snapshots, weights = _snapshot_rows(args.holdings)
-    snaps = snapshot_membership(snapshots, SNAPSHOT_YEARS_J, ANCHOR_YEARS)
-    members = snapshot_members(snapshots, weights, snaps.years, SNAPSHOT_YEARS_J)
+    members = snapshot_members(snapshots, weights, SNAPSHOT_YEARS_J, ANCHOR_YEARS)
     intervals = load_membership(args.sip / "membership.json")
     pages = sorted(args.sip.glob("wikipedia-sp500-history-*.html"))
     current_pages = sorted(p for p in args.sip.glob("wikipedia-sp500-*.html") if p not in pages)
@@ -424,7 +423,9 @@ def identity_cmd(args: argparse.Namespace) -> int:
                 Counter(r["identity_reason"].split(":")[0] for r in rows if r["identity_checked"])
             ),
             "unmatched_with_bars": len(unmatched),
-            "cik_by_reason": dict(Counter(r["cik_reason"].split(":")[0] for r in rows)),
+            "cik_by_reason": dict(
+                Counter(r["cik_reason"].split(":")[0].split(" (best")[0] for r in rows)
+            ),
             "ciks_used": len(used),
         },
     }
