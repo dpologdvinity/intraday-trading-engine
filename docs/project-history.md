@@ -681,3 +681,21 @@ on 2026-12-30.
 - Decision: per the pre-registered rule, momentum is retired from the live paper run at the 2027-01-05
   restructure (accruals and the fallback sleeve only); the account-2 momentum bot continues as forward
   evidence only. Nothing frozen; holdout and test unopened. Results: docs/extended-history-results.md.
+## 2026-12-31: survey of what makes money for a small-capital algorithmic trader
+
+- Idea: the owner asked for research into quants, day trading, algorithmic and high-frequency
+  trading and for "something that makes money", open to a new project in any market.
+- Method: eight web-research agents gathered peer-reviewed and regulatory evidence (retail
+  day-trading outcomes, HFT economics, the 2026 replacement of the pattern day trader rule,
+  fourteen reachable strategy classes, small-quant earnings); the controller assembled the memo
+  from their reports after the coordinating agent failed (docs/research/2026-12-31-small-capital-trading-survey.md).
+- Result: persistent retail day-trading winners are about one percent; HFT profit comes from
+  latency and queue position behind about $8,000-$24,000 a month of connectivity; FINRA replaced
+  the pattern day trader rule on 2026-06-04 (no $25,000 minimum), which removes the legal barrier
+  to rapid small-account trading but none of the economics; the only reachable class with a
+  documented losing counterparty is prediction-market making; crypto carry yields 3-5% in 2026;
+  a 100% monthly target needs about 170% monthly volatility at a Sharpe of 2.
+- Decision: keep the gates; add the cash-yield holding (certain), run families J and K, study
+  Kalshi market making as a candidate new project, continue survivorship-free factor research and
+  the committed ML program (docs/specs/2026-12-31-ml-program-2027.md); no target of doubling
+  monthly or 10x in a year is adopted.
