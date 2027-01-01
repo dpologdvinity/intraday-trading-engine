@@ -16,8 +16,14 @@ Artifacts are in `artifacts/index-timing/` and data in `data/tiingo/` and `data/
 committed). Every price series is cut at 2022-12-30 inside the parquet reader, so the holdout
 (2023-2024) and the test years were not read.
 
-**Status:** data checks and method recorded before any return in this family was computed.
-Results follow below once the single run is done.
+**Verdict: all five trials fail the ledger rule.** No rule beats buy-and-hold SPY after costs;
+the best, overnight plus windows, trails it by 0.11 bp a day with an interval from -2.14 to
++1.93 bp. The calendar effects are real in the returns (each window beats 93% to 99.9% of
+random windows of the same shape), but they are too small to pay for the days spent in cash
+or the daily round trips. Per the spec, the timing lever is closed.
+
+The data checks and the method below were committed before any return in this family was
+computed (commits `4f998f2` and `a5878e7`); the single run followed on `a5878e7`.
 
 ## Data checks (recorded before the run)
 
@@ -173,4 +179,151 @@ not unseen for it.
 
 ## Results
 
-Pending the single run.
+One run on 2026-12-31 at 21:18 ET; the output is `artifacts/index-timing/summary.json`.
+7,535 sessions, 1993-02-01 to 2022-12-30. The DSR uses 426 trials (`ledger_trials()` 421 plus
+these 5); the controller's recording recomputes it at the ledger count of that moment.
+
+### Trials (SPY)
+
+Excess is the rule's net return minus buy-and-hold's, in bp per session over every session.
+IR is the annualised Sharpe of that daily excess (the ledger's Sharpe and the DSR input).
+
+| Trial | Excess bp/day | 98.75% interval | 3x excess | IR | Sharpe | Sharpe minus buy-and-hold (interval) | DSR | Verdict |
+| --- | ---: | --- | ---: | ---: | ---: | --- | ---: | --- |
+| overnight-only | -1.49 | -3.91 to +0.94 | -3.76 | -0.24 | 0.67 | +0.09 (-0.31 to +0.50) | 0.00 | fail |
+| turn-of-month | -2.05 | -4.67 to +0.62 | -2.15 | -0.32 | 0.58 | +0.01 (-0.43 to +0.43) | 0.00 | fail |
+| pre-fomc-a | -3.49 | -6.28 to -0.51 | -3.55 | -0.47 | 0.63 | +0.06 (-0.51 to +0.60) | 0.00 | fail |
+| pre-fomc-b | -3.90 | -6.77 to -0.93 | -3.97 | -0.53 | 0.29 | -0.29 (-0.90 to +0.24) | 0.00 | fail |
+| overnight-plus-windows | -0.11 | -2.14 to +1.93 | -1.69 | -0.02 | 0.77 | +0.19 (-0.12 to +0.50) | 0.00 | fail |
+
+Buy-and-hold SPY: +4.32 bp per session, Sharpe 0.58, $1 grew to $15.17.
+
+- No trial's interval lies above zero and every 3x excess is negative, so all five fail.
+  Nothing is a candidate and nothing passes below the gate; neither pre-run tightening had a
+  pass to demote.
+- PBO is 0.002. It is not evidence of skill: the trials rank by how much of the day they hold
+  SPY, and that ranking is stable in every split.
+- Every Sharpe-difference interval includes zero, so the spec's "risk improvement" reading
+  does not hold either, and no leveraged-ETF study is motivated.
+- The DSR on each rule's own Sharpe, reported for information only, is 0.74 for
+  overnight-only, 0.57 for turn-of-month, 0.67 and 0.07 for the two pre-FOMC windows and 0.88
+  for overnight plus windows. None reaches 0.9.
+
+Where the returns come from, at 1x costs:
+
+| Trial | Gross bp/day | Costs bp/day | Net bp/day | Days long (night / day) | Round trips | Net per round trip | Positive share | $1 became |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| overnight-only | 3.97 | 1.13 | 2.83 | 100% / 0% | 7,535 | +2.8 bp | 0.55 | $7.11 |
+| turn-of-month | 2.33 | 0.05 | 2.28 | 29% / 29% | 360 | +47.0 bp | 0.62 | $4.80 |
+| pre-fomc-a | 0.87 | 0.03 | 0.84 | 3% / 3% | 231 | +27.2 bp | 0.56 | $1.85 |
+| pre-fomc-b | 0.45 | 0.03 | 0.42 | 3% / 3% | 231 | +13.7 bp | 0.56 | $1.34 |
+| overnight-plus-windows | 5.00 | 0.79 | 4.21 | 100% / 31% | 5,238 | +6.0 bp | 0.55 | $17.91 |
+
+- The night carries almost all of SPY's return: 3.97 of 4.32 bp a session before costs. The
+  intraday-only control earns 0.35 bp before costs and -0.79 bp after.
+- Overnight plus windows earns more than buy-and-hold before costs (+0.68 bp a session) and
+  loses 0.11 bp after them.
+- It also compounded further ($17.91 against $15.17) because it carried less volatility. That
+  comparison is outside the pre-registered rule, and at 3x costs its excess falls to -1.69 bp
+  a session.
+
+### Placebo windows
+
+Mean excess of the real rule against 1,000 random placements of the same windows.
+
+| Rule | Real, bp/day | Placebo mean | Placebo 5th to 95th percentile | Real rule's percentile |
+| --- | ---: | ---: | --- | ---: |
+| turn-of-month | -2.05 | -3.15 | -4.09 to -2.18 | 96.9 |
+| pre-fomc-a | -3.49 | -4.23 | -4.62 to -3.86 | 99.9 |
+| pre-fomc-b | -3.90 | -4.23 | -4.65 to -3.87 | 92.9 |
+
+- The announcement-day window beats all but one random draw. Its 0.74 bp a session over the
+  placebo mean is about 24 bp per announcement day, the size of the published pre-FOMC drift.
+- The turn-of-month window beats 96.9% of the draws, about 3.9 bp per window session.
+- These are effects in the returns, not in the strategies: each rule still trails
+  buy-and-hold, because it sits in cash on the other 71% to 97% of sessions.
+
+### Reading rules and sensitivities
+
+| Trial | 2002-2022 excess (interval) | Without the 154 carried opens (interval) |
+| --- | --- | --- |
+| overnight-only | -2.00 (-4.85 to +0.86) | -1.35 (-3.86 to +1.18) |
+| turn-of-month | -1.74 (-4.88 to +1.44) | -1.94 (-4.76 to +0.82) |
+| pre-fomc-a | -2.82 (-6.33 to +0.83) | -3.40 (-6.33 to -0.34) |
+| pre-fomc-b | -3.71 (-7.14 to -0.07) | -3.83 (-6.75 to -0.78) |
+| overnight-plus-windows | -0.43 (-2.92 to +2.01) | +0.07 (-2.12 to +2.24) |
+
+Both views agree with the full window: no interval lies above zero.
+
+### Controls (not trials)
+
+| Control | Sessions | Excess bp/day | 98.75% interval | 3x excess | Sharpe | Buy-and-hold Sharpe |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| intraday-only (SPY) | 7,535 | -5.11 | -6.79 to -3.31 | -7.38 | -0.13 | 0.58 |
+| qqq-overnight-only | 5,993 | -0.06 | -4.07 to +4.17 | -3.61 | 0.76 | 0.41 |
+| qqq-turn-of-month | 5,993 | -2.49 | -6.70 to +1.69 | -2.66 | 0.34 | 0.41 |
+| qqq-pre-fomc-a | 5,993 | -3.39 | -8.05 to +1.52 | -3.51 | 0.57 | 0.41 |
+| qqq-pre-fomc-b | 5,993 | -4.05 | -8.96 to +1.03 | -4.16 | 0.25 | 0.41 |
+| qqq-overnight-plus-windows | 5,993 | +0.69 | -2.67 to +3.99 | -1.77 | 0.66 | 0.41 |
+| qqq-intraday-only | 5,993 | -8.00 | -10.90 to -4.99 | -11.55 | -0.37 | 0.41 |
+
+QQQ (1999-03-11 to 2022-12-30, buy-and-hold +4.54 bp a session) tells the same story. Its
+night earns more than its whole day before costs (6.25 against 4.54 bp), but its lower share
+price makes the half-cent floor bind, and the daily round trips cost 1.78 bp a session.
+
+### Per calendar year
+
+Excess over buy-and-hold in bp per session; buy-and-hold's own mean for reference.
+
+| Year | Buy-and-hold | overnight-only | turn-of-month | pre-fomc-a | pre-fomc-b | overnight-plus-windows |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1993 | +3.72 | -0.39 | -1.89 | -3.72 | -3.72 | +0.64 |
+| 1994 | +0.38 | +0.87 | -1.29 | -0.72 | +0.11 | -0.07 |
+| 1995 | +12.94 | -11.94 | -6.68 | -11.25 | -13.29 | -4.66 |
+| 1996 | +8.35 | -2.62 | -6.16 | -7.48 | -8.63 | -1.81 |
+| 1997 | +12.22 | -1.70 | -3.02 | -12.79 | -9.21 | +2.66 |
+| 1998 | +10.99 | -1.89 | -13.27 | -9.40 | -9.13 | -6.58 |
+| 1999 | +8.01 | +6.03 | -2.43 | -6.16 | -5.73 | +6.67 |
+| 2000 | -2.93 | +11.54 | +5.81 | +3.13 | +5.33 | +11.96 |
+| 2001 | -4.07 | -2.56 | +4.30 | +3.26 | +5.32 | -3.16 |
+| 2002 | -8.27 | +3.43 | +2.71 | +8.68 | +3.93 | -0.11 |
+| 2003 | +10.39 | -8.58 | -3.07 | -8.74 | -8.62 | -2.25 |
+| 2004 | +4.28 | -2.74 | -0.65 | -3.52 | -4.53 | +0.48 |
+| 2005 | +2.08 | +2.84 | +0.83 | -2.25 | -1.95 | +3.79 |
+| 2006 | +6.06 | -3.17 | -2.67 | -5.68 | -5.79 | -0.26 |
+| 2007 | +2.50 | +2.30 | -1.63 | -0.58 | -1.10 | +3.37 |
+| 2008 | -14.77 | +8.87 | +12.33 | +19.35 | +16.12 | +10.85 |
+| 2009 | +10.69 | -8.49 | -11.28 | -7.05 | -9.53 | -7.84 |
+| 2010 | +6.20 | -4.06 | -0.29 | -5.65 | -6.83 | -1.92 |
+| 2011 | +1.79 | -0.48 | +1.99 | -1.15 | -5.47 | +0.31 |
+| 2012 | +6.26 | -4.82 | -1.89 | -4.27 | -6.22 | -0.50 |
+| 2013 | +11.36 | -6.97 | -7.72 | -11.20 | -10.65 | -3.89 |
+| 2014 | +5.26 | -2.06 | -4.73 | -4.70 | -4.22 | -1.08 |
+| 2015 | +0.97 | -0.01 | -1.04 | +0.10 | -0.13 | -0.17 |
+| 2016 | +4.84 | -6.44 | -3.94 | -5.21 | -4.41 | -4.50 |
+| 2017 | +7.92 | -3.33 | -5.17 | -7.62 | -7.63 | -2.12 |
+| 2018 | -1.28 | +5.88 | +0.65 | -0.06 | +2.00 | +3.56 |
+| 2019 | +11.10 | -6.44 | -8.68 | -11.01 | -10.79 | -6.45 |
+| 2020 | +8.89 | -3.30 | -3.23 | -6.98 | -7.62 | +0.64 |
+| 2021 | +10.37 | -4.83 | -10.72 | -10.23 | -10.92 | -6.74 |
+| 2022 | -6.82 | +0.49 | +11.60 | +8.44 | +6.44 | +5.91 |
+
+The rules win in falling years (2000-2002, 2008, 2018, 2022) and lose in rising ones, which is
+what cash exposure does. Overnight plus windows beats buy-and-hold in 12 of 30 years.
+
+## Decision
+
+Fail, as the spec defines it: no trial passes the ledger rule, so the timing lever is closed
+and no paper or leveraged-ETF study follows. The controller records the five trial rows (no
+controls) once, with `summarize --expected 5 --record`, at the ledger count of that moment.
+
+## Limitations
+
+- The daily bar's open and close stand in for 09:31 and 15:59 market orders; neither is the
+  price such an order gets.
+- The 1993-2000 costs are likely understated (fractional quotes), which favours the daily
+  round-trip rules; they fail anyway.
+- 154 SPY opens are carried prices or ties; the sensitivity without them agrees.
+- The realized calendar places a few month-end windows with hindsight after unscheduled
+  closures.
+- The 2016-2024 overnight returns had been looked at before (see above).

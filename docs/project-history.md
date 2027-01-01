@@ -699,3 +699,27 @@ on 2026-12-30.
   Kalshi market making as a candidate new project, continue survivorship-free factor research and
   the committed ML program (docs/specs/2026-12-31-ml-program-2027.md); no target of doubling
   monthly or 10x in a year is adopted.
+
+## 2026-12-31: index timing (family K): overnight, turn-of-month and pre-FOMC on SPY
+
+- Idea: index-level calendar effects from the literature (overnight premium, turn-of-month,
+  pre-FOMC drift) are long-only, trade one liquid ETF and have about 30 years of daily data
+  with no survivorship problem. Pre-registered before any return in the family
+  (docs/specs/2026-12-31-index-timing-preregistration.md, amended before the run).
+- Method: five rules on SPY, 1993-02-01 to 2022-12-30 (Tiingo bars, 7,535 sessions), against
+  buy-and-hold SPY after 0.5 bp or half a cent per order; 231 scheduled FOMC announcement days
+  from the Fed's calendars; ledger rule, DSR at 426 trials, CSCV PBO; placebo windows, QQQ and
+  intraday-only controls. Pre-run tightenings: a pass must also hold over 2002-2022 (pre-2001
+  fractional quotes) and without the 154 carried opens (Tiingo open equal to the previous
+  close; 18 of 19 checked 2016-2017 cases are vendor fills). Measured SPY half-spread
+  2016-2022: 0.18 bp at 09:31 and 0.15 bp at 15:59 (SIP quotes).
+- Result: all five fail. Excess per session: overnight-only -1.49 bp (interval -3.91 to
+  +0.94), turn-of-month -2.05, pre-FOMC announcement day -3.49, pre-FOMC day before -3.90,
+  overnight plus windows -0.11 (-2.14 to +1.93); every 3x excess negative, DSR 0.00, PBO 0.002.
+  The effects are real in the returns (the windows beat 96.9%, 99.9% and 92.9% of placebo
+  placements; the night carries 3.97 of SPY's 4.32 bp a session), but too small to pay for
+  the cash days or the daily round trips. Overnight plus windows has a higher Sharpe (0.77
+  against 0.58) whose difference interval includes zero.
+- Decision: the timing lever is closed; no paper or leveraged-ETF study. The controller records
+  the five ledger rows once. Results: docs/index-timing-results.md.
+
