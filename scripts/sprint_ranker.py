@@ -545,7 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
     gbm = sub.add_parser("train-gbm")
     gbm.set_defaults(handler=train_gbm)
     gbm.add_argument("--out", type=Path, default=out)
-    gbm.add_argument("--threads", type=int, default=8)
+    gbm.add_argument("--threads", type=int, default=1)  # threads > 1 ran 50x slower here
 
     mlp = sub.add_parser("train-mlp")
     mlp.set_defaults(handler=train_mlp)

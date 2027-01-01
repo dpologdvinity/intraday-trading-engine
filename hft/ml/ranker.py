@@ -250,7 +250,7 @@ def walk_forward_splits(
     return out
 
 
-def fit_gbm(x: np.ndarray, y: np.ndarray, seed: int, *, threads: int = 8):
+def fit_gbm(x: np.ndarray, y: np.ndarray, seed: int, *, threads: int = 1):
     """LightGBM booster (native API, L2 regression) with the spec's fixed parameters."""
     import lightgbm as lgb
 
@@ -406,7 +406,7 @@ def gbm_walk_forward(
     target: np.ndarray,
     *,
     seeds: Sequence[int] = SEEDS,
-    threads: int = 8,
+    threads: int = 1,
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
     """(N,) seed-averaged LightGBM predictions on each split's test rows (NaN elsewhere)
     and the per-year gain importances (summed over seeds, (2F,) per year)."""
