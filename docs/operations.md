@@ -480,7 +480,8 @@ or has less than the $5,000 budget in free cash.
 
 1. **Remove the old cron lines first.** In `crontab -e`, delete the watchdog, `@reboot` and record
    lines of `portfolio-broad` and `portfolio-accruals`. Otherwise a watchdog restarts a stopped run
-   within ten minutes (its hours run to 16:59 ET).
+   at its next tick (every ten minutes from 07:00 to 16:50 ET, so also the next morning) and the
+   `@reboot` line does so after a reboot.
 2. **Stop the old runs.** Stopping cancels open orders and keeps positions.
 
    ```bash
@@ -488,9 +489,10 @@ or has less than the $5,000 budget in free cash.
    pgrep -af "[h]ft trade"        # only the account-2 momentum run may remain
    ```
 
-3. **Close the real run's positions by hand** and confirm the account is flat. Account 1 holds only
-   the `portfolio-broad` positions (the accruals shadow run holds none). The keys come from `.env`;
-   never print them.
+3. **Close the real run's positions by hand** and confirm the account is flat. Account 1 should hold
+   only the `portfolio-broad` positions (the accruals shadow run holds none). The keys come from
+   `.env`; never print them. First list what the account holds, and go on only if that is the old
+   run's positions:
 
    ```bash
    set -a; . ./.env; set +a
@@ -499,7 +501,17 @@ or has less than the $5,000 budget in free cash.
 
    client = AlpacaClient("broker-paper")
    print([(p["symbol"], p["qty"]) for p in client.request("GET", "/v2/positions")])
-   client.request("DELETE", "/v2/positions?cancel_orders=true")   # market orders, one per position
+   PY
+   ```
+
+   Then close them (market orders, one per position; open orders are cancelled first) and check:
+
+   ```bash
+   .venv/bin/python - <<'PY'
+   from hft.broker import AlpacaClient
+
+   client = AlpacaClient("broker-paper")
+   client.request("DELETE", "/v2/positions?cancel_orders=true")
    PY
    .venv/bin/python - <<'PY'
    from hft.broker import AlpacaClient
