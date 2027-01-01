@@ -13,6 +13,7 @@
     "github@claude-plugins-official": true,
     "alpaca-trading@alpaca-plugins": true,
     "alpaca-broker@alpaca-plugins": true,
-    "trading-skills-backtesting@claude-trading-skills": true
+    "trading-skills-backtesting@claude-trading-skills": true,
+    "trading-ideas@claude-equity-research-marketplace": true
   }
 }
