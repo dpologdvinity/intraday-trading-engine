@@ -334,3 +334,29 @@ def test_entries_record_their_requested_window_and_older_entries_are_backfilled(
     assert manifest["symbols"]["AAPL"]["requested_end"] is None
     saved = json.loads((tmp_path / "manifest.json").read_text())
     assert saved["symbols"]["AAPL"]["requested_start"] == tiingo.DEFAULT_START
+
+
+def test_fetch_metadata_caches_names_and_failures(tmp_path):
+    meta = json.dumps(
+        {
+            "ticker": "brk-b",
+            "name": "Berkshire Hathaway Inc",
+            "exchangeCode": "NYSE",
+            "startDate": "1996-05-09",
+            "endDate": "2026-12-31",
+            "description": "long text",
+        }
+    ).encode()
+    client, transport, _ = _client([meta, _http_error(404, b"Not found")])
+    supported = {"BRK-B": {"ticker": "BRK-B"}, "OLD": {"ticker": "OLD"}}
+    path = tmp_path / "meta.json"
+    cache = tiingo.fetch_metadata(client, ["BRK.B", "OLD", "ZZZZ"], path, supported=supported)
+    assert cache["symbols"]["BRK.B"]["name"] == "Berkshire Hathaway Inc"
+    assert "description" not in cache["symbols"]["BRK.B"]
+    assert transport.calls[0][0].endswith("/tiingo/daily/BRK-B")
+    assert cache["failed"]["OLD"]["status"] == 404
+    assert cache["failed"]["ZZZZ"]["reason"] == "not in supported_tickers"
+    assert TOKEN not in path.read_text()
+    again, transport2, _ = _client([])
+    tiingo.fetch_metadata(again, ["BRK.B"], path, supported=supported)
+    assert transport2.calls == []  # cached: no request

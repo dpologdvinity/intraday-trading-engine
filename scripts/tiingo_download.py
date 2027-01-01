@@ -11,6 +11,7 @@ Data acquisition only (no returns, statistics or signals). The API token is read
         --extra-from-dir data/kaggle-history/spy-holdings --root data/tiingo
     .venv/bin/python scripts/tiingo_download.py coverage --root data/tiingo \
         --compare-kaggle data/kaggle-history/prices/extracted
+    .venv/bin/python scripts/tiingo_download.py meta --root data/tiingo
 
 Commands:
 
@@ -21,6 +22,8 @@ Commands:
   directory is reported and skipped). Idempotent; `--refresh` re-downloads.
 * `coverage`: per-symbol first/last date and rows, Tiingo versus the Kaggle archive;
   writes `<root>/coverage.json` (counts and dates only).
+* `meta`: ticker metadata (name, exchange, start/end date) for every downloaded symbol
+  into `<root>/meta.json` (family J identity checks; no prices).
 """
 
 import argparse
@@ -107,6 +110,24 @@ def cmd_coverage(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_meta(args: argparse.Namespace) -> int:
+    """Fetch ticker metadata for every downloaded symbol (the manifest's symbols)."""
+    root = Path(args.root)
+    client = _client(args.rate)
+    supported = tiingo.supported_index(tiingo.supported_tickers(client, root))
+    symbols = sorted(tiingo.load_manifest(root)["symbols"])
+    cache = tiingo.fetch_metadata(
+        client,
+        symbols,
+        root / "meta.json",
+        supported=supported,
+        refresh=args.refresh,
+        log=lambda message: print(message, flush=True),
+    )
+    print(json.dumps({"symbols": len(cache["symbols"]), "failed": len(cache["failed"])}))
+    return 0 if not cache["failed"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -132,6 +153,12 @@ def main(argv: list[str] | None = None) -> int:
     cover.add_argument("--root", default="data/tiingo")
     cover.add_argument("--compare-kaggle")
     cover.set_defaults(func=cmd_coverage)
+
+    meta = sub.add_parser("meta", help="ticker metadata (company names) into <root>/meta.json")
+    meta.add_argument("--root", default="data/tiingo")
+    meta.add_argument("--rate", type=float, default=2.0, help="requests per second")
+    meta.add_argument("--refresh", action="store_true")
+    meta.set_defaults(func=cmd_meta)
 
     args = parser.parse_args(argv)
     return args.func(args)
