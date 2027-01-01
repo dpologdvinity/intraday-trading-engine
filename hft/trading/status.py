@@ -27,6 +27,31 @@ JOURNAL_NAME = re.compile(
 # The runners' own plain JSON-lines logs in a run folder: skipped without a warning.
 RUN_LOGS = frozenset({"allocator.jsonl", "errors.jsonl"})
 LOG = logging.getLogger(__name__)
+# A book's role, from its journal's `start` row metadata (module docstring).
+CASH_YIELD = "cash_yield"
+RISK = "risk"
+
+
+def start_role(row) -> str:
+    """The role a journal's `start` row records: `CASH_YIELD`, else `RISK`."""
+    metadata = row.get("metadata") if isinstance(row, dict) else None
+    role = metadata.get("role") if isinstance(metadata, dict) else None
+    return CASH_YIELD if role == CASH_YIELD else RISK
+
+
+def journal_role(path: Path) -> str:
+    """The role of the book a journal belongs to, read from its first (`start`) row only.
+
+    An unreadable file or a first row that is not a `start` row reads as `RISK`.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            first = json.loads(handle.readline())
+    except (OSError, ValueError):
+        return RISK
+    if not isinstance(first, dict) or first.get("event") != "start":
+        return RISK
+    return start_role(first)
 
 
 def journal_symbol(path: Path) -> str:

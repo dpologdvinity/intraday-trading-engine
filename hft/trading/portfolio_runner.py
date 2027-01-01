@@ -63,6 +63,26 @@ and the decision already keeps the held one. Only top-ups may buy into a long bo
 resizes exactly; live leaves a 25% band each way (issue #32). A held name with no known trade price is
 never marked or trimmed at its entry price: the session's mark waits and is retried.
 
+Cash yield (`cash_symbol`, fallback sleeve only; spec
+`docs/specs/2026-12-31-cash-yield-holding-design.md`): while the sleeve's saved decision is cash
+(a month start with the trend filter off), its capital is held in that symbol, a Treasury bill
+ETF, instead of cash (`_held_targets`). The sleeve then holds either the basket or the ETF,
+never both: the ETF is bought for the sleeve's capital (capped by the book's cash, priced and
+sent like an entry: a fresh trade, a day limit 1% above it) only once every other book of the
+sleeve is flat with no order pending (`_swap_pending`), and when a new decision picks the
+basket, `_exits` sells the ETF with a day market order on the next tick while the basket's
+buys wait until that sale has filled, all in the same trade window. Unlike a decision's
+entries, the ETF buy is a state, not a one-off: it is attempted once per session whenever the
+sleeve is out of the market and flat, so a buy cancelled at the end of the window is sent
+again in the next session. The 2% halt and the sleeve's multi-day halt block it like any
+entry. In a resizing session the holding is trimmed back to the capital whenever it is worth
+more (no 25% band above: it never stays above the sleeve's budget) and topped up below 75% of
+it, like any holding. It is marked, guarded, journaled (its journal's `start` row carries
+`role` "cash_yield") and shadow-tracked like any holding, except that the account guard marks it
+at its latest trade of any age: the ETF can go half an hour without an IEX trade, and a fresh
+trade is required only for its orders. Dividends reach its book through the broker's
+reconcile. Without `cash_symbol` nothing here changes.
+
 Timing versus the backtester: live decides on the month's first session with closes
 through the prior session and fills that morning; the backtester decides after that
 session's close and fills at the next open, one session later. Momentum picks are
@@ -176,7 +196,7 @@ from .overnight import (
     OvernightRunner,
     last_trade_prices,
 )
-from .status import journal_paths
+from .status import CASH_YIELD, journal_paths
 
 ROOT = Path(__file__).resolve().parents[2]
 LOG = logging.getLogger(__name__)
@@ -189,6 +209,9 @@ LOOKBACK_EXTRA = 3  # rows beyond `hold` searched for a missed decision (months 
 RETRY_NS = 10 * MINUTE  # after a failed refresh or bars rebuild
 PRICE_RETRY_NS = 10 * NS  # after a failed quote fetch (the data rate limit)
 WEIGHT_TOLERANCE = 1e-9
+# Half-spread estimate of a cash symbol for shadow costs: 0 leaves the half-cent floor of
+# `hft.ml.fills.half_spread_bps`, the real one-cent spread of a ~$100 Treasury bill ETF.
+CASH_HALF_SPREAD_BPS = 0.0
 
 
 class ShadowOrderError(BrokerIntegrityError):
@@ -530,6 +553,14 @@ class PortfolioRunner(OvernightRunner):
             if s in self.universe_spreads or default is not None
         }
         self.sleeve_configs = {s.name: s for s in portfolio.sleeves}
+        # Sleeve -> the symbol that holds its capital while it is out of the market.
+        self.cash_symbols = {
+            s.name: s.cash_symbol for s in portfolio.sleeves if s.traded and s.cash_symbol
+        }
+        for symbol in self.cash_symbols.values():
+            self.half_spreads[symbol] = CASH_HALF_SPREAD_BPS
+        # Every symbol the run needs a latest trade for: the portfolio's and the cash holdings.
+        self.quote_symbols = tuple(dict.fromkeys((*portfolio.symbols, *self.cash_symbols.values())))
         # Weekly companyfacts refresh for traded accruals sleeves (`_fundamentals_step`);
         # `fundamentals(root, symbols, ciks, *, since)` returns a `RefreshReport`.
         self.earnings_root = EARNINGS_ROOT
@@ -542,7 +573,7 @@ class PortfolioRunner(OvernightRunner):
             (s.name, symbol)
             for s in portfolio.sleeves
             if s.traded
-            for symbol in portfolio.sleeve_symbols(s)
+            for symbol in portfolio.book_symbols(s)
         }
         if set(self.keys) != expected:
             raise ValueError("the broker's books do not match the portfolio's sleeves and symbols")
@@ -608,6 +639,8 @@ class PortfolioRunner(OvernightRunner):
                     "account_id": broker.account_id,
                     "shadow_only": shadow_only,
                     **broker.journal_metadata(book),
+                    # Only the cash holding's book says so; every other book is a risk book.
+                    **({"role": CASH_YIELD} if self._is_cash(key) else {}),
                 },
             )
             self.logs[key] = log
@@ -704,6 +737,36 @@ class PortfolioRunner(OvernightRunner):
 
     def _holds(self, sleeve) -> set[str]:
         return {k[1] for k in self._sleeve_keys(sleeve) if self._book(k).account.position > 0}
+
+    def _is_cash(self, key) -> bool:
+        """True for the book of a sleeve's cash holding."""
+        return self.cash_symbols.get(key[0]) == key[1]
+
+    def _held_targets(self, sleeve, decision) -> dict[str, float]:
+        """Symbol -> weight the sleeve may hold under its saved decision (None: nothing).
+
+        The decision's targets, except that a cash decision (no targets) of a sleeve with a
+        `cash_symbol` holds that symbol at weight 1: the whole capital.
+        """
+        if decision is None:
+            return {}
+        targets = decision["targets"]
+        cash = self.cash_symbols.get(sleeve)
+        return {cash: 1.0} if cash is not None and not targets else targets
+
+    def _swap_pending(self, sleeve, symbol) -> bool:
+        """True while a buy of `symbol` must wait for the sleeve's other side to be sold.
+
+        A sleeve with a `cash_symbol` holds the basket or the cash holding, never both: the
+        cash holding's buy waits while any basket book holds shares or has an order pending,
+        and a basket buy waits while the cash book does. Sleeves without one never wait.
+        """
+        cash = self.cash_symbols.get(sleeve)
+        if cash is None:
+            return False
+        keys = self._sleeve_keys(sleeve)
+        others = [k for k in keys if k[1] != cash] if symbol == cash else [(sleeve, cash)]
+        return any(self._book(k).account.position > 0 or self._book(k).pending for k in others)
 
     def _save_attempted(self, session_id):
         keys = sorted(
@@ -843,13 +906,18 @@ class PortfolioRunner(OvernightRunner):
             return True
         if self.clock() < self.retry_after.get(key, 0):
             return False
-        if not self._fetch(self.portfolio.symbols):
+        if not self._fetch(self.quote_symbols):
             self.retry_after[key] = self.clock() + PRICE_RETRY_NS
             return False
         profit = Decimal(0)
         for book_key in self.keys:
             account = self._book(book_key).account
             price = self._fresh_price(book_key[1], now)
+            if price is None and self._is_cash(book_key):
+                # A T-bill ETF moves by cents and may not trade on IEX for half an hour after
+                # the open: its latest trade of any age marks it (as `_mark` does), so it
+                # never holds up every sleeve's entries. Its orders still need fresh trades.
+                price = self.last_prices.get(book_key[1], (None, 0))[0]
             if account.position > 0 and price is None:
                 self._note("guard: no recent price for a held stock", [book_key])
                 self.retry_after[key] = self.clock() + PRICE_RETRY_NS
@@ -1089,7 +1157,9 @@ class PortfolioRunner(OvernightRunner):
         key = (None, None, sid, "opens")
         if self.clock() < self.retry_after.get(key, 0):
             return None
-        symbols = self.portfolio.symbols
+        # Cash holdings are not in the bars (`with_today_open` ignores them); their opens
+        # price the shadow rows.
+        symbols = self.quote_symbols
         if not any(self._fresh_price(s, now) for s in symbols) and not self._fetch(symbols):
             self.retry_after[key] = self.clock() + PRICE_RETRY_NS
             return None
@@ -1290,8 +1360,7 @@ class PortfolioRunner(OvernightRunner):
                     )
             if self._is_shadow(name):
                 previous = self.state["shadow"].get(name, {}).get("targets", {})
-                decision = self.state["decisions"].get(name)
-                current = decision["targets"] if decision else {}
+                current = self._held_targets(name, self.state["decisions"].get(name))
                 for symbol in sorted(set(previous) | set(current)):
                     price = self.today_opens.get(symbol)
                     if price is None:
@@ -1315,7 +1384,9 @@ class PortfolioRunner(OvernightRunner):
         """Every in-window tick, before any data step: sell what no saved decision holds.
 
         A held book is sold when its sleeve's capital is 0 or its symbol is missing from the
-        sleeve's saved decision. Nothing here needs the refresh, the bars or today's quotes
+        sleeve's saved decision (`_held_targets`: a cash holding is sold once the decision
+        picks the basket, the basket once the decision is cash). Nothing here needs the
+        refresh, the bars or today's quotes
         (the reference price is the latest known trade, else the entry price), so a failed
         morning download never keeps a defunded sleeve's holdings.
         """
@@ -1325,7 +1396,7 @@ class PortfolioRunner(OvernightRunner):
             decision = self.state["decisions"].get(name)
             if capital > 0 and decision is None:
                 continue  # nothing decided yet: no target to compare holdings with
-            targets = decision["targets"] if capital > 0 and decision else {}
+            targets = self._held_targets(name, decision) if capital > 0 else {}
             for key in self._sleeve_keys(name):
                 book = self._book(key)
                 position = book.account.position
@@ -1387,6 +1458,7 @@ class PortfolioRunner(OvernightRunner):
         capital = self._capital(name)
         decision = self.state["decisions"].get(name)
         targets = decision["targets"] if decision and capital > 0 else {}
+        held_targets = self._held_targets(name, decision) if capital > 0 else {}
         decided_today = (decision or {}).get("session") == sid
         # Like the backtester, weights drift between decisions: a holding is sold down only
         # in a session that made a new decision or a new allocation, never for price drift.
@@ -1394,13 +1466,16 @@ class PortfolioRunner(OvernightRunner):
         for key in self._sleeve_keys(name):
             book = self._book(key)
             position = book.account.position
-            weight = targets.get(key[1])
+            weight = held_targets.get(key[1])
             if position <= 0 or book.pending or weight is None or key[1] not in self.last_prices:
                 continue  # no known trade: no trim sized on the entry price
             price = self.last_prices[key[1]][0]
             want = Decimal(str(weight)) * capital
             held = position * price
-            if resized and held > want * (1 + TRIM_BAND) and held - want >= MINIMUM_NOTIONAL:
+            # A risk holding drifts inside the band (issue #32); the cash holding is never
+            # left above the sleeve's capital.
+            ceiling = want if self._is_cash(key) else want * (1 + TRIM_BAND)
+            if resized and held > ceiling and held - want >= MINIMUM_NOTIONAL:
                 quantity = ((held - want) / price).quantize(QUANTITY_STEP, ROUND_DOWN)
                 if 0 < quantity <= position and (name, key[1], sid, "trim") not in self.attempted:
                     self._send(name, key[1], "sell", quantity, "day", price, now, "trim", window)
@@ -1411,6 +1486,8 @@ class PortfolioRunner(OvernightRunner):
                 and want - held >= MINIMUM_NOTIONAL
             ):
                 self._top_up(name, key, want - held, now, window)
+        if entries and decision is not None and capital > 0:
+            self._cash_entry(name, decision, capital, window, now)
         # A decision's buys are attempted once each: in the deciding session, or in a later
         # one if that session never reached them (a crash, the 2% halt, no quotes all
         # window). An attempted buy left unfilled is not chased later. Decisions saved
@@ -1431,8 +1508,8 @@ class PortfolioRunner(OvernightRunner):
                 entered.append(symbol)
                 self.broker.save()
                 continue
-            if self.clock() < self.retry_after.get(key, 0):
-                continue
+            if self.clock() < self.retry_after.get(key, 0) or self._swap_pending(name, symbol):
+                continue  # a cash holding is sold first; the buy waits for that fill
             price = self._fresh_price(symbol, now)
             if price is None and self._fetch([symbol]):
                 price = self._fresh_price(symbol, now)
@@ -1490,7 +1567,7 @@ class PortfolioRunner(OvernightRunner):
             return
         if any(k[:3] == (name, symbol, sid) and k[3] == "trim" for k in self.attempted):
             return  # never buy back what this session sold
-        if self.clock() < self.retry_after.get(step_key, 0):
+        if self.clock() < self.retry_after.get(step_key, 0) or self._swap_pending(name, symbol):
             return
         price = self._fresh_price(symbol, now)
         if price is None and self._fetch([symbol]):
@@ -1507,6 +1584,52 @@ class PortfolioRunner(OvernightRunner):
         self._send(
             name, symbol, "buy", quantity, "day", price, now, "topup", window, limit, add=True
         )
+
+    def _cash_entry(self, name, decision, capital, window, now):
+        """Buy the sleeve's cash holding for its capital while it is out of the market.
+
+        Only for a sleeve with a `cash_symbol` whose saved decision is cash (no targets), and
+        only once the cash book is flat with no order pending and every other book of the
+        sleeve is too (`_swap_pending`), so the sleeve never holds the basket and the cash
+        holding at once. Called only with entries allowed (no 2% halt, no multi-day halt).
+        Attempted once per session, not once per decision: a buy cancelled unfilled at the
+        end of the window is sent again in the next session. Sized and priced like an entry:
+        the capital, capped by the book's cash, at a day limit 1% above a fresh trade.
+        """
+        cash = self.cash_symbols.get(name)
+        if cash is None or decision["targets"]:
+            return
+        sid = window.session_id
+        book = self.broker.book(name, cash)
+        key = (name, cash, sid, "cash-entry")
+        if book.account.position > 0 or book.pending or book.risk.halted:
+            return
+        if key in self.attempted or self._swap_pending(name, cash):
+            return
+        if self.clock() < self.retry_after.get(key, 0):
+            return
+        price = self._fresh_price(cash, now)
+        if price is None and self._fetch([cash]):
+            price = self._fresh_price(cash, now)
+        if price is None:
+            self.retry_after[key] = self.clock() + PRICE_RETRY_NS
+            return
+        notional = capital
+        if notional > book.account.cash * CASH_USE:
+            notional = book.account.cash * CASH_USE
+            if (name, cash, sid, "capped") not in self.attempted:
+                self.attempted.add((name, cash, sid, "capped"))
+                self._note(
+                    f"{name}: cash holding ${capital:.2f} capped by the book's cash "
+                    f"${notional:.2f}",
+                    [(name, cash)],
+                )
+        limit = (price * DAY_LIMIT).quantize(Decimal("0.01"), ROUND_DOWN)
+        quantity = (notional / limit).quantize(QUANTITY_STEP, ROUND_DOWN)
+        if quantity * limit < MINIMUM_NOTIONAL:
+            self.attempted.add(key)  # too small to trade: counts as attempted
+            return
+        self._send(name, cash, "buy", quantity, "day", price, now, "cash-entry", window, limit)
 
     def _trade_step(self, window, now):
         start = self._at(window, self.portfolio.trade_window[0])
