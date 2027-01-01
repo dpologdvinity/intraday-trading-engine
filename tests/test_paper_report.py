@@ -622,3 +622,61 @@ def test_stray_non_journal_jsonl_files_are_skipped(tmp_path, capsys):
     ]
     assert {p.name for p in _journals(tmp_path, "KO", "momentum")} == {"KO-1.jsonl", "KO-3.jsonl"}
     assert {r["equity"] for r in _mark_rows(tmp_path, "momentum")} == {"100", "99"}
+
+
+PINNED_REASON = "forward paper evidence; not research-funded"
+
+
+def _override_row(**outcome):
+    """An allocator row whose accruals sleeve carries a weight override."""
+    entry = {
+        "weight_override": 0.4,
+        "override_reason": PINNED_REASON,
+        "applied": True,
+        "evidence_tier": "probation",
+        "evidence_weight": 0.05,
+    }
+    return {
+        "session": "2027-01-05",
+        "weights": {"accruals": 0.4},
+        "fallback": 0.6,
+        "reasons": {"accruals": "override", "momentum": "probation"},
+        "overrides": {"accruals": {**entry, **outcome}},
+        "evidence": {"applied_weights": {"accruals": 0.4, "fallback": 0.6, "momentum": 0.05}},
+    }
+
+
+def _reasons(module, row):
+    """The bullet lines of the latest allocation's reasons in the rendered report."""
+    text = module.markdown("portfolio", [], {}, (), [], allocations=[row], marks={})
+    return [line for line in text.splitlines() if line.startswith("- ")]
+
+
+def test_a_pinned_weight_is_reported_with_its_reason_and_the_evidence_alone():
+    lines = _reasons(_module(), _override_row())
+    assert lines == [
+        f"- accruals: override (pinned at 40.0%; evidence alone: probation 5.0%): {PINNED_REASON}",
+        "- momentum: probation",  # no override entry: the bare reason, as before
+    ]
+
+
+def test_an_override_that_was_not_applied_is_reported_as_such():
+    row = _override_row(applied=False, evidence_tier="defunded", evidence_weight=0.0)
+    row["reasons"] = {"accruals": "defunded"}
+    assert _reasons(_module(), row) == [
+        f"- accruals: defunded (weight override 40.0% not applied): {PINNED_REASON}"
+    ]
+
+
+def test_a_row_without_the_evidence_fields_still_shows_the_pin_and_its_reason():
+    row = _override_row()
+    del row["overrides"]["accruals"]["evidence_tier"]
+    assert _reasons(_module(), row)[0] == f"- accruals: override (pinned at 40.0%): {PINNED_REASON}"
+
+
+def test_malformed_override_entries_fall_back_to_the_bare_reason():
+    module = _module()
+    for junk in ("text", 5, {"accruals": "text"}, {"accruals": {"weight_override": "x"}}):
+        row = _override_row()
+        row["overrides"] = junk
+        assert _reasons(module, row) == ["- accruals: override", "- momentum: probation"]
