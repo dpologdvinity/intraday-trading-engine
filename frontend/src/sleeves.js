@@ -11,6 +11,15 @@ const UNAVAILABLE = '—';
 const finite = (value) => typeof value === 'number' && Number.isFinite(value);
 
 /**
+ * Label of a stock row of /api/trading. A row with `role` "cash_yield" is the book of a
+ * sleeve's `cash_symbol`: idle sleeve capital held in a Treasury bill ETF, not a risk
+ * position, so its symbol carries "(cash yield)". Every other row shows the symbol.
+ */
+export function stockLabel(stock) {
+  return stock.role === 'cash_yield' ? `${stock.symbol} (cash yield)` : stock.symbol;
+}
+
+/**
  * Display model of the "Sleeves" table of one paper-trading run, or null for a run without
  * sleeves (a legacy single-strategy run). Values come from /api/trading as recorded: a
  * missing weight, capital or percent stays unavailable instead of becoming zero.

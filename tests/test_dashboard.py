@@ -462,3 +462,43 @@ def test_trading_ignores_a_torn_allocator_log(tmp_path):
     (tmp_path / "logs" / "trade" / "demo" / "allocator.jsonl").write_text('{"session": "2025-1')
     (run,) = Dashboard(tmp_path).trading()["runs"]
     assert run["allocator"] is None
+
+
+def test_trading_labels_a_cash_yield_holding_apart_from_risk_positions(tmp_path):
+    """The fallback's SGOV book (its journal says role "cash_yield") is a stock row with that
+    role; the sleeve's position count keeps to risk positions."""
+    from hft.logs import EventLog
+    from hft.trading.status import format_status
+
+    _portfolio_demo(tmp_path)
+    state = tmp_path / ".state" / "trade" / "demo" / "x.json"
+    saved = json.loads(state.read_text())
+    saved["state"]["books"]["fallback/SGOV"] = {
+        "account": {"position": "29.5", "cash": "35.25", "initial_cash": "3000"},
+        "risk": {"halted": None},
+        "pending": None,
+    }
+    state.write_text(json.dumps(saved))
+    log = EventLog(
+        tmp_path / "logs" / "trade" / "demo" / "fallback" / "SGOV-1.jsonl", clock=lambda: 1
+    )
+    log.write("start", event_ns=1, metadata={"sleeve": "fallback", "role": "cash_yield"})
+    log.write("equity", event_ns=2, equity="3000.00", cash="35.25", position="29.5")
+    log.close()
+    (run,) = Dashboard(tmp_path).trading()["runs"]
+    roles = {(s["sleeve"], s["symbol"]): s["role"] for s in run["stocks"]}
+    assert roles == {
+        ("fallback", "KO"): "risk",
+        ("fallback", "BAC"): "risk",
+        ("fallback", "SGOV"): "cash_yield",
+        ("momentum", "NVDA"): "risk",
+        ("momentum", "AAPL"): "risk",
+    }
+    sleeves = {s["name"]: s for s in run["sleeves"]}
+    assert sleeves["fallback"]["positions"] == 0  # SGOV is held, but it is not a risk position
+    assert sleeves["momentum"]["positions"] == 1
+    text = format_status(tmp_path, "demo")
+    (line,) = [row for row in text.splitlines() if "SGOV" in row]
+    assert line.endswith("  cash yield")
+    assert not [row for row in text.splitlines() if "KO" in row and "cash yield" in row]
+    json.dumps(run, allow_nan=False)

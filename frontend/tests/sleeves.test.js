@@ -3,7 +3,7 @@
 // docs/img/portfolio-sleeves.png), not here.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sleeveTable } from '../src/sleeves.js';
+import { sleeveTable, stockLabel } from '../src/sleeves.js';
 
 const allocator = { last_session: '2025-10-13', reasons: { momentum: 'kelly weight 0.4' } };
 
@@ -85,4 +85,10 @@ test('a multi-day halt shows its reason and the index versus its peak', () => {
     'Entries halted (multiday_drawdown), index -10% versus its peak',
   );
   assert.equal(table.rows[1].guard, 'Entries halted (multiday_drawdown)');
+});
+
+test('a cash-yield holding is labelled in the stock table; risk rows show the symbol', () => {
+  assert.equal(stockLabel({ symbol: 'SGOV', role: 'cash_yield' }), 'SGOV (cash yield)');
+  assert.equal(stockLabel({ symbol: 'AAPL', role: 'risk' }), 'AAPL');
+  assert.equal(stockLabel({ symbol: 'NVDA' }), 'NVDA'); // rows from before roles existed
 });
