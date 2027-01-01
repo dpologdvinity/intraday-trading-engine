@@ -41,7 +41,7 @@ also hold rows after 2022, which the loader never returns.
 | Open or close outside the day's low-high range | 0 | 0 |
 | Open and close adjustment factors differ | 0 | 0 |
 | Zero-volume or flat (open = high = low = close) bars | 0 | 0 |
-| Open equal to the previous raw close | 154 (33 in 1993, 24 in 1994, at most 10 a year from 1995) | 89 (15 in 1999, at most 10 a year after) |
+| Open equal to the previous raw close | 154 (33 in 1993, 24 in 1994, 12 in 1995, at most 10 a year after) | 89 (15 in 1999, at most 10 a year after) |
 | Gaps over four calendar days | 2001-09-10..09-17, 2006-12-29..2007-01-03, 2012-10-26..10-31 | same three |
 
 - Sessions per year run from 248 to 254 outside 1993 (234 sessions from SPY's inception on
