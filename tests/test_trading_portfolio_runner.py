@@ -1660,3 +1660,72 @@ def test_an_evidence_only_run_writes_the_original_allocator_row(tmp_path):
     assert set(row) == {"session", "weights", "fallback", "reasons", "evidence"}
     assert row["reasons"] == {"momentum": "probation"}
     assert row["weights"]["momentum"] == pytest.approx(0.05)
+
+
+def test_only_the_v2_config_carries_a_weight_override():
+    from hft.trading.command import ROOT
+
+    paths = sorted((ROOT / "configs").glob("portfolio-*.toml"))
+    assert {p.name for p in paths} >= {"portfolio-accruals.toml", "portfolio-v2.toml"}
+    for path in paths:
+        pinned = [s.name for s in load_config(path).sleeves if s.override is not None]
+        assert pinned == (["accruals"] if path.name == "portfolio-v2.toml" else []), path.name
+
+
+def test_v2_config_file_is_the_accruals_config_with_a_forward_evidence_weight():
+    from hft.portfolio.allocator import SleeveEvidence, allocate
+    from hft.trading.command import ROOT, run_identity
+
+    path = ROOT / "configs" / "portfolio-v2.toml"
+    config = load_config(path)
+    shadow_path = ROOT / "configs" / "portfolio-accruals.toml"
+    shadow = load_config(shadow_path)
+    assert config.data_root == ROOT / "data" / "ml-broad"
+    assert config.total_budget == Decimal(5000) and config.half_spread_default_bps == 5.0
+    assert len(config.symbols) == 493
+    assert config.multiday_drawdown == {"accruals": 0.10, "fallback": 0.10}
+    assert {s.kind for s in config.sleeves} == {"fallback", "accruals"}  # momentum is retired
+    # Everything but the override is the accruals shadow run's setup.
+    for field in (
+        "total_budget",
+        "k",
+        "symbols",
+        "data_root",
+        "half_spread_default_bps",
+        "refresh_time",
+        "trade_window",
+        "allocate_weekday",
+        "allocator",
+        "multiday_drawdown",
+    ):
+        assert getattr(config, field) == getattr(shadow, field), field
+    assert [(s.name, s.kind, s.params, s.validation_series) for s in config.sleeves] == [
+        (s.name, s.kind, s.params, s.validation_series) for s in shadow.sleeves
+    ]
+    accruals = next(s for s in config.sleeves if s.kind == "accruals")
+    assert accruals.override is not None and accruals.override.weight == 0.40
+    assert "forward paper evidence" in accruals.override.reason
+    assert "not research-funded" in accruals.override.reason
+    # The allocator pins accruals at the cap and leaves the fallback the 0.60 remainder.
+    evidence = {"accruals": SleeveEvidence(np.full(60, 0.001), np.empty(0), 1, None)}
+    allocation = allocate(evidence, config.allocator, overrides={"accruals": accruals.override})
+    assert allocation.reasons == {"accruals": "override"}
+    applied = {
+        "accruals": min(allocation.weights["accruals"], accruals.fraction),
+        "fallback": min(allocation.fallback, config.fallback.fraction),
+    }
+    assert applied == pytest.approx({"accruals": 0.40, "fallback": 0.60})
+    assert sum(applied.values()) == pytest.approx(1.0)
+    # A new run identity: the same books as the shadow run, but different file bytes.
+    base = {
+        "daily_loss": 0.02,
+        "max_drawdown": 0.05,
+        "max_spread_bps": 10.0,
+        "engine": "python",
+        "engine_version": "1",
+        "feed": "iex",
+    }
+    assert book_budgets(config) == book_budgets(shadow)
+    v2 = run_identity(book_budgets(config), parse_strategy(f"portfolio:{path}"), **base)
+    old = run_identity(book_budgets(shadow), parse_strategy(f"portfolio:{shadow_path}"), **base)
+    assert v2 != old
