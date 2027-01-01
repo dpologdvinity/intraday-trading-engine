@@ -20,7 +20,10 @@ Schedule of a session (New York times from the config):
   `extra["portfolio"]`.
   Each weight is clipped to the sleeve's `fraction` (a clipped excess stays in cash) and
   the fallback gets the allocator's remainder. A `series` sleeve takes part in the
-  allocation but has no live trader, so its weight also stays in cash.
+  allocation but has no live trader, so its weight also stays in cash. A sleeve whose config
+  sets `weight_override` gets that weight in place of its evidence tier's (unless it is
+  defunded), and the allocation's `allocator.jsonl` row records the weight and the written
+  reason under `overrides`, with reason `override`.
 - `trade_window` (09:31-10:30): once per session the account guard is checked, today's
   open (the latest trade) is appended to the bars (`with_today_open`), each sleeve decides
   and the books are marked; then orders move each trading sleeve's books toward their
@@ -1048,7 +1051,8 @@ class PortfolioRunner(OvernightRunner):
                 "trials": self.trials,
                 "traded": sleeve.traded,  # False: a series sleeve's weight stays in cash
             }
-        allocation = allocate(evidence, self.portfolio.allocator)
+        overrides = {s.name: s.override for s in self.portfolio.sleeves if s.override is not None}
+        allocation = allocate(evidence, self.portfolio.allocator, overrides=overrides)
         weights = {
             name: min(allocation.weights[name], self.sleeve_configs[name].fraction)
             for name in allocation.weights

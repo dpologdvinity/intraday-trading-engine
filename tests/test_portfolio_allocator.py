@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import FrozenInstanceError
 
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ from hft.portfolio.allocator import (
     AllocatorConfig,
     AllocatorLog,
     SleeveEvidence,
+    WeightOverride,
     allocate,
 )
 
@@ -216,3 +218,169 @@ def test_log_appends_json_lines(tmp_path):
         "evidence": {"a": {"validation_days": 100}},
     }
     assert json.loads(lines[1])["fallback"] == 1.0
+
+
+# Explicit weight overrides (the forward-evidence tier) ------------------------------------
+
+FORWARD = "forward paper evidence; not research-funded"
+
+
+def pinned(weight: float, reason: str = FORWARD) -> WeightOverride:
+    return WeightOverride(weight, reason)
+
+
+def test_override_replaces_the_tier_weight_up_and_down():
+    items = {
+        "weak": evidence(WEAK),  # probation, 0.05
+        "negative": evidence(NEGATIVE),  # unfunded, 0
+        "strong": evidence(STRONG, pbo=0.2),  # funded, capped at 0.40
+    }
+    plain = allocate(items)
+    assert plain.reasons == {"weak": "probation", "negative": "unfunded", "strong": "funded"}
+    assert plain.weights == pytest.approx({"weak": 0.05, "negative": 0.0, "strong": 0.40})
+
+    allocation = allocate(items, overrides={name: pinned(0.10) for name in items})
+    assert allocation.weights == pytest.approx({"weak": 0.10, "negative": 0.10, "strong": 0.10})
+    assert set(allocation.reasons.values()) == {"override"}
+    assert allocation.fallback == pytest.approx(0.70)
+    assert allocation.overrides == {name: pinned(0.10) for name in items}
+    assert_sums_to_one(allocation)
+
+
+def test_override_at_the_cap_leaves_the_fallback_remainder():
+    allocation = allocate({"accruals": evidence(WEAK)}, overrides={"accruals": pinned(0.40)})
+    assert allocation.weights == {"accruals": 0.40}
+    assert allocation.reasons == {"accruals": "override"}
+    assert allocation.fallback == pytest.approx(0.60)
+    assert allocation.overrides == {"accruals": pinned(0.40)}
+    assert_sums_to_one(allocation)
+
+
+def test_only_the_named_sleeve_is_overridden():
+    allocation = allocate({"a": evidence(WEAK), "b": evidence(WEAK)}, overrides={"a": pinned(0.30)})
+    assert allocation.weights == pytest.approx({"a": 0.30, "b": 0.05})
+    assert allocation.reasons == {"a": "override", "b": "probation"}
+    assert list(allocation.overrides) == ["a"]
+
+
+def test_override_does_not_bypass_the_defund_check():
+    losing = series(-0.01, 0.005, 40, 6)  # as test_negative_forty_paper_sessions_defund
+    assert allocate({"a": evidence(STRONG, losing)}).reasons == {"a": "defunded"}
+    allocation = allocate({"a": evidence(STRONG, losing)}, overrides={"a": pinned(0.40)})
+    assert allocation.reasons == {"a": "defunded"}
+    assert allocation.weights == {"a": 0.0}
+    assert allocation.overrides == {}  # not applied, so not recorded as applied
+    assert allocation.fallback == pytest.approx(1.0)
+    # A recovered shadow record lifts the defund, and the override applies again.
+    recovered = np.concatenate([np.full(40, -0.001), np.full(40, 0.002)])
+    back = allocate({"a": evidence(WEAK, tracked=recovered)}, overrides={"a": pinned(0.40)})
+    assert back.reasons == {"a": "override"} and back.weights == {"a": 0.40}
+
+
+def test_override_is_never_scaled_down_by_funded_overflow():
+    items = {
+        "f1": evidence(STRONG, pbo=0.2),
+        "f2": evidence(STRONG, pbo=0.2),
+        "pin": evidence(WEAK),
+    }
+    allocation = allocate(items, overrides={"pin": pinned(0.40)})
+    # Funded 0.40 + 0.40 plus the override 0.40 is 1.2: the funded weights give way.
+    assert allocation.weights["pin"] == pytest.approx(0.40)
+    assert allocation.weights["f1"] == allocation.weights["f2"] == pytest.approx(0.30)
+    assert allocation.fallback == pytest.approx(0.0, abs=1e-9)
+    assert_sums_to_one(allocation)
+
+
+def test_fixed_weights_alone_over_one_scale_together():
+    config = AllocatorConfig(probation=0.2)
+    items = {f"p{i}": evidence(WEAK) for i in range(6)}  # 6 x 0.2 of probation
+    items["pin"] = evidence(WEAK)
+    allocation = allocate(items, config, overrides={"pin": pinned(0.40)})
+    assert allocation.weights["pin"] == pytest.approx(0.40 / 1.6)  # the degenerate case scales
+    assert allocation.weights["p0"] == pytest.approx(0.2 / 1.6)
+    assert_sums_to_one(allocation)
+
+
+def test_overrides_must_name_sleeves_that_have_evidence():
+    with pytest.raises(ValueError, match="ghost"):
+        allocate({"a": evidence(WEAK)}, overrides={"ghost": pinned(0.10)})
+    with pytest.raises(ValueError, match="ghost"):
+        allocate({}, overrides={"ghost": pinned(0.10)})
+
+
+def test_overrides_above_the_cap_are_rejected():
+    with pytest.raises(ValueError, match="above the allocator cap 0.4"):
+        allocate({"a": evidence(WEAK)}, overrides={"a": pinned(0.41)})
+    # Within the cap one by one, but not together.
+    two = {"a": evidence(WEAK), "b": evidence(WEAK)}
+    with pytest.raises(ValueError, match="sum to 0.5, above the allocator cap 0.4"):
+        allocate(two, overrides={"a": pinned(0.25), "b": pinned(0.25)})
+    allocate(two, overrides={"a": pinned(0.20), "b": pinned(0.20)})  # exactly the cap
+    # The cap is the allocator's own setting.
+    allocate({"a": evidence(WEAK)}, AllocatorConfig(cap=0.6), overrides={"a": pinned(0.50)})
+    with pytest.raises(ValueError, match="above the allocator cap 0.3"):
+        allocate({"a": evidence(WEAK)}, AllocatorConfig(cap=0.3), overrides={"a": pinned(0.40)})
+
+
+@pytest.mark.parametrize(
+    ("weight", "error"),
+    [
+        (0, ValueError),
+        (-0.1, ValueError),
+        (1.5, ValueError),
+        (float("nan"), ValueError),
+        (float("inf"), ValueError),
+        (True, TypeError),
+        ("0.4", TypeError),
+        (None, TypeError),
+    ],
+)
+def test_weight_override_rejects_bad_weights(weight, error):
+    with pytest.raises(error, match="weight_override"):
+        WeightOverride(weight, FORWARD)
+
+
+@pytest.mark.parametrize(
+    ("reason", "error"), [("", ValueError), ("   ", ValueError), (None, TypeError), (5, TypeError)]
+)
+def test_weight_override_needs_a_written_reason(reason, error):
+    with pytest.raises(error, match="override_reason"):
+        WeightOverride(0.40, reason)
+
+
+def test_weight_override_is_a_frozen_float():
+    item = WeightOverride(1, FORWARD)
+    assert item.weight == 1.0 and isinstance(item.weight, float)
+    with pytest.raises(FrozenInstanceError):
+        item.weight = 0.2
+
+
+def test_evidence_only_allocations_ignore_an_empty_overrides_argument():
+    items = {
+        "a": evidence(STRONG, pbo=0.2),
+        "b": evidence(WEAK),
+        "c": evidence(NEGATIVE),
+        "d": evidence(STRONG, series(-0.01, 0.005, 40, 6)),
+    }
+    baseline = allocate(items)
+    assert set(baseline.reasons.values()) == {"funded", "probation", "unfunded", "defunded"}
+    assert allocate(items, overrides=None) == baseline
+    assert allocate(items, overrides={}) == baseline
+    assert baseline.overrides == {}
+
+
+def test_log_row_carries_the_applied_overrides(tmp_path):
+    log = AllocatorLog(tmp_path / "allocator.jsonl")
+    log.append(
+        "2027-01-05",
+        allocate({"a": evidence(WEAK)}, overrides={"a": pinned(0.40)}),
+        {"sleeves": {"a": {"validation_days": 100}}},
+    )
+    log.append("2027-01-12", allocate({"a": evidence(WEAK)}), {})
+    first, second = [
+        json.loads(line) for line in (tmp_path / "allocator.jsonl").read_text().splitlines()
+    ]
+    assert first["overrides"] == {"a": {"weight_override": 0.4, "override_reason": FORWARD}}
+    assert first["weights"] == {"a": 0.4} and first["reasons"] == {"a": "override"}
+    # An evidence-only row keeps exactly its original keys.
+    assert set(second) == {"session", "weights", "fallback", "reasons", "evidence"}

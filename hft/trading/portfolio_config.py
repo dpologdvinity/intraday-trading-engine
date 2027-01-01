@@ -55,6 +55,15 @@ Semantics:
   empty (the sleeve cannot be funded through the deflated Sharpe; the paper route works).
 - `pbo` (optional, per sleeve) is the sleeve's estimated probability of backtest
   overfitting. Without it the deflated Sharpe cannot fund the sleeve.
+- `weight_override` and `override_reason` (optional, both or neither, on a traded sleeve
+  other than the fallback) pin the sleeve's allocator weight by hand: the weight replaces
+  the one its evidence tier would give, and the written reason goes into every
+  `allocator.jsonl` row beside it. It is an explicit paper-evidence allocation, not research
+  funding (`configs/portfolio-v2.toml`). The weight is in (0, 1], at most the sleeve's own
+  `fraction`, and all overrides together are at most the allocator's `cap`, so the fallback
+  keeps at least `1 - cap`. A defunded sleeve still gets 0 (`hft.portfolio.allocator`). The
+  fallback sleeve cannot carry one (it takes the remainder) and neither can a `series` sleeve
+  (its weight would only sit in cash).
 - `symbols_file` (one ticker per line, `hft.ml.universe.read_symbol_file`) is the third way
   to name the symbols. Its contents enter the identity through the book budgets, which
   are keyed by every `(sleeve, symbol)` book.
@@ -82,7 +91,7 @@ from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
 
-from ..portfolio.allocator import AllocatorConfig
+from ..portfolio.allocator import AllocatorConfig, WeightOverride, check_overrides
 from .broker import SLEEVE_NAME, BookKey
 from .multiday_guard import MULTIDAY_KINDS
 
@@ -121,7 +130,16 @@ TOP_LEVEL = frozenset(
         "sleeves",
     }
 )
-SLEEVE_KEYS = frozenset({"name", "kind", "validation_series", "shadow_when_unfunded"})
+SLEEVE_KEYS = frozenset(
+    {
+        "name",
+        "kind",
+        "validation_series",
+        "shadow_when_unfunded",
+        "weight_override",
+        "override_reason",
+    }
+)
 FRACTION_TOLERANCE = 1e-9
 CENT = Decimal("0.01")
 
@@ -144,13 +162,15 @@ def _fraction(name: str, value: object) -> float:
 @dataclass(frozen=True)
 class SleeveConfig:
     """One sleeve: `params` holds `fraction`, the optional `pbo` and the kind's parameters
-    (`top` for momentum, `names` and `trend_window` for the fallback), defaults filled in."""
+    (`top` for momentum, `names` and `trend_window` for the fallback), defaults filled in.
+    `override` is the optional hand-pinned allocator weight with its reason."""
 
     name: str
     kind: SleeveKind
     params: dict
     validation_series: Path | None
     shadow_when_unfunded: bool = True
+    override: WeightOverride | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not SLEEVE_NAME.fullmatch(self.name):
@@ -186,7 +206,29 @@ class SleeveConfig:
             raise ValueError(f"sleeve {self.name}: a series sleeve needs validation_series")
         if not isinstance(self.shadow_when_unfunded, bool):
             raise TypeError(f"sleeve {self.name}: shadow_when_unfunded must be true or false")
+        if self.override is not None:
+            self._check_override(params["fraction"])
         object.__setattr__(self, "params", params)
+
+    def _check_override(self, fraction: float) -> None:
+        """A pinned weight needs a sleeve that trades, takes no remainder and can hold it."""
+        if not isinstance(self.override, WeightOverride):
+            raise TypeError(f"sleeve {self.name}: override must be a WeightOverride")
+        if self.kind == "fallback":
+            raise ValueError(
+                f"sleeve {self.name}: the fallback sleeve takes the allocator's remainder, "
+                "so it cannot carry a weight_override"
+            )
+        if not self.traded:
+            raise ValueError(
+                f"sleeve {self.name}: a {self.kind} sleeve holds nothing, so a weight_override "
+                "would only sit in cash"
+            )
+        if self.override.weight > fraction + FRACTION_TOLERANCE:
+            raise ValueError(
+                f"sleeve {self.name}: weight_override {self.override.weight:g} is above its "
+                f"fraction {fraction:g}, which would clip it silently"
+            )
 
     @property
     def fraction(self) -> float:
@@ -247,6 +289,9 @@ class PortfolioConfig:
         others = sum(s.fraction for s in self.sleeves if s.kind != "fallback")
         if others > 1 + FRACTION_TOLERANCE:
             raise ValueError(f"sleeve fractions other than the fallback sum to {others:g} > 1")
+        check_overrides(
+            {s.name: s.override for s in self.sleeves if s.override is not None}, self.allocator
+        )
         for value in (self.refresh_time, *self.trade_window):
             if not isinstance(value, str) or not CLOCK_TIME.fullmatch(value):
                 raise ValueError(f"times are HH:MM (New York), got {value!r}")
@@ -355,6 +400,25 @@ def _resolve(value: str, root: Path) -> Path:
     return path if path.is_absolute() else root / path
 
 
+def _override(table: dict) -> WeightOverride | None:
+    """The sleeve's `weight_override` and `override_reason` keys: both or neither."""
+    name = table["name"]
+    has_weight, has_reason = "weight_override" in table, "override_reason" in table
+    if not has_weight and not has_reason:
+        return None
+    if not has_weight:
+        raise ValueError(f"sleeve {name}: override_reason without a weight_override")
+    if not has_reason:
+        raise ValueError(
+            f"sleeve {name}: weight_override needs an override_reason saying why the weight "
+            "is set by hand"
+        )
+    try:
+        return WeightOverride(table["weight_override"], table["override_reason"])
+    except (TypeError, ValueError) as error:
+        raise type(error)(f"sleeve {name}: {error}") from None
+
+
 def _sleeve(table: object, root: Path) -> SleeveConfig:
     if not isinstance(table, dict):
         raise TypeError("each [[sleeves]] entry must be a table")
@@ -373,6 +437,7 @@ def _sleeve(table: object, root: Path) -> SleeveConfig:
         params=params,
         validation_series=path,
         shadow_when_unfunded=table.get("shadow_when_unfunded", True),
+        override=_override(table),
     )
 
 

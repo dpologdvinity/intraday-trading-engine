@@ -457,6 +457,102 @@ SHADOW=1 CONFIG=configs/portfolio-accruals.toml RUN=portfolio-accruals tmp/start
 Shadow sessions check the plumbing (data, refresh, decisions, journals). They are not paper
 evidence. Real paper orders need a separate owner decision and a new run name.
 
+### Restructure to portfolio-v2 (2027-01-05)
+
+From 2027-01-05 the real paper run on account 1 is `portfolio-v2` (`configs/portfolio-v2.toml`):
+the accruals sleeve beside the fallback basket, with momentum retired from the real run
+(it fails under point-in-time index membership and on 22 years of history). The accruals sleeve is
+pinned at the allocator cap, 0.40 of the $5,000 budget, by `weight_override`; the fallback
+basket takes the remaining 0.60 while its 200-day trend filter allows. The pin is a
+forward-evidence tier, not research funding. The sleeve's validation evidence passes the ledger
+rule but not the 0.9 gate and has no PBO estimate, so until it has a positive paper record of 20
+sessions the allocator's own tiers would give it at most the 5% probation weight. Every
+`allocator.jsonl` row of the run records the weight, its written reason and the allocator reason
+`override`. The defund check still applies: a negative 40-session record takes the sleeve to 0
+(it is then shadow-tracked and can recover). The restructure replaces the runs `portfolio-broad`
+and `portfolio-accruals`; the account-2 `momentum` run is not touched.
+
+Do it in market hours after 10:30 ET on the last session of the old runs, when the session's marks are
+written and market orders fill within seconds. Market orders sent after the close wait for the next
+open: the account is then flat only after 09:30 ET, and the new run starts then (its trade window
+runs to 10:30 ET). The new run refuses to start on an account that holds positions or open orders
+or has less than the $5,000 budget in free cash.
+
+1. **Remove the old cron lines first.** In `crontab -e`, delete the watchdog, `@reboot` and record
+   lines of `portfolio-broad` and `portfolio-accruals`. Otherwise a watchdog restarts a stopped run
+   at its next tick (every ten minutes from 07:00 to 16:50 ET, so also the next morning) and the
+   `@reboot` line does so after a reboot.
+2. **Stop the old runs.** Stopping cancels open orders and keeps positions.
+
+   ```bash
+   kill -TERM $(cat tmp/portfolio-broad.pid) $(cat tmp/portfolio-accruals.pid)
+   pgrep -af "[h]ft trade"        # only the account-2 momentum run may remain
+   ```
+
+3. **Close the real run's positions by hand** and confirm the account is flat. Account 1 should hold
+   only the `portfolio-broad` positions (the accruals shadow run holds none). The keys come from
+   `.env`; never print them. First list what the account holds, and go on only if that is the old
+   run's positions:
+
+   ```bash
+   set -a; . ./.env; set +a
+   .venv/bin/python - <<'PY'
+   from hft.broker import AlpacaClient
+
+   client = AlpacaClient("broker-paper")
+   print([(p["symbol"], p["qty"]) for p in client.request("GET", "/v2/positions")])
+   PY
+   ```
+
+   Then close them (market orders, one per position; open orders are cancelled first) and check:
+
+   ```bash
+   .venv/bin/python - <<'PY'
+   from hft.broker import AlpacaClient
+
+   client = AlpacaClient("broker-paper")
+   client.request("DELETE", "/v2/positions?cancel_orders=true")
+   PY
+   .venv/bin/python - <<'PY'
+   from hft.broker import AlpacaClient
+
+   client = AlpacaClient("broker-paper")
+   positions = client.request("GET", "/v2/positions")
+   orders = client.request("GET", "/v2/orders?status=open&limit=500")
+   cash = client.request("GET", "/v2/account")["cash"]
+   print(f"{len(positions)} positions, {len(orders)} open orders, cash {cash}")
+   PY
+   ```
+
+   Continue only at `0 positions, 0 open orders` with cash of at least $5,000.
+4. **Start the new run** (detached on cores 4-5; writes `tmp/portfolio-v2.pid`):
+
+   ```bash
+   SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-v2.toml RUN=portfolio-v2 tmp/start-portfolio.sh
+   ```
+
+5. **Install the new cron lines** (the owner edits the crontab), modelled on the `portfolio-broad` ones.
+   The `$` keeps the watchdog's `pgrep` from matching a shadow run of the same config:
+
+   ```bash
+   */10 7-16 * * 1-5 cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:configs/portfolio-v2.toml --name portfolio-v2$" >/dev/null || SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-v2.toml RUN=portfolio-v2 tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
+   @reboot sleep 90; cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:configs/portfolio-v2.toml --name portfolio-v2$" >/dev/null || SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-v2.toml RUN=portfolio-v2 tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
+   30 16 * * 1-5 cd ~/git/hft && taskset -c 4,5 nice -n 19 scripts/record_paper_day.sh portfolio-v2 >> tmp/record.log 2>&1
+   ```
+
+6. **Check and close the old records.** The first allocator row must show accruals 0.40, fallback
+   0.60 and the reason `override`; then record the retired runs once:
+
+   ```bash
+   python -m hft trade --status
+   .venv/bin/python scripts/paper_report.py --run portfolio-v2
+   scripts/record_paper_day.sh portfolio-broad; scripts/record_paper_day.sh portfolio-accruals
+   ```
+
+Never restart `portfolio-broad` or `portfolio-accruals` after step 3: their saved books still hold
+the closed positions, so reconciliation would fail. Their state and logs stay as the record. The
+forward record of the new run is `docs/portfolio-v2-forward.md`, written by the evening record.
+
 ## Live activation and operations
 
 The build and tests never submit live orders. The operator must separately

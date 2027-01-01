@@ -391,6 +391,16 @@ sleeves for days or weeks, so the intraday limits above are adapted
 - The guards and their equity index are persisted with the run state, so a restart keeps
   a halt and never counts a session twice.
 
+Sleeve weights come from the weekly allocator's evidence tiers: defunded 0, funded a fractional
+Kelly weight up to the 0.40 cap, probation 5%, unfunded 0, with the fallback basket taking the
+remainder. A config may instead pin one sleeve's weight with `weight_override` and a written
+`override_reason`, at most the cap in total. This is the forward-evidence tier: it replaces the
+weight the sleeve's evidence tier would give, except that a defunded sleeve still gets 0. It is
+paper evidence, not research funding. It is never a holdout pass or graduation evidence, and
+every `allocator.jsonl` row records the weight, the reason text and the allocator reason
+`override`. `configs/portfolio-v2.toml` uses it for the accruals sleeve (0.40, fallback 0.60)
+from 2027-01-05.
+
 One local owner per broker account, with file locking independent of log
 directory. Store account-keyed state under a fixed project state root;
 use a hash of mode/account ID, not the secret API key. Persist loss baselines,
