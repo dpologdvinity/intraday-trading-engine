@@ -1796,6 +1796,66 @@ def test_v2_config_holds_idle_fallback_cash_in_sgov_under_a_new_identity(tmp_pat
     assert new_id != old_id
 
 
+def test_v2_fallback_contingency_is_the_v2_config_without_its_accruals_sleeve():
+    """The contingency for the 2027-01-04 restructure if the family J amendment fails: the v2
+    file without the accruals sleeve, so the trend-filtered basket and its cash yield hold the
+    whole budget, under a run identity of its own."""
+    from hft.portfolio.allocator import allocate
+    from hft.trading.command import ROOT, run_identity
+
+    path = ROOT / "configs" / "portfolio-v2-fallback.toml"
+    header = path.read_text().splitlines()[0].lower()
+    assert header == (
+        "# contingency for the 2027-01-04 restructure if the family j amendment fails: "
+        "trend-filtered holding plus cash yield only"
+    )
+    config = load_config(path)
+    v2 = load_config(ROOT / "configs" / "portfolio-v2.toml")
+    assert [(s.name, s.kind) for s in config.sleeves] == [("fallback", "fallback")]
+    fallback = config.fallback
+    assert fallback.fraction == 1.0 and fallback.override is None
+    assert (fallback.params, fallback.cash_symbol) == (v2.fallback.params, "SGOV")
+    assert config.multiday_drawdown == {"fallback": 0.10}
+    for field in (
+        "total_budget",
+        "k",
+        "symbols",
+        "data_root",
+        "half_spread_default_bps",
+        "refresh_time",
+        "trade_window",
+        "allocate_weekday",
+        "allocator",
+    ):
+        assert getattr(config, field) == getattr(v2, field), field
+    # The fallback's books of v2, the SGOV book included, and nothing else.
+    books = book_budgets(config)
+    assert books == {
+        key: budget for key, budget in book_budgets(v2).items() if key[0] == "fallback"
+    }
+    assert books[("fallback", "SGOV")] == Decimal(5000)
+    # No research sleeve: the allocator leaves the fallback the whole budget.
+    allocation = allocate({}, config.allocator, overrides={})
+    assert (allocation.weights, allocation.fallback) == ({}, 1.0)
+    # A run identity of its own, unlike v2's and every other portfolio config's.
+    base = {
+        "daily_loss": 0.02,
+        "max_drawdown": 0.05,
+        "max_spread_bps": 10.0,
+        "engine": "python",
+        "engine_version": "1",
+        "feed": "iex",
+    }
+    identities = {
+        other.name: run_identity(
+            book_budgets(load_config(other)), parse_strategy(f"portfolio:{other}"), **base
+        )
+        for other in sorted((ROOT / "configs").glob("portfolio-*.toml"))
+    }
+    assert {"portfolio-v2.toml", "portfolio-v2-fallback.toml"} <= set(identities)
+    assert len(set(identities.values())) == len(identities)
+
+
 def test_documented_by_hand_close_and_flat_check_call_only_the_described_endpoints(
     tmp_path, monkeypatch, capsys
 ):
