@@ -9,7 +9,7 @@ and artifacts (`artifacts/accruals-ext/`) stay local.
 
 **Verdict: FAIL.** Both pre-registered trials miss the pass rule: the 98.75% interval of the
 excess over point-in-time holding includes zero (hold 63: +182.1 bp per trade, interval -7.2
-to +409.9, Sharpe 0.88, DSR 0.56 at 423 trials; hold 21: +52.1 bp, -24.8 to +139.9, Sharpe
+to +409.9, Sharpe 0.88, DSR 0.56 at 428 trials; hold 21: +52.1 bp, -24.8 to +139.9, Sharpe
 0.79, DSR 0.44). The data, identity, mapping, consistency and coverage sections were committed
 in the commit "docs(research): family J data, identity, mapping, consistency and coverage
 before any return" (originally f0e4105; author time 2026-12-31 21:07 ET, kept by later
@@ -204,7 +204,7 @@ a control ranks among mask names only.
 
 ## Results
 
-DSR at 423 trials (ledger trials + 2) for every row; 98.75% moving-block bootstrap interval of the excess over PIT holding; 3x = pooled net at three times the costs; all per trade in bp. PBO is not estimable from two variants (the summary's CSCV value over two columns is not reported).
+DSR at 428 trials (ledger trials + 2, the ledger holding family K's five rows recorded on master while this PR was open; at run time it was 423, which gives the same two-decimal DSR for both trials) for every row; 98.75% moving-block bootstrap interval of the excess over PIT holding; 3x = pooled net at three times the costs; all per trade in bp. PBO is not estimable from two variants (the summary's CSCV value over two columns is not reported).
 
 | row | trades | net | excess | CI low | CI high | 3x | Sharpe | DSR | ledger rule |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -218,9 +218,9 @@ DSR at 423 trials (ledger trials + 2) for every row; 98.75% moving-block bootstr
 | control: hold 21, 2016-2022 only | 15,618 | +211.3 | +75.2 | -56.3 | +220.3 | +185.4 | 0.79 | 0.18 | fail |
 | control: hold 63, unmasked current constituents | 79,385 | +695.1 | +255.3 | +107.5 | +439.1 | +650.2 | 1.28 | 0.94 | pass |
 | control: hold 21, unmasked current constituents | 80,435 | +223.2 | +73.6 | +22.0 | +130.7 | +198.4 | 1.18 | 0.89 | pass |
-| control: momentum 126/21 top 10 hold 21 (data-source check) | 15,866 | +162.6 | +35.6 | -48.7 | +121.7 | +140.2 | 0.72 | 0.34 | fail |
+| control: momentum 126/21 top 10 hold 21 (data-source check) | 15,866 | +162.6 | +35.6 | -48.7 | +121.7 | +140.2 | 0.72 | 0.33 | fail |
 | control: hold 63, ranked among mask names only | 70,505 | +532.8 | +162.1 | +22.8 | +334.5 | +496.3 | 1.02 | 0.73 | pass |
-| control: hold 21, ranked among mask names only | 71,809 | +171.2 | +44.3 | -2.8 | +100.3 | +147.9 | 0.93 | 0.63 | fail |
+| control: hold 21, ranked among mask names only | 71,809 | +171.2 | +44.3 | -2.8 | +100.3 | +147.9 | 0.93 | 0.62 | fail |
 
 Excess over PIT holding per calendar year (bp per trade):
 
@@ -268,7 +268,7 @@ Ranking universe (review finding c). The trials rank every panel name with a val
 - Survivorship still inflates: the unmasked current-constituent control reaches Sharpe 1.28 and
   DSR 0.94 at hold 63, against 0.88 and 0.56 for the trial.
 - Data-source check: momentum 126/21 top 10 hold 21 under the mask gives +35.6 bp (interval
-  -48.7 to +121.7, DSR 0.34), in line with family I's +55 bp (-21 to +138) on 2001-2022. The
+  -48.7 to +121.7, DSR 0.33), in line with family I's +55 bp (-21 to +138) on 2001-2022. The
   Tiingo panel does not change momentum's picture.
 
 ## Disclosures and limitations

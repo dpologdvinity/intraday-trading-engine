@@ -727,6 +727,29 @@ on 2026-12-30.
   the five ledger rows once. Results: docs/index-timing-results.md.
 
 
+## 2026-12-31: low accruals on the extended, survivorship-reduced panel 2010-2022 (family J)
+
+- Idea: low accruals was the one rule left standing under point-in-time membership (family H,
+  2016-2022: +293 bp per trade, DSR 0.60). Extend its sample to 2010-2022 with prices and
+  fundamentals that include companies that later left the index, without changing the rule
+  (docs/specs/2026-12-31-accruals-extended-panel-preregistration.md, issue #80).
+- Method: SEC Financial Statement Data Sets 2009q1-2022q4 (71,677 10-Ks) through the unchanged
+  companyfacts fiscal-table rules; Tiingo 2010-2015 prices stitched to SIP 2016-2022 (611 names);
+  SPY-snapshot membership 2010-2015 and Wikipedia intervals 2016-2022; identity per member year
+  against Tiingo names and SEC registrants (89 member years excluded, 12 rename overrides); one CIK
+  per symbol and year. FSDS agreed with companyfacts on 99.85% of 4,091 paired fiscal years. The
+  coverage and consistency sections were committed before any return.
+- Result: both trials fail. Hold 63: +182.1 bp excess, interval -7.2 to +409.9, Sharpe 0.88, DSR 0.56
+  at 428 trials. Hold 21: +52.1 bp, -24.8 to +139.9, DSR 0.44. Controls: 2010-2015 +108.6 bp
+  (interval includes zero); 2016-2022 +247.4 bp (interval includes zero, unlike family H); ranked
+  among members only, hold 63 passes the ledger rule at DSR 0.73; unmasked current constituents
+  reach DSR 0.94 (survivorship). The trial's whole-panel ranking keeps only 9 to 22 names a day.
+  Momentum 126/21 on the same panel: +35.6 bp, in line with family I.
+- Decision: per the pre-registration, a fail means the accruals edge is treated as a 2016-2022
+  artefact and the live run falls back to the trend-filtered holding sleeve only. Whether to
+  pre-register a members-only ranking re-test is the controller's call. Ledger rows are recorded
+  once by the controller. Results: docs/accruals-extended-panel-results.md.
+
 ## 2027-01-01: forward-test power plan for the portfolio-v2 accruals sleeve
 
 - Idea: before the 2027-01-05 start, quantify what the paper run can prove, using the audited
@@ -742,27 +765,3 @@ on 2026-12-30.
 - Decision: the 30-session paper graduation proves operational soundness, not edge; looks at 23,
   40 and 56 monthly outcomes with the plan's success and futility thresholds; an equal-weight
   comparator for live sessions must exist before the first look.
-
-## 2026-12-31: low accruals on the extended, survivorship-reduced panel 2010-2022 (family J)
-
-- Idea: low accruals was the one rule left standing under point-in-time membership (family H,
-  2016-2022: +293 bp per trade, DSR 0.60). Extend its sample to 2010-2022 with prices and
-  fundamentals that include companies that later left the index, without changing the rule
-  (docs/specs/2026-12-31-accruals-extended-panel-preregistration.md, issue #80).
-- Method: SEC Financial Statement Data Sets 2009q1-2022q4 (71,677 10-Ks) through the unchanged
-  companyfacts fiscal-table rules; Tiingo 2010-2015 prices stitched to SIP 2016-2022 (611 names);
-  SPY-snapshot membership 2010-2015 and Wikipedia intervals 2016-2022; identity per member year
-  against Tiingo names and SEC registrants (89 member years excluded, 12 rename overrides); one CIK
-  per symbol and year. FSDS agreed with companyfacts on 99.85% of 4,091 paired fiscal years. The
-  coverage and consistency sections were committed before any return.
-- Result: both trials fail. Hold 63: +182.1 bp excess, interval -7.2 to +409.9, Sharpe 0.88, DSR 0.56
-  at 423 trials. Hold 21: +52.1 bp, -24.8 to +139.9, DSR 0.44. Controls: 2010-2015 +108.6 bp
-  (interval includes zero); 2016-2022 +247.4 bp (interval includes zero, unlike family H); ranked
-  among members only, hold 63 passes the ledger rule at DSR 0.73; unmasked current constituents
-  reach DSR 0.94 (survivorship). The trial's whole-panel ranking keeps only 9 to 22 names a day.
-  Momentum 126/21 on the same panel: +35.6 bp, in line with family I.
-- Decision: per the pre-registration, a fail means the accruals edge is treated as a 2016-2022
-  artefact and the live run falls back to the trend-filtered holding sleeve only. Whether to
-  pre-register a members-only ranking re-test is the controller's call. Ledger rows are recorded
-  once by the controller. Results: docs/accruals-extended-panel-results.md.
-
