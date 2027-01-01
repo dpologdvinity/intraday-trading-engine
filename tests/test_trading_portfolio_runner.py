@@ -1773,7 +1773,7 @@ def test_documented_by_hand_close_and_flat_check_call_only_the_described_endpoin
     blocks = re.findall(r"<<'PY'\n(.*?)\n[ \t]*PY\n", section, flags=re.DOTALL)
     assert len(blocks) == 3  # list, close, flat check
     calls = []
-    held = [{"symbol": "AMD", "qty": "0.1"}]
+    held = [{"symbol": "AMD", "qty": "0.1"}, {"symbol": "KO", "qty": "0.2"}]
 
     class Client:
         def __init__(self, mode):
@@ -1787,10 +1787,10 @@ def test_documented_by_hand_close_and_flat_check_call_only_the_described_endpoin
                 return []
             if (method, path) == ("GET", "/v2/account"):
                 return {"cash": "100256.00"}
-            if (method, path) == ("DELETE", "/v2/positions?cancel_orders=true"):
-                closed = [{"symbol": p["symbol"], "status": 200} for p in held]
-                held.clear()
-                return closed
+            if method == "DELETE" and path.startswith("/v2/positions/"):
+                symbol = path.rsplit("/", 1)[1]
+                held[:] = [p for p in held if p["symbol"] != symbol]
+                return {"symbol": symbol, "side": "sell", "type": "market"}  # the closing order
             raise AssertionError((method, path))
 
     monkeypatch.setattr(broker_module, "AlpacaClient", Client)
@@ -1801,13 +1801,15 @@ def test_documented_by_hand_close_and_flat_check_call_only_the_described_endpoin
         runpy.run_path(str(script))  # imports the patched `hft.broker.AlpacaClient`
         outputs.append(capsys.readouterr().out)
     assert calls == [
-        ("GET", "/v2/positions"),  # the list before anything is closed
-        ("DELETE", "/v2/positions?cancel_orders=true"),
-        ("GET", "/v2/positions"),
+        ("GET", "/v2/positions"),  # block 1: the list, before anything is closed
+        ("GET", "/v2/positions"),  # block 2 closes every listed position, one market order each
+        ("DELETE", "/v2/positions/AMD"),
+        ("DELETE", "/v2/positions/KO"),
+        ("GET", "/v2/positions"),  # block 3: the flat check
         ("GET", "/v2/orders?status=open&limit=500"),
         ("GET", "/v2/account"),
     ]
-    assert "[('AMD', '0.1')]" in outputs[0]
+    assert "[('AMD', '0.1'), ('KO', '0.2')]" in outputs[0]
     assert outputs[-1].strip() == "0 positions, 0 open orders, cash 100256.00"
 
 
