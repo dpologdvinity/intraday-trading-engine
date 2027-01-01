@@ -690,7 +690,7 @@ on 2026-12-30.
   fourteen reachable strategy classes, small-quant earnings); the controller assembled the memo
   from their reports after the coordinating agent failed (docs/research/2026-12-31-small-capital-trading-survey.md).
 - Result: persistent retail day-trading winners are about one percent; HFT profit comes from
-  latency and queue position behind about $8,000-$24,000 a month of connectivity; FINRA replaced
+  latency and queue position behind about $11,000-$24,000 a month per exchange connection; FINRA replaced
   the pattern day trader rule on 2026-06-04 (no $25,000 minimum), which removes the legal barrier
   to rapid small-account trading but none of the economics; the only reachable class with a
   documented losing counterparty is prediction-market making; crypto carry yields 3-5% in 2026;
