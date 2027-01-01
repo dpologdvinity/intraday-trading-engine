@@ -308,3 +308,29 @@ def test_coverage_against_kaggle(tmp_path):
         "last_date": "2017-11-10",
         "rows": 2,
     }
+
+
+def test_entries_record_their_requested_window_and_older_entries_are_backfilled(tmp_path):
+    """The manifest's global start/end describe only the latest run, so each entry keeps its own.
+
+    Entries written before per-entry windows existed inherit the global values they were
+    downloaded with, before a run with another start overwrites those globals.
+    """
+    known = tiingo.supported_index(_table(SUPPORTED_ROWS))
+    client, _, _ = _client([json.dumps(_price_rows(["2020-01-02"])).encode()])
+    manifest = tiingo.download_daily(client, ["AAPL"], tmp_path, supported=known)
+    entry = manifest["symbols"]["AAPL"]
+    assert (entry["requested_start"], entry["requested_end"]) == (tiingo.DEFAULT_START, None)
+    saved = json.loads((tmp_path / "manifest.json").read_text())
+    for key in ("requested_start", "requested_end"):  # an entry from before this field
+        del saved["symbols"]["AAPL"][key]
+    (tmp_path / "manifest.json").write_text(json.dumps(saved))
+    client, _, _ = _client([json.dumps(_price_rows(["1993-01-29", "1993-02-01"])).encode()])
+    manifest = tiingo.download_daily(client, ["SPY"], tmp_path, start="1993-01-01", supported=known)
+    assert manifest["start"] == "1993-01-01"
+    assert manifest["symbols"]["SPY"]["requested_start"] == "1993-01-01"
+    assert manifest["symbols"]["SPY"]["requested_end"] is None
+    assert manifest["symbols"]["AAPL"]["requested_start"] == tiingo.DEFAULT_START
+    assert manifest["symbols"]["AAPL"]["requested_end"] is None
+    saved = json.loads((tmp_path / "manifest.json").read_text())
+    assert saved["symbols"]["AAPL"]["requested_start"] == tiingo.DEFAULT_START

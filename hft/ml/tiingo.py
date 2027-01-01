@@ -316,11 +316,21 @@ def rows_to_table(rows: Sequence[dict]):
     return pa.table(columns, schema=PRICE_SCHEMA)
 
 
-def _entry(table, path: Path, ticker: str, info: dict[str, str] | None) -> dict:
+def _entry(
+    table,
+    path: Path,
+    ticker: str,
+    info: dict[str, str] | None,
+    start: str | None = None,
+    end: str | None = None,
+) -> dict:
+    """One manifest entry; `start`/`end` are the request window this symbol was fetched with."""
     dates = table.column("date")
     entry = {
         "ticker": ticker,
         "file": path.name,
+        "requested_start": start,
+        "requested_end": end,
         "rows": table.num_rows,
         "suspect": table.num_rows < MIN_ROWS,
         "first_date": dates[0].as_py().isoformat() if table.num_rows else None,
@@ -368,9 +378,16 @@ def download_daily(
       and symbols missing from the cache are left out of the manifest.
     * The manifest is flushed every `MANIFEST_EVERY` symbols and at the end (also when a
       KeyboardInterrupt or other error aborts the loop), so a rerun resumes.
+    * The global `start`/`end` describe only the latest run, so every entry records its own
+      `requested_start`/`requested_end`. Entries written before that field existed inherit
+      the global values they were downloaded with, before this run overwrites them.
     """
     root = Path(root)
     manifest = load_manifest(root)
+    if "start" in manifest:
+        for old in manifest["symbols"].values():
+            old.setdefault("requested_start", manifest["start"])
+            old.setdefault("requested_end", manifest.get("end"))
     manifest.update({"start": start, "end": end, "source": f"https://{API_HOST}/tiingo/daily"})
     done = 0
     try:
@@ -414,7 +431,8 @@ def download_daily(
             temp = path.with_name(f".{path.name}.tmp")
             pq.write_table(table, temp)
             temp.replace(path)
-            manifest["symbols"][symbol] = _entry(table, path, ticker, (supported or {}).get(ticker))
+            info = (supported or {}).get(ticker)
+            manifest["symbols"][symbol] = _entry(table, path, ticker, info, start, end)
             manifest["skipped"].pop(symbol, None)
             manifest["failed"].pop(symbol, None)
             done += 1
