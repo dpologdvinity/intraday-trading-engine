@@ -24,11 +24,12 @@ by the controller, after review. Tests are synthetic and offline.
    heading, keep scheduled meetings (announcement = last day of a two-day meeting), exclude
    and count unscheduled meetings, conference calls, notation votes and cancelled meetings,
    and cache `data/fomc/dates.json` (URLs, sha256, fetch time) plus the raw pages.
-   `scripts/fomc_dates.py` runs it. Tests on synthetic HTML in `tests/test_fomc.py`.
+   `scripts/index_timing.py fomc` runs it. Tests on synthetic HTML in `tests/test_fomc.py`.
 3. **Rules and statistics.** `hft/ml/index_timing.py`: session calendar, per-session night
    and day exposure masks for the five rules and the intraday control, cost charging on
-   every position change (max(0.5 bp, half a cent / raw price) plus the harness slippage,
-   times the cost multiple), gross/net daily series, per-window trade returns, placebo
+   every position change (max(0.5 bp, half a cent / raw price) times the cost multiple; no
+   slippage term, since the spec lists only the half-spread and the floor), gross/net daily
+   series, per-window trade returns, placebo
    window draws, scoring (excess vs buy-and-hold, 98.75% block bootstrap, 3x excess,
    Sharpe, Sharpe-difference interval, DSR, per-year folds) and the CSCV PBO matrix.
    Tests in `tests/test_index_timing.py` (month-end windows with holidays, FOMC alignment,
