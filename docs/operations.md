@@ -494,11 +494,15 @@ strategy, and makes no research claim.
   09:58:59 ET), and the buy waits for one. The 2% halt and the fallback's multi-day halt block it.
 - **Sell.** When a month's decision picks the basket, SGOV is sold with a day market order first,
   in the same window, and the basket's buys wait until that sale has filled, so the sleeve never
-  holds both. A resizing session trims it back to the sleeve's capital, or tops it up when it is
-  below 75% of it.
+  holds both. A resizing session trims it back to the sleeve's capital once it is worth more than
+  2% above it (a week's accrued yield stays), or tops it up when it is below 75% of it. Sell
+  first holds across the account: the fallback rebalances before the other sleeves, and their
+  buys wait while an SGOV sale is in flight, so capital a weekly allocation moves to accruals is
+  paid from the ETF's sale.
 - **Dividends.** They arrive as `DIV` activities and the reconcile books them into the SGOV book.
-  Between the ex-date and the payment a few days later, the fallback's marks dip by about one
-  dividend (about 0.4%).
+  The ex-dividend price drop shows in the daily marks a few days before the payment is booked,
+  so the fallback's marks dip by about one dividend (about 0.4%) in between: small noise, not a
+  loss.
 - **Records.** The SGOV journal's `start` row carries `role` "cash_yield". `paper_report.py`
   labels its rows "SGOV (cash yield)", lists it under "Cash yield" instead of "Open positions"
   and leaves its round trips out of the trade totals; its yield and dividends show in the
@@ -506,6 +510,21 @@ strategy, and makes no research claim.
   in `/api/trading`, `--status` appends "cash yield"), and the sleeve's position count leaves it
   out. `--check-assets` checks SGOV with the 493 names; on 2026-12-31 it was active, tradable,
   fractionable and easy to borrow.
+- **Limits.** `cash_symbol` must be a Treasury bill or money-market ETF: the account guard and
+  the shadow rows accept its latest trade of any age (its orders still need a fresh one). The
+  latest trades come in batches of 100 names, so if the feed ever returned no latest trade for
+  it (a delisting or ticker change), the whole batch would fail and the run would make no
+  decisions until the config is fixed; `--check-assets` before a start catches a delisted
+  symbol. Before any live account funded at exactly its budget: the runner checks each buy
+  against the latest account snapshot without subtracting its other buys of the same tick, so
+  such an account could see broker rejections; the paper account's spare cash hides this.
+
+**Contingency: `configs/portfolio-v2-fallback.toml`.** The same file without the accruals sleeve
+(and so without `weight_override`): the trend-filtered fallback basket takes the whole budget and
+holds its idle capital in SGOV. Use it only if the disclosed family J amendment fails. It has its
+own run identity: run the steps below with `CONFIG=configs/portfolio-v2-fallback.toml` and the run
+name `portfolio-v2-fallback` wherever they say `portfolio-v2` (start line, cron lines, record and
+report). Its first allocator row shows the fallback at 1.0 and no other sleeve.
 
 **When.** Run it during market hours on Monday 2027-01-04, after 10:30 ET. Both runs' decision
 windows (09:31-10:30 ET) are over by then, their marks for the session are written and market

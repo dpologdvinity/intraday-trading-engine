@@ -80,7 +80,9 @@ Semantics:
   (`hft.portfolio.sleeves.accruals`).
 - `cash_symbol` (optional, fallback sleeve only; default unset = plain cash) names a Treasury
   bill ETF (`configs/portfolio-v2.toml`: SGOV) in which the fallback holds its capital while
-  its trend filter keeps it out of the market
+  its trend filter keeps it out of the market. It must be a Treasury bill or money-market ETF:
+  the runner's account guard and shadow rows accept its latest trade of any age, which is safe
+  only for a fund whose price moves by cents
   (`docs/specs/2026-12-31-cash-yield-holding-design.md`). It gets one more book,
   `(fallback, cash_symbol)`, with the sleeve's book budget, and it may not be one of the
   portfolio's `symbols` (the fallback never ranks it, and no other sleeve may hold it). The

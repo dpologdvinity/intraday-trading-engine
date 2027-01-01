@@ -36,3 +36,19 @@ comparisons in research (the cash-yield holding is a live-run feature, not a str
 - `configs/portfolio-v2.toml` sets `cash_symbol = "SGOV"` on the fallback sleeve before the
   2027-01-05 start; `--check-assets` confirms the symbol is fractionable and tradable.
 - Docs: operations guide (what the holding is, why, how it appears in records) and trading spec.
+
+## Amendment (2027-01-01, implementation and review)
+
+- The portfolio order path applies the fresh-quote check only (a last IEX trade at most 10
+  minutes old and a day limit 1% above it); it has no bid/ask spread check, and none is added
+  for the cash holding, whose spread is about one cent.
+- A read-only check found SGOV's first IEX trade of 2026-12-31 at 09:58:59 ET. The account guard
+  and the holding's shadow-row open therefore use its latest trade of any age; its orders still
+  need a fresh trade. That is why `cash_symbol` must be a Treasury bill or money-market ETF.
+- "Never exceeds its budget" is held within a 2% band: a resizing session trims the holding once
+  it is worth more than 102% of the sleeve's capital, so a week's accrued yield is not sold.
+- The buy is attempted once per session while the sleeve is out of the market and flat (a state,
+  not a one-off entry). "Sold first" holds across the account: sleeves with a cash holding
+  rebalance first, and every sleeve's buys wait while a cash holding's sale is in flight.
+- `configs/portfolio-v2-fallback.toml` is the same run without the accruals sleeve, the
+  contingency for the 2027-01-04 restructure if the family J amendment fails.

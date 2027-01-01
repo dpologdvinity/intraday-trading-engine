@@ -409,9 +409,11 @@ of the market, its capital is held in that ETF. The sleeve holds the basket or t
 the ETF is bought only once the basket books are flat, and when the basket is chosen the ETF is sold
 first, in the same trade window, while the basket's buys wait for that fill. The ETF is bought like
 an entry (a fresh trade, a day limit 1% above it; the 2% and multi-day halts block it), is trimmed
-back to the sleeve's capital in any resizing session where it is worth more, and is marked and
-guarded like any holding; only the account guard accepts its latest trade of any age, since a
-quiet ETF can go half an hour without an IEX trade. Its dividends are booked by the broker
+back to the sleeve's capital in any resizing session where it is worth more than 2% above it, and
+is marked and guarded like any holding; only the account guard and its shadow-row open accept its
+latest trade of any age, since a quiet ETF can go half an hour without an IEX trade, so it must
+be a Treasury bill or money-market ETF. Sell first holds across the account: sleeves with a cash
+holding rebalance first, and every sleeve's buys wait while its sale is in flight. Its dividends are booked by the broker
 reconcile. It is a runner feature with no research claim: the sleeve, the backtester, the
 allocator and the benchmark comparisons know nothing of it, and journals, the forward record and
 the dashboard label it "cash yield", apart from risk positions.
