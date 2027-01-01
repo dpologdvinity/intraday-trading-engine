@@ -161,8 +161,9 @@ class AlphaVantageClient:
         """`body` as CSV text, or `AlphaVantageError` carrying the API's own message.
 
         The API answers HTTP 200 with a JSON object instead of CSV: an `Error Message` key
-        means the request itself is invalid (`rejected`); a `Note` or `Information` key is a
-        quota, frequency or premium notice (`limited`, so the caller stops asking).
+        (or a plain-text line starting "Invalid") means the request itself is invalid
+        (`rejected`); a `Note` or `Information` key is a quota, frequency or premium notice
+        (`limited`, so the caller stops asking). Any other body stops the caller too.
         """
         text = body.decode("utf-8-sig", "replace")
         first = text.splitlines()[0].strip() if text.strip() else ""
@@ -172,12 +173,16 @@ class AlphaVantageClient:
             parsed = json.loads(text)
         except ValueError:
             parsed = None
-        rejected = isinstance(parsed, dict) and "Error Message" in parsed
-        limited = isinstance(parsed, dict) and not rejected
         message = ""
         if isinstance(parsed, dict):
             message = next((str(v) for v in parsed.values() if isinstance(v, str)), "")
-        message = _scrub(message or text[:120], self._token)[:160]
+        message = _scrub(message or text[:120], self._token).strip()[:160]
+        # an invalid parameter arrives as a JSON `Error Message` or, for a date before the
+        # supported range, as a plain-text "Invalid data parameter" line
+        rejected = (isinstance(parsed, dict) and "Error Message" in parsed) or (
+            parsed is None and message.lower().startswith("invalid")
+        )
+        limited = isinstance(parsed, dict) and not rejected
         raise AlphaVantageError(
             f"Alpha Vantage sent no CSV for {label}: {message}", rejected=rejected, limited=limited
         )

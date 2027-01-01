@@ -143,6 +143,14 @@ def test_json_messages_are_classified_and_scrubbed(tmp_path):
     assert not other.value.rejected and not other.value.limited
 
 
+def test_plain_text_invalid_date_line_is_a_rejection(tmp_path):
+    line = b"Invalid data parameter: please make sure the date parameter is set to 2010-01-01 or later.\r\n"
+    client, _, _, _, _ = _client(tmp_path, [line])
+    with pytest.raises(av.AlphaVantageError) as caught:
+        client.get_csv("active", "2009-12-31")
+    assert caught.value.rejected and not caught.value.limited
+
+
 def test_fetch_listings_caches_skips_cached_and_records_a_manifest(tmp_path):
     client, _, transport, _, _ = _client(tmp_path, [_csv(ROW_B), _csv(ROW_A), _csv(ROW_A)])
     cache = tmp_path / "av"
