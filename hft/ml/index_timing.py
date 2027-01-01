@@ -393,6 +393,51 @@ def placebo(
     }
 
 
+# -- quote spread sample --------------------------------------------------------------------
+
+SPREAD_YEARS = tuple(range(2016, 2023))  # Alpaca history starts in 2016; development years only
+SPREAD_MONTHS = (2, 5, 8, 11)
+SPREAD_DAY = 15
+SPREAD_WINDOWS = {"open": ((9, 31), (9, 32)), "close": ((15, 59), (16, 0))}  # New York time
+
+
+def spread_sessions(
+    calendar: np.ndarray,
+    years: Iterable[int] = SPREAD_YEARS,
+    months: Iterable[int] = SPREAD_MONTHS,
+    day: int = SPREAD_DAY,
+) -> list[date]:
+    """The sample sessions: the first session on or after `day` of each month, each year.
+
+    A fixed rule (not a random draw), chosen before any quote was read: four sessions a
+    year, spread over the year. Months without such a session are skipped.
+    """
+    calendar = np.asarray(calendar, "datetime64[D]")
+    out = []
+    for year in years:
+        for month in months:
+            first = np.datetime64(date(year, month, day), "D")
+            last = np.datetime64(date(year, month, 1), "M") + np.timedelta64(1, "M")
+            index = int(np.searchsorted(calendar, first))
+            if index < len(calendar) and calendar[index] < last.astype("datetime64[D]"):
+                out.append(date.fromisoformat(str(calendar[index])))
+    return out
+
+
+def half_spreads_bps(quotes: Sequence[dict]) -> tuple[np.ndarray, int]:
+    """Half-spread in bp of the mid for each two-sided quote, and how many were dropped.
+
+    A quote counts when its bid is positive and its ask is above the bid (Alpaca fields `bp`
+    and `ap`); one-sided, locked or crossed quotes are dropped and counted. Each quote update
+    counts once (event-weighted, not time-weighted).
+    """
+    bids = np.array([float(q.get("bp") or 0.0) for q in quotes])
+    asks = np.array([float(q.get("ap") or 0.0) for q in quotes])
+    keep = (bids > 0) & (asks > bids)
+    mid = (asks[keep] + bids[keep]) / 2
+    return (asks[keep] - bids[keep]) / 2 / mid * 1e4, int((~keep).sum())
+
+
 # -- statistics -----------------------------------------------------------------------------
 
 

@@ -5,6 +5,7 @@ statistics live in `hft/ml/index_timing.py`; the FOMC calendar in `hft/ml/fomc.p
 
     .venv/bin/python scripts/index_timing.py fomc        # fetch/cache FOMC days (no prices)
     .venv/bin/python scripts/index_timing.py check       # data checks, no returns
+    (set -a; . ~/git/hft/.env; set +a; .venv/bin/python scripts/index_timing.py spread)
     taskset -c 0-3,6-9 .venv/bin/python scripts/index_timing.py run
     .venv/bin/python scripts/index_timing.py summarize --expected 5
     .venv/bin/python scripts/index_timing.py summarize --expected 5 --record docs/research/idea-ledger.md
@@ -23,8 +24,9 @@ family's rows already there), the DSRs and the candidate flags, prints the table
 import argparse
 import json
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -43,9 +45,10 @@ FIRST_FOMC_YEAR, LAST_FOMC_YEAR = 1994, 2022
 SYMBOLS = ("SPY", "QQQ")
 POST_DECIMAL_FROM = 2002  # first full calendar year of decimal quotes (disclosed split)
 SPREAD_NOTE = (
-    "not measured: no SPY quotes are cached (data/ml and data/ml-broad hold bars only); "
-    "the spec's 0.5 bp half-spread with the half-cent floor is used as pre-registered"
+    "measured separately by `spread` (artifacts/index-timing/spread.json) from a read-only "
+    "Alpaca IEX quote sample; the spec's 0.5 bp half-spread with the half-cent floor is used"
 )
+NEW_YORK = ZoneInfo("America/New_York")
 
 
 def _default(*parts: str) -> Path:
@@ -229,6 +232,104 @@ def cmd_check(args: argparse.Namespace) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     write_json_atomic(args.out / "checks.json", checks, indent=1)
     print(json.dumps(checks, indent=1))
+    return 0
+
+
+# -- quote spread sample (read-only market data) --------------------------------------------
+
+
+def _quotes(client, symbol: str, start: datetime, end: datetime) -> list[dict]:
+    """Every IEX quote of `symbol` in [start, end) through the read-only client's pages."""
+    from hft.history import DATA_BASE, HistoryError
+
+    params = {
+        "start": start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "end": end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "feed": "iex",
+        "sort": "asc",
+        "limit": 10000,
+    }
+    rows: list[dict] = []
+    seen: set[str] = set()
+    while True:
+        payload = client.get(f"{DATA_BASE}/v2/stocks/{symbol}/quotes", params)
+        if not isinstance(payload, dict):
+            raise HistoryError("invalid quotes response")
+        rows += payload.get("quotes") or []
+        token = payload.get("next_page_token")
+        if not token:
+            return rows
+        if token in seen or len(seen) > 1000:
+            raise HistoryError("quote pagination did not end")
+        seen.add(token)
+        params = {**params, "page_token": token}
+
+
+def _spread_stats(values: np.ndarray) -> dict:
+    if not len(values):
+        return {"quotes": 0}
+    p25, p50, p75 = np.percentile(values, [25, 50, 75])
+    return {
+        "quotes": len(values),
+        "median_bp": float(p50),
+        "p25_bp": float(p25),
+        "p75_bp": float(p75),
+        "min_bp": float(values.min()),
+    }
+
+
+def cmd_spread(args: argparse.Namespace) -> int:
+    """Measure SPY's IEX half-spread near 09:31 and 15:59 on the fixed sample sessions."""
+    from hft.history import HistoryError, ReadOnlyClient
+
+    calendar = it.load_tiingo(args.tiingo / "SPY.parquet", "SPY").dates
+    sessions = it.spread_sessions(calendar)
+    client = ReadOnlyClient()  # market-data keys from the environment; never printed
+    windows, pooled = [], {name: [] for name in it.SPREAD_WINDOWS}
+    try:
+        for day in sessions:
+            for name, ((h0, m0), (h1, m1)) in it.SPREAD_WINDOWS.items():
+                start = datetime.combine(day, time(h0, m0), NEW_YORK)
+                end = datetime.combine(day, time(h1, m1), NEW_YORK)
+                values, dropped = it.half_spreads_bps(_quotes(client, "SPY", start, end))
+                pooled[name].append(values)
+                windows.append(
+                    {"date": day.isoformat(), "window": name, "dropped": dropped}
+                    | _spread_stats(values)
+                )
+    except HistoryError as error:
+        print(f"stopped: {error}", file=sys.stderr)
+        return 2
+    by_year = {}
+    for year in sorted({w["date"][:4] for w in windows}):
+        by_year[year] = {
+            name: _spread_stats(
+                np.concatenate(
+                    [v for v, d in zip(pooled[name], sessions, strict=True) if str(d)[:4] == year]
+                )
+            )
+            for name in it.SPREAD_WINDOWS
+        }
+    medians = [w["median_bp"] for w in windows if w["quotes"]]
+    result = {
+        "symbol": "SPY",
+        "feed": "iex (IEX's own top of book, not the NBBO)",
+        "sessions": [d.isoformat() for d in sessions],
+        "windows_new_york": {
+            k: [f"{a:02d}:{b:02d}" for a, b in v] for k, v in it.SPREAD_WINDOWS.items()
+        },
+        "rule": "first session on or after the 15th of Feb, May, Aug and Nov, 2016-2022",
+        "weighting": "each quote update counts once (event-weighted)",
+        "pooled": {name: _spread_stats(np.concatenate(v)) for name, v in pooled.items()},
+        "median_of_window_medians_bp": float(np.median(medians)) if medians else None,
+        "windows_without_two_sided_quotes": sum(1 for w in windows if not w["quotes"]),
+        "by_year": by_year,
+        "windows": windows,
+        "measured_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    write_json_atomic(args.out / "spread.json", result, indent=1)
+    print(json.dumps({k: result[k] for k in ("pooled", "median_of_window_medians_bp")}, indent=1))
+    print(json.dumps(by_year, indent=1))
     return 0
 
 
@@ -451,6 +552,10 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--seed", type=int, default=0)
         p.add_argument("--placebo-draws", type=int, default=it.PLACEBO_DRAWS)
         p.set_defaults(func=func)
+    q = sub.add_parser("spread", help="measure SPY's IEX half-spread (read-only market data)")
+    q.add_argument("--tiingo", type=Path, default=_default("data", "tiingo"))
+    q.add_argument("--out", type=Path, default=_default("artifacts", "index-timing"))
+    q.set_defaults(func=cmd_spread)
     s = sub.add_parser("summarize", help="print the tables; --record appends ledger rows")
     s.add_argument("--out", type=Path, default=_default("artifacts", "index-timing"))
     s.add_argument("--expected", type=int, required=True)
