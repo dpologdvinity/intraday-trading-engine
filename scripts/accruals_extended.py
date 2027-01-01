@@ -537,7 +537,7 @@ def consistency(args: argparse.Namespace, tables: dict[int, list[FiscalYear]]) -
     ciks = _companyfacts_ciks(args)
     sub, num = read_extracted(args.fsds)
     facts = annual_facts_by_cik(sub, num)
-    paired, agreeing, same_end_other_acc, only_cf = 0, 0, 0, 0
+    paired, agreeing, same_end_other_acc, only_cf, after_fsds = 0, 0, 0, 0, 0
     per_component = Counter()
     disagreements = []
     no_fsds = []
@@ -556,8 +556,10 @@ def consistency(args: argparse.Namespace, tables: dict[int, list[FiscalYear]]) -
             if other is None:
                 if year.end[:7] in ends:
                     same_end_other_acc += 1
+                elif year.filed <= "2022-12-31":
+                    only_cf += 1  # filed inside the FSDS window, yet no FSDS fiscal year
                 else:
-                    only_cf += 1
+                    after_fsds += 1  # filed after 2022q4: outside the data sets
                 continue
             paired += 1
             ok = {c: _agree(year.values[c], other.values[c]) for c in COMPONENTS}
@@ -590,7 +592,8 @@ def consistency(args: argparse.Namespace, tables: dict[int, list[FiscalYear]]) -
             c: per_component[c] / paired if paired else None for c in COMPONENTS
         },
         "companyfacts_years_same_month_other_accession": same_end_other_acc,
-        "companyfacts_years_without_fsds_year": only_cf,
+        "companyfacts_years_without_fsds_year_filed_by_2022": only_cf,
+        "companyfacts_years_filed_after_2022": after_fsds,
         "symbols_without_fsds": no_fsds,
         "disagreements": disagreements,
     }
@@ -612,6 +615,11 @@ def coverage_cmd(args: argparse.Namespace) -> int:
     has = np.isfinite(bars.opens)
     value = np.isfinite(accruals)
     verdicts = identity["verdicts"]
+    sub, _ = read_extracted(args.fsds)
+    filed_years: dict[int, set[int]] = defaultdict(set)
+    for cik, filed in zip(sub["cik"].to_pylist(), sub["filed"].to_pylist(), strict=True):
+        if cik is not None and filed:
+            filed_years[int(cik)].add(int(str(filed)[:4]))
     table = {}
     for year in ALL_YEARS:
         first, last = f"{year}-01-01", f"{year}-12-31"
@@ -625,7 +633,9 @@ def coverage_cmd(args: argparse.Namespace) -> int:
         with_bars = [s for s in members if s in col and has[rows, col[s]].any()]
         usable = [s for s in members if s in col and (mask[rows, col[s]] & has[rows, col[s]]).any()]
         with_value = [
-            s for s in members if s in col and (mask[rows, col[s]] & value[rows, col[s]]).any()
+            s
+            for s in members
+            if s in col and (mask[rows, col[s]] & has[rows, col[s]] & value[rows, col[s]]).any()
         ]
         failed = sorted(
             r["ticker"] for r in verdicts if r["year"] == year and r["identity"] is False
@@ -635,6 +645,17 @@ def coverage_cmd(args: argparse.Namespace) -> int:
             for r in verdicts
             if r["year"] == year and (r["tiingo_bars"] or r["sip_bars"]) and r["cik"] is None
         )
+        # A gap loses data only when a registrant the ticker maps to in another year filed a
+        # 10-K inside this year's window; otherwise FSDS has nothing to map (XBRL phase-in,
+        # a listing that year, a 10-K missing from the data sets).
+        gaps = [
+            t
+            for t in unmatched
+            if any(
+                {year - 1, year} & filed_years.get(c, set())
+                for c in {c for c in identity["year_cik"].get(t, {}).values() if c is not None}
+            )
+        ]
         daily_mask = (mask[rows] & has[rows]).sum(axis=1)
         daily_value = (mask[rows] & has[rows] & value[rows]).sum(axis=1)
         snapshot_rows = raw["counts"]["snapshot_rows"].get(str(year))
@@ -646,6 +667,8 @@ def coverage_cmd(args: argparse.Namespace) -> int:
             "with_accruals": len(with_value),
             "identity_failed": failed,
             "unmatched_cik": unmatched,
+            "unmatched_no_fsds_10k_in_window": [t for t in unmatched if t not in gaps],
+            "unmatched_mapping_gap": gaps,
             "mean_daily_mask_names": float(daily_mask.mean()) if rows.any() else 0.0,
             "mean_daily_mask_names_with_accruals": float(daily_value.mean()) if rows.any() else 0.0,
             "min_daily_mask_names_with_accruals": int(daily_value.min()) if rows.any() else 0,
@@ -669,7 +692,7 @@ def coverage_cmd(args: argparse.Namespace) -> int:
     write_json_atomic(args.out / "coverage.json", result, indent=2, sort_keys=True)
     head = (
         f"{'year':<6}{'rows':>6}{'members':>9}{'w/bars':>8}{'usable':>8}{'accr':>6}"
-        f"{'idfail':>7}{'nocik':>6}{'d-mask':>8}{'d-accr':>8}"
+        f"{'idfail':>7}{'nocik':>6}{'gap':>5}{'d-mask':>8}{'d-accr':>8}{'min':>5}"
     )
     _log(head)
     for year, row in table.items():
@@ -677,8 +700,10 @@ def coverage_cmd(args: argparse.Namespace) -> int:
         _log(
             f"{year:<6}{rows_cell:>6}{row['members']:>9}{row['with_bars']:>8}"
             f"{row['usable_after_mask']:>8}{row['with_accruals']:>6}{len(row['identity_failed']):>7}"
-            f"{len(row['unmatched_cik']):>6}{row['mean_daily_mask_names']:>8.1f}"
+            f"{len(row['unmatched_cik']):>6}{len(row['unmatched_mapping_gap']):>5}"
+            f"{row['mean_daily_mask_names']:>8.1f}"
             f"{row['mean_daily_mask_names_with_accruals']:>8.1f}"
+            f"{row['min_daily_mask_names_with_accruals']:>5}"
         )
     _log(
         f"exclusions: { {k: v for k, v in record.items() if k != 'low_price_member_sessions_masked'} }"

@@ -30,3 +30,6 @@ extend-exclude = [
 "wrk" = "wrk"
 # "ein" (Employer Identification Number) is a column of the SEC FSDS sub.txt table.
 "ein" = "ein"
+# Tickers in the family-J results: SIE (Siemens, missing from Tiingo) and TAK (Takeda).
+"sie" = "sie"
+"tak" = "tak"
