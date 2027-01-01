@@ -748,7 +748,11 @@ on 2026-12-30.
 - Decision: per the pre-registration, a fail means the accruals edge is treated as a 2016-2022
   artefact and the live run falls back to the trend-filtered holding sleeve only. Whether to
   pre-register a members-only ranking re-test is the controller's call. Ledger rows are recorded
-  once by the controller. Results: docs/accruals-extended-panel-results.md.
+  once by the controller. Amendment 1 (post-hoc, 2027-01-01) ranked only names with a bar on the
+  entry day: hold 63 passed below the gate (+183.8 bp, interval
+  +42.2 to +358.7, DSR 0.75 at 430 trials) and
+  hold 21 failed, so accruals stays the evidence-tier sleeve in portfolio-v2.
+  Results: docs/accruals-extended-panel-results.md.
 
 ## 2027-01-01: forward-test power plan for the portfolio-v2 accruals sleeve
 

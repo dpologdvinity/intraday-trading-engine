@@ -1,4 +1,4 @@
-# Low accruals on the extended, survivorship-reduced panel 2010-2022 (family J): results
+# Low accruals on the extended panel 2010-2022 (partially survivorship-reduced), family J: results
 
 Pre-registration: [docs/specs/2026-12-31-accruals-extended-panel-preregistration.md](specs/2026-12-31-accruals-extended-panel-preregistration.md).
 Plan: [docs/plans/2026-12-31-accruals-extended-panel.md](plans/2026-12-31-accruals-extended-panel.md).
@@ -7,7 +7,7 @@ Issue #80. Code: `hft/ml/fsds.py`, `hft/ml/cik_map.py`, `hft/ml/tiingo_panel.py`
 `configs/accruals-ext-overrides.json`. Data (`data/fsds/`, `data/tiingo/`, `data/tiingo-long/`)
 and artifacts (`artifacts/accruals-ext/`) stay local.
 
-**Verdict: FAIL.** Both pre-registered trials miss the pass rule: the 98.75% interval of the
+**Pre-registered verdict: FAIL.** Both pre-registered trials miss the pass rule: the 98.75% interval of the
 excess over point-in-time holding includes zero (hold 63: +182.1 bp per trade, interval -7.2
 to +409.9, Sharpe 0.88, DSR 0.56 at 428 trials; hold 21: +52.1 bp, -24.8 to +139.9, Sharpe
 0.79, DSR 0.44). The data, identity, mapping, consistency and coverage sections were committed
@@ -15,6 +15,15 @@ in the commit "docs(research): family J data, identity, mapping, consistency and
 before any return" (originally f0e4105; author time 2026-12-31 21:07 ET, kept by later
 rebases) before any long-panel accruals return was computed; the run started after it and
 the results were added after.
+
+**Amendment 1 (post-hoc, tradable ranking pool):** hold 63 passes below the gate
+(+183.8 bp, interval +42.2 to +358.7,
+Sharpe 1.03, DSR 0.75 at 430 trials) and hold 21 fails (interval
+-4.1 to +109.5).
+
+The survivorship reduction is weaker than the spec intended. The SPY snapshots list
+acquired companies under the acquirer's current ticker, so the 2010-2015 segment is still
+largely conditioned on survival to late 2015.
 
 ## Data
 
@@ -271,6 +280,85 @@ Ranking universe (review finding c). The trials rank every panel name with a val
   -48.7 to +121.7, DSR 0.33), in line with family I's +55 bp (-21 to +138) on 2001-2022. The
   Tiingo panel does not change momentum's picture.
 
+## Amendment 1 (post-hoc)
+
+Defined in the pre-registration's Amendment 1 (written 2027-01-01 after the pre-registered trials
+ran, committed before this run; artifacts `artifacts/accruals-ext/amendment-1/`). The two new
+trials differ from the pre-registered ones in one rule: accruals are set to missing for names
+without a bar on the entry day before the percentile. The run also uses the review's data
+corrections:
+
+- 7 member years fail identity that passed before: APO 2011-2012, COO 2012, DLTR 2010-2011 and
+  JHG 2010-2011. WBA 2010-2014 got an override (Walgreen's holding-company reorganisation).
+- 248 symbol-year cells of 25 identity-failed tickers lose their CIK
+  (UAL, RTX, BAYRY and others).
+- The stricter "ticker candidate, name matches" branch changes no assignment.
+- Identity-failed member sessions rise from 22,400 to 24,160. Usable members in 2010-2012 fall
+  to 2010 342, 2011 350, 2012 364.
+- Consistency is unchanged (99.85%).
+
+The corrections change 2,163 pick cells of the pre-registered
+construction (44,158 to 46,321 picks). The tradable pool then
+holds 52,955. The remaining gap to 25 names a day comes from
+non-members with bars, which the family-H design also ranks and masks.
+
+| year | pick cells changed by the corrections | names a day, pre-registered | after the corrections | tradable pool | share removed by the mask (tradable pool) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2010 | 194 | 21.8 | 22.6 | 22.4 | 8% |
+| 2011 | 166 | 19.4 | 20.1 | 20.1 | 20% |
+| 2012 | 330 | 14.2 | 15.6 | 15.6 | 38% |
+| 2013 | 301 | 13.8 | 15.0 | 15.0 | 40% |
+| 2014 | 321 | 14.8 | 16.0 | 16.0 | 36% |
+| 2015 | 465 | 10.0 | 11.8 | 11.9 | 53% |
+| 2016 | 171 | 12.5 | 13.2 | 15.0 | 40% |
+| 2017 | 184 | 15.8 | 16.5 | 16.8 | 33% |
+| 2018 | 3 | 11.5 | 11.5 | 15.6 | 38% |
+| 2019 | 0 | 10.1 | 10.1 | 14.5 | 42% |
+| 2020 | 0 | 11.1 | 11.1 | 15.6 | 38% |
+| 2021 | 0 | 11.3 | 11.3 | 18.7 | 25% |
+| 2022 | 28 | 9.1 | 9.2 | 13.2 | 47% |
+
+DSR at 430 trials (ledger count + 2, the two pre-registered rows recorded). PBO is not
+estimable from two variants. At 430 the pre-registered trials' DSRs stay 0.56 and 0.44.
+
+| row | trades | net | excess | CI low | CI high | 3x | Sharpe | DSR | ledger rule |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| trial 3: top 25, hold 63, tradable pool | 51,961 | +554.1 | +183.8 | +42.2 | +358.7 | +515.3 | 1.03 | 0.75 | pass |
+| trial 4: top 25, hold 21, tradable pool | 52,619 | +175.2 | +48.3 | -4.1 | +109.5 | +151.7 | 0.93 | 0.63 | fail |
+| control: PIT equal-weight holding, hold 63 (after costs) | 1,198,470 | +359.1 | -11.2 | -11.3 | -11.2 | +324.7 | 0.99 | 0.70 | fail |
+| control: PIT equal-weight holding, hold 21 (after costs) | 1,219,836 | +115.6 | -11.3 | -11.3 | -11.2 | +92.0 | 0.84 | 0.51 | fail |
+| control: hold 63, 2010-2015 only | 25,221 | +442.1 | +84.3 | -74.0 | +280.6 | +420.4 | 0.94 | 0.24 | fail |
+| control: hold 21, 2010-2015 only | 25,334 | +136.3 | +20.2 | -41.0 | +91.4 | +114.7 | 0.84 | 0.17 | fail |
+| control: hold 63, 2016-2022 only | 26,740 | +653.7 | +272.2 | +61.4 | +536.7 | +596.6 | 1.12 | 0.46 | pass |
+| control: hold 21, 2016-2022 only | 27,285 | +208.9 | +72.8 | -5.7 | +167.2 | +183.5 | 1.00 | 0.35 | fail |
+| control: hold 63, unmasked current constituents | 80,055 | +691.3 | +251.5 | +108.0 | +431.6 | +646.5 | 1.28 | 0.94 | pass |
+| control: hold 21, unmasked current constituents | 81,105 | +222.5 | +73.0 | +22.0 | +129.3 | +197.7 | 1.18 | 0.89 | pass |
+| control: momentum 126/21 top 10 hold 21 | 15,797 | +162.0 | +35.0 | -50.0 | +121.5 | +139.5 | 0.71 | 0.33 | fail |
+| control: hold 63, ranked among mask names only | 79,628 | +514.8 | +144.4 | +13.5 | +305.3 | +478.7 | 1.00 | 0.71 | pass |
+| control: hold 21, ranked among mask names only | 80,932 | +163.0 | +36.1 | -7.7 | +88.5 | +139.8 | 0.90 | 0.59 | fail |
+
+Excess over PIT holding per calendar year (bp per trade):
+
+| trial | 2010 | 2011 | 2012 | 2013 | 2014 | 2015 | 2016 | 2017 | 2018 | 2019 | 2020 | 2021 | 2022 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| accruals-top25-h63 tradable | +178 | +123 | -181 | +510 | -106 | -20 | +238 | -64 | +356 | -16 | +929 | +439 | -63 |
+| accruals-top25-h21 tradable | +16 | +29 | -37 | +168 | -46 | -9 | +87 | -40 | +78 | +35 | +251 | +115 | -26 |
+
+Reading:
+
+- Hold 63 passes the ledger rule below the gate: +183.8 bp per trade,
+  interval +42.2 to +358.7, 3x +515.3,
+  Sharpe 1.03, DSR 0.75. Per the amendment, this keeps accruals as
+  the evidence-tier sleeve in portfolio-v2, with the forward paper record deciding. It is a
+  post-hoc pass. It does not turn the pre-registered fail into a pass.
+- Hold 21 fails: interval -4.1 to +109.5. 6 of 13
+  years lose to holding at hold 63 and 5 of 13 at hold 21.
+- The extension years add no significant evidence: 2010-2015 alone fails at both holds
+  (hold 63: +84.3 bp, interval -74.0 to +280.6). 2016-2022 alone passes at hold 63 (+272.2 bp,
+  interval +61.4 to +536.7), as family H did. The amended result rests on the same years
+  family H tested, with a partly survivorship-reduced 2010-2015 added.
+- Survivorship still inflates the unmasked current-constituent control: Sharpe 1.28, DSR 0.94.
+
 ## Disclosures and limitations
 
 - As pre-registered, Tiingo supplies 2010-2015 only. Members without SIP bars have no bars after
@@ -290,4 +378,23 @@ Ranking universe (review finding c). The trials rank every panel name with a val
   a session), because fiscal-2008 10-Ks predate XBRL.
 - PBO is not estimable from two variants. The run took 77 s at 1.3 GB RSS; the panel build
   took 3 min at 0.7 GB; the FSDS extraction took 4.6 min at 1.6 GB.
-- `--record` was not run; the controller records the two ledger rows once.
+- Survivorship (review finding 2): the 2010-2015 segment is still conditioned on survival to
+  late 2015. The SPY snapshots list acquired companies under the acquirer's current ticker
+  (Genzyme under SNY, Heinz under KHC, Sprint under TMUS, EMC under DELL, Bard under BDX), so
+  those rows fail identity or have no bars. Only 1 of the 123 non-current Tiingo series
+  (CPWR) ends before 2015. In 2010, 344 of 421 members are usable (342 after Amendment 1).
+  The all-US panel now being downloaded (`data/us-all`, point-in-time listing status) is the
+  route to a real fix.
+- Delistings inside a hold: `hft/ml/hold21.py` (line 65) drops any trade whose exit open is
+  missing, so a delisting during the hold removes the trade from both the trial and the
+  benchmark.
+- Share classes: GOOG/GOOGL, NWS/NWSA and FOX/FOXA share a CIK and an accruals value, so both
+  classes can be picked at once, as in family H.
+- The September-30 snapshot is applied to the whole calendar year.
+- Residual identity case: the snapshots list old Chubb Corp. under CB for 2010-2015, but CB's
+  bars are ACE Limited's (ACE adopted the Chubb name in 2016). Names cannot separate the two,
+  so CB is left as in the pre-registered run.
+- Optional delisting sources (Massive/Polygon, Alpha Vantage) were not used; the Tiingo
+  metadata names were sufficient for the identity rules.
+- The controller records the ledger rows; `--record` was not run here. The pre-registered rows
+  are recorded; the amendment rows are to be marked post-hoc.
