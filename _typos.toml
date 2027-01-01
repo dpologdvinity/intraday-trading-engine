@@ -28,3 +28,5 @@ extend-exclude = [
 "pont" = "pont"
 # WestRock's ticker WRK (a Tiingo suspect history in the family-J extended panel).
 "wrk" = "wrk"
+# "ein" (Employer Identification Number) is a column of the SEC FSDS sub.txt table.
+"ein" = "ein"
