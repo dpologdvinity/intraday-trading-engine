@@ -15,6 +15,7 @@ Picks whose day 1 falls past the last session are dropped, and filings for names
 """
 
 from collections import defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -218,9 +219,12 @@ def evaluate_variant(
     *,
     hold: int,
     universe: np.ndarray | None = None,
+    years: Sequence[int] = DEV_YEARS,
 ) -> tuple[dict[int, FoldResult], np.ndarray, np.ndarray]:
-    """One `FoldResult` per development year 2016-2022 (years with sessions), pooled daily
-    series and dates. Entries are rows of the year; exits may read the next year's opens.
+    """One `FoldResult` per fold year in `years` (default the development years 2016-2022;
+    years without sessions are skipped), pooled daily series and dates. Entries are rows of
+    the year; exits may read the next year's opens. A longer panel (`hft.ml.long_history`)
+    passes earlier calendar years; every year must still end by 2022-12-31.
 
     `universe` (D, S) bool, when given, restricts the cost-free holding benchmark to the
     names in it on each entry date (the point-in-time universe of
@@ -249,11 +253,13 @@ def evaluate_variant(
         base = cohort_series(h1.gross, h1.valid & universe)
     daily_all = cohort_series(h1.net, picks)
     net3_all = cohort_series(h3.net, picks)
-    years = np.array([int(str(d)[:4]) for d in bars.dates])
-    rows_total = len(years)
+    if any(int(y) > int(DEV_END[:4]) for y in years):
+        raise ValueError(f"fold years must end by {DEV_END[:4]}: {sorted(years)}")
+    row_years = np.array([int(str(d)[:4]) for d in bars.dates])
+    rows_total = len(row_years)
     folds: dict[int, FoldResult] = {}
-    for year in DEV_YEARS:
-        rows = np.flatnonzero(years == year)
+    for year in years:
+        rows = np.flatnonzero(row_years == year)
         if rows.size == 0:
             continue
         used = picks[rows] & np.isfinite(h1.net[rows])
@@ -272,7 +278,7 @@ def evaluate_variant(
             },
         )
     dates = (
-        np.concatenate([np.asarray(bars.dates)[years == y] for y in folds])
+        np.concatenate([np.asarray(bars.dates)[row_years == y] for y in folds])
         if folds
         else (np.empty(0, str))
     )
