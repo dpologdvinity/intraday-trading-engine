@@ -1487,3 +1487,176 @@ def test_the_default_refresh_passes_the_stop_flag(tmp_path, monkeypatch):
     finally:
         broker.close()
     assert seen == [False, True]
+
+
+# Weight override: the forward-evidence tier (issue #81) ---------------------------------------
+
+REASON = "forward paper evidence; not research-funded"
+PIN = f'weight_override = 0.4\noverride_reason = "{REASON}"'
+WITH_OVERRIDE = CONFIG.replace("top = 2", f"top = 2\n{PIN}")
+assert WITH_OVERRIDE != CONFIG
+
+
+def test_weight_override_parses_into_the_sleeve(tmp_path):
+    from hft.portfolio.allocator import WeightOverride
+
+    path = tmp_path / "p.toml"
+    path.write_text(WITH_OVERRIDE)
+    config = load_config(path, root=tmp_path)
+    momentum = next(s for s in config.sleeves if s.name == "momentum")
+    assert momentum.override == WeightOverride(0.4, REASON)
+    assert config.fallback.override is None
+    # The two keys are not kind parameters, so they never reach the sleeve constructors.
+    assert momentum.params == {"top": 2, "fraction": 0.4}
+
+
+def _toml(text):
+    """CONFIG-based text with a second traded sleeve, for the rules across sleeves."""
+    return text.replace("momentum = 0.08", "momentum = 0.08\naccruals2 = 0.10") + (
+        '\n[[sleeves]]\nname = "accruals2"\nkind = "accruals"\nfraction = 0.3\n'
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        # Above the allocator cap (0.40), though within the sleeve's own fraction.
+        (
+            CONFIG.replace("fraction = 0.4", "fraction = 0.7").replace(
+                "top = 2", 'top = 2\nweight_override = 0.5\noverride_reason = "x"'
+            ),
+            "above the allocator cap 0.4",
+        ),
+        # Each override is within the cap, but together they are not.
+        (
+            _toml(CONFIG.replace("fraction = 0.4", "fraction = 0.3")).replace(
+                "top = 2", 'top = 2\nweight_override = 0.25\noverride_reason = "x"'
+            )
+            + 'weight_override = 0.25\noverride_reason = "x"\n',
+            "sum to 0.5, above the allocator cap 0.4",
+        ),
+        # The reason is required, and not blank.
+        (CONFIG.replace("top = 2", "top = 2\nweight_override = 0.4"), "needs an override_reason"),
+        (
+            CONFIG.replace("top = 2", 'top = 2\nweight_override = 0.4\noverride_reason = "  "'),
+            "override_reason must not be empty",
+        ),
+        (
+            CONFIG.replace("top = 2", 'top = 2\noverride_reason = "why"'),
+            "override_reason without a weight_override",
+        ),
+        # The weight itself.
+        (
+            CONFIG.replace("top = 2", 'top = 2\nweight_override = 0\noverride_reason = "x"'),
+            r"weight_override must be in \(0, 1\]",
+        ),
+        (
+            CONFIG.replace("top = 2", 'top = 2\nweight_override = "0.4"\noverride_reason = "x"'),
+            "weight_override must be a number",
+        ),
+        # The sleeve's own fraction would clip it silently.
+        (
+            CONFIG.replace("fraction = 0.4", "fraction = 0.3").replace(
+                "top = 2", 'top = 2\nweight_override = 0.35\noverride_reason = "x"'
+            ),
+            "above its fraction 0.3",
+        ),
+        # The fallback takes the remainder; a series sleeve holds nothing.
+        (
+            CONFIG.replace("names = 2", 'names = 2\nweight_override = 0.2\noverride_reason = "x"'),
+            "fallback sleeve takes the allocator's remainder",
+        ),
+        (
+            CONFIG
+            + '\n[[sleeves]]\nname = "idea"\nkind = "series"\nvalidation_series = "series/idea"\n'
+            + 'weight_override = 0.1\noverride_reason = "x"\n',
+            "holds nothing",
+        ),
+    ],
+    ids=[
+        "above-the-cap",
+        "sum-above-the-cap",
+        "missing-reason",
+        "blank-reason",
+        "reason-without-weight",
+        "zero-weight",
+        "text-weight",
+        "above-its-fraction",
+        "on-the-fallback",
+        "on-a-series-sleeve",
+    ],
+)
+def test_bad_weight_overrides_are_rejected_at_load(tmp_path, text, message):
+    path = tmp_path / "bad.toml"
+    path.write_text(text)
+    with pytest.raises((ValueError, TypeError), match=message):
+        load_config(path, root=tmp_path)
+
+
+def test_overrides_exactly_at_the_cap_load(tmp_path):
+    two = _toml(CONFIG.replace("fraction = 0.4", "fraction = 0.3")).replace(
+        "top = 2", 'top = 2\nweight_override = 0.2\noverride_reason = "x"'
+    )
+    path = tmp_path / "two.toml"
+    path.write_text(two + 'weight_override = 0.2\noverride_reason = "y"\n')
+    config = load_config(path, root=tmp_path)
+    assert [s.override.weight for s in config.sleeves if s.override] == [0.2, 0.2]
+    # A smaller allocator cap tightens the same file.
+    path.write_text(two + 'weight_override = 0.2\noverride_reason = "y"\n[allocator]\ncap = 0.3\n')
+    with pytest.raises(ValueError, match="sum to 0.4, above the allocator cap 0.3"):
+        load_config(path, root=tmp_path)
+
+
+def test_a_weight_override_changes_the_run_identity(tmp_path):
+    from hft.trading.command import run_identity
+
+    base = {
+        "daily_loss": 0.02,
+        "max_drawdown": 0.05,
+        "max_spread_bps": 10.0,
+        "engine": "python",
+        "engine_version": "1",
+        "feed": "iex",
+    }
+    identities = []
+    for name, text in (("plain", CONFIG), ("pinned", WITH_OVERRIDE)):
+        path = tmp_path / f"{name}.toml"
+        path.write_text(text)
+        budgets = book_budgets(load_config(path, root=tmp_path))
+        identities.append(
+            (budgets, run_identity(budgets, parse_strategy(f"portfolio:{path}"), **base))
+        )
+    # The books and budgets are the same: only the file's bytes tell the two runs apart.
+    assert identities[0][0] == identities[1][0]
+    assert identities[0][1] != identities[1][1]
+
+
+def test_a_weight_override_sizes_the_sleeve_and_is_logged(tmp_path):
+    (tmp_path / "portfolio.toml").write_text(WITH_OVERRIDE)
+    write_series(tmp_path, PROBATION_SERIES)  # evidence alone would give probation: 5%
+    clock = Clock(PRE_OPEN)
+    exchange = Exchange(clock, quotes)
+    broker, runner, _ = make(tmp_path, clock, exchange)
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    (row,) = allocator_rows(tmp_path)
+    assert row["weights"]["momentum"] == 0.4 and row["reasons"] == {"momentum": "override"}
+    assert row["overrides"] == {"momentum": {"weight_override": 0.4, "override_reason": REASON}}
+    assert row["evidence"]["applied_weights"] == pytest.approx({"momentum": 0.4, "fallback": 0.6})
+    assert broker.extra["portfolio"]["weights"] == pytest.approx({"momentum": 0.4, "fallback": 0.6})
+    # Sized from the pinned weight: 0.5 of 0.40 x 1000 (probation would be 0.5 of 0.05 x 1000).
+    order = next(iter(exchange.orders.values()))
+    notional = Decimal(order["qty"]) * Decimal(order["limit_price"])
+    assert Decimal("199.5") < notional <= Decimal(200)
+    marks = [r for r in rows(tmp_path, "momentum", "AAPL") if r.get("sleeve_capital")]
+    assert [(r["session"], r["sleeve_capital"]) for r in marks] == [("2025-01-06", "400.00")]
+
+
+def test_an_evidence_only_run_writes_the_original_allocator_row(tmp_path):
+    write_series(tmp_path, PROBATION_SERIES)
+    clock = Clock(PRE_OPEN)
+    broker, runner, _ = make(tmp_path, clock, Exchange(clock, quotes))
+    run(broker, runner, DAY1.open_ns + 5 * MINUTE)
+    (row,) = allocator_rows(tmp_path)
+    assert set(row) == {"session", "weights", "fallback", "reasons", "evidence"}
+    assert row["reasons"] == {"momentum": "probation"}
+    assert row["weights"]["momentum"] == pytest.approx(0.05)
