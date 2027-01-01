@@ -287,10 +287,36 @@ def read_sub(zip_path: Path, quarter: str, *, form: str = FORM) -> pa.Table:
     return table.append_column("quarter", pa.array([quarter] * table.num_rows, pa.string()))
 
 
-def _num_blocks(zip_path: Path, block_size: int = BLOCK_SIZE) -> Iterator[pa.RecordBatch]:
+class QuotedSegmentRows:
+    """`invalid_row_handler` for `num.txt`: skip the rows whose quoted `segments` value holds
+    tab characters (the parser runs with quoting off, so such a row has too many columns).
+
+    They are dimensioned facts (a non-empty `segments`), which the extraction excludes
+    anyway; they are counted in `skipped`. Any other malformed row raises."""
+
+    def __init__(self) -> None:
+        self.skipped = 0
+
+    def __call__(self, row) -> str:
+        fields = (row.text or "").split("\t")
+        if len(fields) > 7 and fields[6].startswith('"'):
+            self.skipped += 1
+            return "skip"
+        return "error"
+
+
+def _num_blocks(
+    zip_path: Path, block_size: int = BLOCK_SIZE, handler: QuotedSegmentRows | None = None
+) -> Iterator[pa.RecordBatch]:
     """Stream `num.txt` as record batches of `NUM_COLUMNS` (qtrs int64, value float64)."""
-    read, parse, convert = _options(NUM_COLUMNS, {"qtrs": pa.int64(), "value": pa.float64()})
+    _, parse, convert = _options(NUM_COLUMNS, {"qtrs": pa.int64(), "value": pa.float64()})
     read = pacsv.ReadOptions(block_size=block_size)
+    parse = pacsv.ParseOptions(
+        delimiter="\t",
+        quote_char=False,
+        newlines_in_values=False,
+        invalid_row_handler=handler or QuotedSegmentRows(),
+    )
     with zipfile.ZipFile(zip_path) as archive, archive.open(_member(archive, "num.txt")) as fh:
         reader = pacsv.open_csv(
             io.BufferedReader(fh, CHUNK),  # a buffered stream over the deflated member
@@ -331,14 +357,18 @@ def select_num(batch: pa.RecordBatch | pa.Table, adsh: pa.Array) -> pa.Table:
     return out.select(["adsh", "tag", "version", "ddate", "qtrs", "uom", "value"])
 
 
-def read_num(zip_path: Path, adsh: pa.Array, *, block_size: int = BLOCK_SIZE) -> pa.Table:
-    """The kept `num.txt` rows of one zip, streamed block by block."""
-    parts = [select_num(batch, adsh) for batch in _num_blocks(zip_path, block_size)]
+def read_num(
+    zip_path: Path, adsh: pa.Array, *, block_size: int = BLOCK_SIZE
+) -> tuple[pa.Table, int]:
+    """`(kept rows, skipped rows)` of one zip's `num.txt`, streamed block by block; the
+    skipped rows are the quoted-segments rows of `QuotedSegmentRows`."""
+    handler = QuotedSegmentRows()
+    parts = [select_num(batch, adsh) for batch in _num_blocks(zip_path, block_size, handler)]
     if not parts:
         empty = {c: pa.array([], pa.string()) for c in ("adsh", "tag", "version", "ddate")}
         empty |= {"qtrs": pa.array([], pa.int64()), "uom": pa.array([], pa.string())}
-        return pa.table(empty | {"value": pa.array([], pa.float64())})
-    return pa.concat_tables(parts)
+        return pa.table(empty | {"value": pa.array([], pa.float64())}), handler.skipped
+    return pa.concat_tables(parts), handler.skipped
 
 
 def extract(
@@ -360,11 +390,13 @@ def extract(
         if not path.exists():
             raise FsdsError(f"{path} is missing; run the download first")
         sub = read_sub(path, quarter)
-        num = read_num(path, sub["adsh"].combine_chunks(), block_size=block_size)
+        num, skipped = read_num(path, sub["adsh"].combine_chunks(), block_size=block_size)
         num = num.append_column("quarter", pa.array([quarter] * num.num_rows, pa.string()))
         subs.append(sub)
         nums.append(num)
         counts[quarter] = {"sub_10k": sub.num_rows, "num_kept": num.num_rows}
+        if skipped:
+            counts[quarter]["num_skipped_quoted_segments"] = skipped
         log(f"{quarter}: {sub.num_rows} 10-K submissions, {num.num_rows} facts kept")
     sub_all = pa.concat_tables(subs) if subs else None
     num_all = pa.concat_tables(nums) if nums else None

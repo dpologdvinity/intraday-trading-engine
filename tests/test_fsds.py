@@ -113,6 +113,7 @@ def _quarter(tmp_path: Path) -> Path:
         _num_row(K1, "Assets", "20191231", 0, 9, uom="EUR"),  # not USD
         _num_row(K1, "Assets", "20191231", 0, 11, version=K1),  # custom tag
         _num_row(K1, "Liabilities", "20191231", 0, 400),  # tag outside the concepts
+        _num_row(K1, "Assets", "20191231", 0, 3, seg='"Investment=X\tName\tTerms;"'),  # tabs
         _num_row(Q1, "Assets", "20200331", 0, 1100),  # a 10-Q fact: dropped
         _num_row(A1, "Assets", "20191231", 0, 999),  # a 10-K/A fact: dropped
     ]
@@ -140,7 +141,8 @@ def test_read_sub_keeps_only_10k(tmp_path):
 def test_read_num_filters_and_streams(tmp_path, block_size):
     path = _quarter(tmp_path)
     sub = fsds.read_sub(path, "2020q1")
-    num = fsds.read_num(path, sub["adsh"].combine_chunks(), block_size=block_size)
+    num, skipped = fsds.read_num(path, sub["adsh"].combine_chunks(), block_size=block_size)
+    assert skipped == 1  # the quoted-segments row with tabs
     kept = sorted(zip(num["tag"].to_pylist(), num["ddate"].to_pylist(), num["value"].to_pylist()))
     assert kept == [
         ("Assets", "20181231", 900.0),
@@ -157,7 +159,11 @@ def test_extract_and_fiscal_table(tmp_path):
     raw.mkdir()
     _quarter(raw)
     result = fsds.extract(raw, tmp_path / "out", ["2020q1"])
-    assert result["quarters"]["2020q1"] == {"sub_10k": 1, "num_kept": 6}
+    assert result["quarters"]["2020q1"] == {
+        "sub_10k": 1,
+        "num_kept": 6,
+        "num_skipped_quoted_segments": 1,
+    }
     sub, num = fsds.read_extracted(tmp_path / "out")
     facts = fsds.annual_facts_by_cik(sub, num, since=date(2007, 1, 1))
     tables = fsds.fiscal_tables(facts)
@@ -256,3 +262,10 @@ def test_select_num_on_empty_table():
     empty = empty.set_column(4, "qtrs", pa.array([], pa.int64()))
     empty = empty.set_column(8, "value", pa.array([], pa.float64()))
     assert fsds.select_num(empty, pa.array([K1])).num_rows == 0
+
+
+def test_other_malformed_rows_still_raise(tmp_path):
+    bad = _num_row(K1, "Assets", "20191231", 0, 1) + "\textra"  # 11 columns, no quotes
+    path = _zip(tmp_path / "bad.zip", [_sub_row(K1, 1, "ACME", "10-K", "20200220")], [bad])
+    with pytest.raises(Exception, match="column"):
+        fsds.read_num(path, pa.array([K1]))
