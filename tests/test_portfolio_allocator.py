@@ -352,7 +352,7 @@ def test_weight_override_is_a_frozen_float():
     item = WeightOverride(1, FORWARD)
     assert item.weight == 1.0 and isinstance(item.weight, float)
     with pytest.raises(FrozenInstanceError):
-        item.weight = 0.2  # type: ignore[misc]
+        item.weight = 0.2
 
 
 def test_evidence_only_allocations_ignore_an_empty_overrides_argument():
