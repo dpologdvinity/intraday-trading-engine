@@ -75,11 +75,16 @@ buys wait until that sale has filled, all in the same trade window. Unlike a dec
 entries, the ETF buy is a state, not a one-off: it is attempted once per session whenever the
 sleeve is out of the market and flat, so a buy cancelled at the end of the window is sent
 again in the next session. The 2% halt and the sleeve's multi-day halt block it like any
-entry. In a resizing session the holding is trimmed back to the capital whenever it is worth
-more (no 25% band above: it never stays above the sleeve's budget) and topped up below 75% of
-it, like any holding. It is marked, guarded, journaled (its journal's `start` row carries
-`role` "cash_yield") and shadow-tracked like any holding, except that the account guard marks it
-at its latest trade of any age: the ETF can go half an hour without an IEX trade, and a fresh
+entry. In a resizing session the holding is trimmed back to the capital once it is worth more
+than 2% above it (`CASH_TRIM_BAND`, instead of the 25% band: it stays within the sleeve's
+budget, yet a week's accrued yield is not sold every Monday) and topped up below 75% of it,
+like any holding. Sell first holds across the account too: sleeves with a cash holding
+rebalance first in each step, and every sleeve's buys (entries and top-ups) wait while a cash
+holding's sale is in flight (`_buy_waits`), so capital a weekly allocation moves from the
+fallback to another sleeve is paid from the ETF's sale, not from cash the account may not have.
+It is marked, guarded, journaled (its journal's `start` row carries `role` "cash_yield") and
+shadow-tracked like any holding, except that the account guard and its shadow row's open use
+its latest trade of any age: the ETF can go half an hour without an IEX trade, and a fresh
 trade is required only for its orders. Dividends reach its book through the broker's
 reconcile. Without `cash_symbol` nothing here changes.
 
@@ -212,6 +217,10 @@ WEIGHT_TOLERANCE = 1e-9
 # Half-spread estimate of a cash symbol for shadow costs: 0 leaves the half-cent floor of
 # `hft.ml.fills.half_spread_bps`, the real one-cent spread of a ~$100 Treasury bill ETF.
 CASH_HALF_SPREAD_BPS = 0.0
+# A cash holding worth more than 102% of its sleeve's capital is trimmed on a resizing session:
+# tight enough to keep the sleeve inside its budget, loose enough to leave a week's accrued
+# yield alone (about $4 on $4,750) instead of selling it every Monday.
+CASH_TRIM_BAND = Decimal("0.02")
 
 
 class ShadowOrderError(BrokerIntegrityError):
@@ -561,6 +570,7 @@ class PortfolioRunner(OvernightRunner):
             self.half_spreads[symbol] = CASH_HALF_SPREAD_BPS
         # Every symbol the run needs a latest trade for: the portfolio's and the cash holdings.
         self.quote_symbols = tuple(dict.fromkeys((*portfolio.symbols, *self.cash_symbols.values())))
+        self.cash_keys: list[BookKey] = sorted(self.cash_symbols.items())
         # Weekly companyfacts refresh for traded accruals sleeves (`_fundamentals_step`);
         # `fundamentals(root, symbols, ciks, *, since)` returns a `RefreshReport`.
         self.earnings_root = EARNINGS_ROOT
@@ -568,6 +578,9 @@ class PortfolioRunner(OvernightRunner):
         self.fundamentals = fundamentals if fundamentals is not None else _edgar_refresh
         self.refresher: FundamentalsRefresher | None = None
         self.traders = {s.name: self._make_sleeve(s) for s in portfolio.sleeves if s.traded}
+        # Sleeves with a cash holding rebalance first, so its trims go out before any other
+        # sleeve's buys (sell first across the account); otherwise the config's order.
+        self.rebalance_order = sorted(self.traders, key=lambda name: name not in self.cash_symbols)
         self.keys: list[BookKey] = sorted(broker.books)
         expected = {
             (s.name, symbol)
@@ -753,6 +766,24 @@ class PortfolioRunner(OvernightRunner):
         targets = decision["targets"]
         cash = self.cash_symbols.get(sleeve)
         return {cash: 1.0} if cash is not None and not targets else targets
+
+    def _cash_sale_pending(self) -> bool:
+        """True while any cash holding has a sale in flight (a trim or an exit)."""
+        for key in self.cash_keys:
+            order = self._book(key).pending
+            if order is not None and order.intent.side == "sell":
+                return True
+        return False
+
+    def _buy_waits(self, sleeve, symbol) -> bool:
+        """True while a buy must wait for a cash holding to be sold first.
+
+        The sleeve's own swap (`_swap_pending`), and, across the account, any cash holding's
+        sale in flight: a weekly allocation that moves capital from the fallback to another
+        sleeve trims the cash holding, and the other sleeve's buys (entries and top-ups) wait
+        for that fill, because an account funded at exactly its budget has no other cash.
+        """
+        return self._swap_pending(sleeve, symbol) or self._cash_sale_pending()
 
     def _swap_pending(self, sleeve, symbol) -> bool:
         """True while a buy of `symbol` must wait for the sleeve's other side to be sold.
@@ -1164,6 +1195,12 @@ class PortfolioRunner(OvernightRunner):
             self.retry_after[key] = self.clock() + PRICE_RETRY_NS
             return None
         opens = {s: p for s in symbols if (p := self._fresh_price(s, now)) is not None}
+        for symbol in self.cash_symbols.values():
+            if symbol not in opens and symbol in self.last_prices:
+                # A T-bill ETF can go half an hour without an IEX trade: its latest trade of
+                # any age prices its shadow row (as in the account guard), so a shadow record
+                # has no gap. It never enters the bars.
+                opens[symbol] = self.last_prices[symbol][0]
         try:
             today = with_today_open(self.bars, {s: float(p) for s, p in opens.items()}, sid)
         except ValueError as error:
@@ -1472,9 +1509,9 @@ class PortfolioRunner(OvernightRunner):
             price = self.last_prices[key[1]][0]
             want = Decimal(str(weight)) * capital
             held = position * price
-            # A risk holding drifts inside the band (issue #32); the cash holding is never
-            # left above the sleeve's capital.
-            ceiling = want if self._is_cash(key) else want * (1 + TRIM_BAND)
+            # A risk holding drifts inside the band (issue #32); the cash holding is trimmed back
+            # to the sleeve's capital once it is worth more than `CASH_TRIM_BAND` above it.
+            ceiling = want * (1 + (CASH_TRIM_BAND if self._is_cash(key) else TRIM_BAND))
             if resized and held > ceiling and held - want >= MINIMUM_NOTIONAL:
                 quantity = ((held - want) / price).quantize(QUANTITY_STEP, ROUND_DOWN)
                 if 0 < quantity <= position and (name, key[1], sid, "trim") not in self.attempted:
@@ -1508,7 +1545,7 @@ class PortfolioRunner(OvernightRunner):
                 entered.append(symbol)
                 self.broker.save()
                 continue
-            if self.clock() < self.retry_after.get(key, 0) or self._swap_pending(name, symbol):
+            if self.clock() < self.retry_after.get(key, 0) or self._buy_waits(name, symbol):
                 continue  # a cash holding is sold first; the buy waits for that fill
             price = self._fresh_price(symbol, now)
             if price is None and self._fetch([symbol]):
@@ -1567,7 +1604,7 @@ class PortfolioRunner(OvernightRunner):
             return
         if any(k[:3] == (name, symbol, sid) and k[3] == "trim" for k in self.attempted):
             return  # never buy back what this session sold
-        if self.clock() < self.retry_after.get(step_key, 0) or self._swap_pending(name, symbol):
+        if self.clock() < self.retry_after.get(step_key, 0) or self._buy_waits(name, symbol):
             return
         price = self._fresh_price(symbol, now)
         if price is None and self._fetch([symbol]):
@@ -1652,7 +1689,7 @@ class PortfolioRunner(OvernightRunner):
         self._mark(window, now)
         if self.shadow_only:
             return
-        for name in self.traders:
+        for name in self.rebalance_order:
             if not self._is_shadow(name) or self._holds(name):
                 halted = name in self.multiday and self.multiday[name].halted is not None
                 self._rebalance(name, window, self.clock(), entries=guard_ok and not halted)

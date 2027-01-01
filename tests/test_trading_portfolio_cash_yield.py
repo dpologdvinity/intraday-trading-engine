@@ -30,6 +30,7 @@ from hft.ideas.signals import Bars
 from hft.strategies import parse_strategy
 from hft.trading.portfolio_config import book_budgets, load_config
 
+SECOND = MINUTE // 60
 CASH_CONFIG = CONFIG.replace('kind = "fallback"\n', 'kind = "fallback"\ncash_symbol = "SGOV"\n')
 # Five rows of trend: flat bars keep the index on its average (out of the market), rising
 # bars put it above (in the market).
@@ -64,11 +65,13 @@ rising = partial(dense, growth=0.001)  # the last close is above the 5-row avera
 
 
 class Recording(Exchange):
-    """The fake exchange, noting the account's positions just before each order arrives."""
+    """The fake exchange, noting the account's positions and open orders just before each
+    order arrives."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.before = []  # (symbol, side, {symbol: quantity held before the order})
+        self.open_before = []  # [(symbol, side) of orders still open when the order arrived]
 
     def request(self, method, path, body=None):
         if method == "POST":
@@ -76,7 +79,24 @@ class Recording(Exchange):
                 self._settle(order)
             held = {s: q for s, q in self.positions.items() if q}
             self.before.append((body["symbol"], body["side"], held))
+            self.open_before.append(
+                [(o["symbol"], o["side"]) for o in self.orders.values() if o["status"] == "new"]
+            )
         return super().request(method, path, body)
+
+
+class SlowCashSales(Recording):
+    """Fills a sale of the cash symbol 30 seconds after it arrives; everything else at once."""
+
+    def _due(self, body):
+        due = super()._due(body)
+        return due + 30 * SECOND if (body["symbol"], body["side"]) == ("SGOV", "sell") else due
+
+
+def _momentum_first(text):
+    """The same config with the momentum sleeve listed before the fallback."""
+    head, fallback, momentum = text.split("[[sleeves]]")
+    return head + "[[sleeves]]" + momentum + "\n[[sleeves]]" + fallback
 
 
 def _start(tmp_path, text=CASH_CONFIG, exchange_class=Exchange, **kwargs):
@@ -357,3 +377,62 @@ def test_a_stale_cash_holding_trade_never_holds_up_the_account_guard(tmp_path):
     assert broker.extra["guard_session"] == {"session": "2025-01-07", "reason": None}
     notes = [r["reason"] for r in rows(tmp_path, "fallback", "SGOV") if r["event"] == "quality"]
     assert not [n for n in notes if "no recent price" in n]
+
+
+def test_a_stale_cash_symbol_trade_still_prices_its_shadow_row(tmp_path):
+    """The ETF's first IEX trade of a session often comes late. Its shadow row uses its latest
+    trade of any age (as the account guard does), so a shadow record has no gap that would
+    bridge sessions or charge the entry cost again."""
+    _, exchange, broker, runner = _start(tmp_path, shadow_only=True)
+    stale = PRE_OPEN - 60 * MINUTE  # older than any trade the window accepts as fresh
+    runner.prices = lambda symbols: {
+        s: (PRICES[s], stale if s == "SGOV" else runner.clock()) for s in symbols
+    }
+    run(broker, runner, DAY2.open_ns + 40 * MINUTE)
+    assert exchange.posts == []
+    shadow = [r for r in rows(tmp_path, "fallback", "SGOV") if r["event"] == "shadow"]
+    assert [(r["session"], r["target_weight"], r["open"]) for r in shadow] == [
+        ("2025-01-06", 1.0, "100.50"),
+        ("2025-01-07", 1.0, "100.50"),
+    ]
+    assert runner.paper_daily("fallback", before="2025-01-08", shadow=True) == pytest.approx([0.0])
+
+
+def test_other_sleeves_buy_only_after_a_cash_holding_sale_has_filled(tmp_path):
+    """Sell first across the account: when a weekly allocation moves capital from the fallback
+    to another sleeve, the cash holding is trimmed before that sleeve buys, whatever the config's
+    sleeve order, and the buys wait until the sale has filled (an account funded at exactly its
+    budget has no other cash to pay with)."""
+    text = _momentum_first(CASH_CONFIG)
+    assert text.index('name = "momentum"') < text.index('name = "fallback"')
+    clock, exchange, broker, runner = _start(tmp_path, text, SlowCashSales)
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)  # momentum unfunded: the ETF is bought
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("SGOV", "buy")]
+    clock.now = DAY2.open_ns - 90 * MINUTE
+    broker, runner, _ = make(tmp_path, clock, exchange, prices=quotes)
+    runner.state["weights"] = {"momentum": 0.4, "fallback": 0.6}  # this week's allocation
+    runner.state["allocation"] = {"session": "2025-01-07", "week": "2025-W02"}
+    run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [
+        ("SGOV", "buy"),
+        ("SGOV", "sell"),  # the trim to the fallback's new capital
+        ("AAPL", "buy"),  # momentum's entry, held until the trim had filled
+    ]
+    assert exchange.posts[2][3] >= exchange.posts[1][3] + 30 * SECOND
+    assert ("SGOV", "sell") not in exchange.open_before[2]
+    left = _held(exchange, "SGOV") * PRICES["SGOV"]
+    assert Decimal(599) < left <= Decimal("600.01")
+
+
+def test_a_cash_holding_within_two_percent_of_its_capital_is_not_trimmed(tmp_path):
+    """A week's accrued yield (or a small weight cut) leaves the holding inside the 2% band:
+    no trim, so the yield is not sold every resizing session."""
+    clock, exchange, broker, runner = _start(tmp_path)
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    held = _held(exchange, "SGOV") * PRICES["SGOV"]
+    clock.now = DAY2.open_ns - 90 * MINUTE
+    broker, runner, _ = make(tmp_path, clock, exchange, prices=quotes)
+    _weights(runner, 0.975, "2025-01-07")  # capital 975: the holding is 1.0% above it
+    assert Decimal(975) < held <= Decimal(975) * Decimal("1.02")
+    run(broker, runner, DAY2.open_ns + 30 * MINUTE)
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("SGOV", "buy")]
