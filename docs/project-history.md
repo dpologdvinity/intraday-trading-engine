@@ -687,13 +687,16 @@ on 2026-12-30.
   trading and for "something that makes money", open to a new project in any market.
 - Method: eight web-research agents gathered peer-reviewed and regulatory evidence (retail
   day-trading outcomes, HFT economics, the 2026 replacement of the pattern day trader rule,
-  fourteen reachable strategy classes, small-quant earnings); the controller assembled the memo
-  from their reports after the coordinating agent failed (docs/research/2026-12-31-small-capital-trading-survey.md).
+  fourteen reachable strategy classes, small-quant earnings); their hand-backs were misrouted to the
+  controller, which assembled the first draft; the coordinating agent then verified the
+  load-bearing figures at primary sources and corrected the memo (docs/research/2026-12-31-small-capital-trading-survey.md).
 - Result: persistent retail day-trading winners are about one percent; HFT profit comes from
   latency and queue position behind about $11,000-$24,000 a month per exchange connection; FINRA replaced
   the pattern day trader rule on 2026-06-04 (no $25,000 minimum), which removes the legal barrier
-  to rapid small-account trading but none of the economics; the only reachable class with a
-  documented losing counterparty is prediction-market making; crypto carry yields 3-5% in 2026;
+  to rapid small-account trading but none of the economics; prediction-market making is the one
+  reachable class where takers demonstrably lose to makers (though the average maker also lost
+  12% after fees in one study); the crypto cash-and-carry basis was near 3% in mid-2026, below
+  Treasury bills;
   a 100% monthly target needs about 170% monthly volatility at a Sharpe of 2.
 - Decision: keep the gates; add the cash-yield holding (certain), run families J and K, study
   Kalshi market making as a candidate new project, continue survivorship-free factor research and
@@ -723,3 +726,19 @@ on 2026-12-30.
 - Decision: the timing lever is closed; no paper or leveraged-ETF study. The controller records
   the five ledger rows once. Results: docs/index-timing-results.md.
 
+
+## 2027-01-01: forward-test power plan for the portfolio-v2 accruals sleeve
+
+- Idea: before the 2027-01-05 start, quantify what the paper run can prove, using the audited
+  third-party `forward-test-designer` skill (plan hash fb247f6c...554fe4 in artifacts).
+- Method: the unit is one monthly outcome of the whole 25-name sleeve; effect size +81 bp a month
+  (point-in-time adjusted backtest), spread 382 bp a month; seeded simulation of power, false
+  alarms and pre-specified looks (docs/research/2027-01-01-portfolio-v2-forward-test-plan.md).
+- Result: underpowered. 80% power to detect the backtested effect needs about 139 monthly
+  outcomes (11.6 years), 551 at half the effect; over 30 sessions the excess is positive 60%, 55%
+  and 50% of the time under the backtest, half and no effect; a five-year cap detects only +155 bp
+  a month. The defund trigger fired in 95% of backtest first years, so much of the record would be
+  shadow months.
+- Decision: the 30-session paper graduation proves operational soundness, not edge; looks at 23,
+  40 and 56 monthly outcomes with the plan's success and futility thresholds; an equal-weight
+  comparator for live sessions must exist before the first look.
