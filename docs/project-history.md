@@ -658,3 +658,26 @@ on 2026-12-30.
 - Decision: the model lever is closed for this data tier; the signal that exists is simple (accruals)
   and already known. Nothing frozen, holdout and test unopened.
   Results: docs/ml-ranker-pit-results.md.
+
+## 2026-12-31: extended history (family I): momentum on a 2001-2022 point-in-time panel
+
+- Idea: seven development years in one bull-heavy cycle cannot separate a Sharpe-1.2 rule from the
+  best of 400 trials, so extend the sample backwards with free, survivorship-reduced data and re-test
+  the two ledger momentum rules under point-in-time membership. Pre-registered before any long-history
+  return (docs/specs/2026-12-31-extended-history-preregistration.md).
+- Method: Kaggle daily bars for 2000-2015 stitched to the SIP bars from 2016 with an overlap check (five
+  names that fail keep SIP bars only); S&P 500 membership from yearly SPY holdings snapshots (2000-2015) and the
+  Wikipedia-derived intervals (2016-2022); 22 yearly folds 2001-2022; harness costs, 3x costs, DSR at
+  421 trials; `--record` once. Coverage recorded first: 44% of members with usable bars in 2000, 79% in 2015.
+- Result: both trials fail. Momentum 126/21 top 10 hold 21 +54.7 bp excess (interval -21.0 to +137.9,
+  Sharpe 0.64, DSR 0.50); top 25 hold 63 +40.4 bp (interval -98.1 to +170.8, DSR 0.35). The 2001-2015
+  and 2016-2022 sub-period controls fail, and so does ranking among members only (DSR 0.44 and 0.45).
+  Only the unmasked current-constituents control passes (top 10 +84.8 bp, DSR 0.91), which is the
+  survivorship bias itself: its excess is +38.2 bp in 2001-2015 and +185.8 bp in 2016-2022.
+- Disclosures: the Kaggle prices are dividend-adjusted (the pre-registration assumed price returns);
+  ticker reuse by acquirers puts wrong-company bars into the member set (3.5% of masked top-10 and
+  3.0% of masked top-25 picks in 2000-2015 on 11 named tickers, issue #82); pre-2016 traded prices are
+  look-ahead adjusted; survivorship is reduced, not removed (Kaggle holds few names delisted before 2017).
+- Decision: per the pre-registered rule, momentum is retired from the live paper run at the 2027-01-05
+  restructure (accruals and the fallback sleeve only); the account-2 momentum bot continues as forward
+  evidence only. Nothing frozen; holdout and test unopened. Results: docs/extended-history-results.md.
