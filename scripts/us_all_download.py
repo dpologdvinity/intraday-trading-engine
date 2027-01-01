@@ -39,6 +39,25 @@ from hft.ml import alphavantage, massive, tiingo, us_panel, us_universe
 AV_DATES = ("2010-01-04",) + tuple(f"{year}-12-31" for year in range(2010, 2023))
 
 
+MAX_TIINGO_RATE = 2.0  # requests per second: another job may share the same Tiingo key
+MIN_SOURCE_INTERVAL = 12.0  # seconds between Massive or Alpha Vantage requests (5 per minute)
+
+
+def _bounded(low: float, high: float, kind: type):
+    """argparse type accepting only `low <= value <= high` (rate limits are not negotiable)."""
+
+    def parse(text: str):
+        try:
+            value = kind(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+        if not low <= value <= high:
+            raise argparse.ArgumentTypeError(f"{text} is outside the allowed range {low}..{high}")
+        return value
+
+    return parse
+
+
 def _say(message: str) -> None:
     print(message, flush=True)
 
@@ -108,6 +127,7 @@ def _reports(root: Path, universe: dict) -> dict:
         _say(f"  {problem}")
     audit = us_panel.audit_panel(root, universe, log=_say)
     summary = us_panel.panel_summary(root, universe, audit)
+    summary["snapshot_bar_coverage"] = us_panel.snapshot_bar_coverage(root, universe)
     summary["verify"] = {k: verdict[k] for k in ("checked", "problems", "orphans", "temporary")}
     us_panel.write_reports(root, audit=audit, summary=summary)
     _say(json.dumps({k: v for k, v in summary.items() if k != "suspect_short_history"}, indent=1))
@@ -128,13 +148,14 @@ def cmd_download(args: argparse.Namespace) -> int:
         supported=tiingo.supported_index(table),
         cooldown=args.cooldown,
         refresh=args.refresh,
+        retry_skipped=args.retry_skipped,
         limit=args.limit,
         log=_say,
     )
     left = len(us_panel.remaining(universe, root))
     _say(
         f"download finished: {len(manifest['symbols'])} stored, {len(manifest['skipped'])} "
-        f"skipped, {len(manifest['failed'])} failed, {left} panel names still without a file"
+        f"skipped (no prices at Tiingo), {len(manifest['failed'])} failed, {left} still to request"
     )
     summary = _reports(root, universe)
     if left or summary["failed"]["count"] or summary["verify"]["problems"]:
@@ -185,10 +206,28 @@ def main(argv: list[str] | None = None) -> int:
     sources.add_argument("--massive-dir", default="data/massive")
     sources.add_argument("--av-dir", default="data/alphavantage")
     sources.add_argument("--only", action="append", choices=("tiingo", "massive", "alphavantage"))
-    sources.add_argument("--rate", type=float, default=2.0, help="Tiingo requests per second")
-    sources.add_argument("--massive-interval", type=float, default=massive.MIN_INTERVAL)
-    sources.add_argument("--av-interval", type=float, default=alphavantage.MIN_INTERVAL)
-    sources.add_argument("--av-cap", type=int, default=alphavantage.DAILY_CAP)
+    sources.add_argument(
+        "--rate",
+        type=_bounded(0.01, MAX_TIINGO_RATE, float),
+        default=MAX_TIINGO_RATE,
+        help=f"Tiingo requests per second (at most {MAX_TIINGO_RATE})",
+    )
+    sources.add_argument(
+        "--massive-interval",
+        type=_bounded(MIN_SOURCE_INTERVAL, 3600.0, float),
+        default=massive.MIN_INTERVAL,
+    )
+    sources.add_argument(
+        "--av-interval",
+        type=_bounded(MIN_SOURCE_INTERVAL, 3600.0, float),
+        default=alphavantage.MIN_INTERVAL,
+    )
+    sources.add_argument(
+        "--av-cap",
+        type=_bounded(1, alphavantage.DAILY_CAP, int),
+        default=alphavantage.DAILY_CAP,
+        help=f"Alpha Vantage requests per rolling 24 hours (at most {alphavantage.DAILY_CAP})",
+    )
     sources.add_argument("--av-dates", nargs="+", help="snapshot dates (YYYY-MM-DD)")
     sources.add_argument("--refresh-tiingo", action="store_true")
     sources.set_defaults(func=cmd_sources)
@@ -209,17 +248,43 @@ def main(argv: list[str] | None = None) -> int:
         if name in ("download", "all"):
             command.add_argument("--start", default=us_panel.DEFAULT_START)
             command.add_argument("--end", default=us_panel.DEFAULT_END)
-            command.add_argument("--rate", type=float, default=2.0, help="Tiingo requests/second")
-            command.add_argument("--cooldown", type=float, default=us_panel.COOLDOWN_SECONDS)
-            command.add_argument("--refresh", action="store_true")
+            command.add_argument(
+                "--rate",
+                type=_bounded(0.01, MAX_TIINGO_RATE, float),
+                default=MAX_TIINGO_RATE,
+                help=f"Tiingo requests/second (at most {MAX_TIINGO_RATE})",
+            )
+            command.add_argument(
+                "--cooldown",
+                type=_bounded(0.0, 86400.0, float),
+                default=us_panel.COOLDOWN_SECONDS,
+            )
+            command.add_argument("--refresh", action="store_true", help="re-download every name")
+            command.add_argument(
+                "--retry-skipped",
+                action="store_true",
+                help="request again the names Tiingo answered with no rows",
+            )
             command.add_argument("--limit", type=int, help="request only this many names")
         if name == "all":
             command.add_argument(
                 "--only", action="append", choices=("tiingo", "massive", "alphavantage")
             )
-            command.add_argument("--massive-interval", type=float, default=massive.MIN_INTERVAL)
-            command.add_argument("--av-interval", type=float, default=alphavantage.MIN_INTERVAL)
-            command.add_argument("--av-cap", type=int, default=alphavantage.DAILY_CAP)
+            command.add_argument(
+                "--massive-interval",
+                type=_bounded(MIN_SOURCE_INTERVAL, 3600.0, float),
+                default=massive.MIN_INTERVAL,
+            )
+            command.add_argument(
+                "--av-interval",
+                type=_bounded(MIN_SOURCE_INTERVAL, 3600.0, float),
+                default=alphavantage.MIN_INTERVAL,
+            )
+            command.add_argument(
+                "--av-cap",
+                type=_bounded(1, alphavantage.DAILY_CAP, int),
+                default=alphavantage.DAILY_CAP,
+            )
             command.add_argument("--av-dates", nargs="+")
             command.add_argument("--refresh-tiingo", action="store_true")
 

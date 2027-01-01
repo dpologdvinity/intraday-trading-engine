@@ -100,7 +100,7 @@ def _price_body(count: int = 12) -> bytes:
     return json.dumps(rows).encode()
 
 
-def _patched(monkeypatch, script, fail: set[str]):
+def _patched(monkeypatch, script, fail: set[str], empty: set[str] = frozenset()):
     requested: list[str] = []
 
     def transport(url, headers):
@@ -108,7 +108,7 @@ def _patched(monkeypatch, script, fail: set[str]):
         requested.append(ticker)
         if ticker in fail:
             raise tiingo.urllib.error.URLError("down")
-        return _price_body()
+        return b"[]" if ticker in empty else _price_body()
 
     def make(token, rate_per_second):
         return REAL_CLIENT(token, rate_per_second, transport=transport, sleep=lambda s: None)
@@ -188,3 +188,77 @@ def test_source_keys_are_required_before_any_request(tmp_path, monkeypatch):
         script.main(["sources", "--only", "massive", "--massive-dir", str(tmp_path / "m")])
     with pytest.raises(SystemExit, match="ALPHAVANTAGE_API_KEY"):
         script.main(["sources", "--only", "alphavantage", "--av-dir", str(tmp_path / "a")])
+
+
+def test_names_without_prices_are_settled_and_retried_only_on_request(
+    tmp_path, monkeypatch, capsys
+):
+    script = _script()
+    root, massive_dir, av_dir = _caches(tmp_path)
+    # a fourth panel name that Tiingo lists but has no prices for
+    pq_path = root / "supported_tickers.parquet"
+    table = pq.read_table(pq_path).to_pylist()
+    table.append(
+        {
+            "ticker": "EMP",
+            "exchange": "NYSE",
+            "assetType": "Stock",
+            "priceCurrency": "USD",
+            "startDate": "2001-01-03",
+            "endDate": "2026-12-31",
+        }
+    )
+    names = ["ticker", "exchange", "assetType", "priceCurrency", "startDate", "endDate"]
+    pq.write_table(
+        pa.table({n: pa.array([r[n] for r in table], pa.string()) for n in names}), pq_path
+    )
+    records = json.loads((massive_dir / "tickers-active.json").read_text())
+    records["results"].append(
+        {
+            "ticker": "EMP",
+            "name": "Empty Inc",
+            "active": True,
+            "type": "CS",
+            "primary_exchange": "XNYS",
+        }
+    )
+    (massive_dir / "tickers-active.json").write_text(json.dumps(records))
+    script.main(
+        [
+            "universe",
+            "--root",
+            str(root),
+            "--massive-dir",
+            str(massive_dir),
+            "--av-dir",
+            str(av_dir),
+        ]
+    )
+    requested = _patched(monkeypatch, script, fail=set(), empty={"EMP"})
+    assert (
+        script.main(["download", "--root", str(root), "--cooldown", "0"]) == 0
+    )  # skipped is not pending
+    out = capsys.readouterr().out
+    assert "1 skipped" in out and "0 still to request" in out and "resume with" not in out
+    assert sorted(requested) == ["AAA", "BBB", "EMP"]
+    requested.clear()
+    assert script.main(["download", "--root", str(root), "--cooldown", "0"]) == 0
+    assert requested == []
+    assert script.main(["download", "--root", str(root), "--cooldown", "0", "--retry-skipped"]) == 0
+    assert requested == ["EMP"]
+
+
+def test_rates_intervals_and_caps_beyond_their_limits_are_refused():
+    script = _script()
+    for argv in (
+        ["download", "--rate", "3"],
+        ["download", "--rate", "0"],
+        ["sources", "--rate", "2.5"],
+        ["sources", "--av-cap", "21"],
+        ["sources", "--massive-interval", "5"],
+        ["all", "--av-interval", "1"],
+        ["download", "--cooldown", "-1"],
+    ):
+        with pytest.raises(SystemExit) as caught:
+            script.main(argv)
+        assert caught.value.code == 2, argv
