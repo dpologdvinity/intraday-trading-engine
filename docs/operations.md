@@ -467,21 +467,25 @@ basket takes the remaining 0.60 while its 200-day trend filter allows. The pin i
 forward-evidence tier, not research funding. The sleeve's validation evidence passes the ledger
 rule but not the 0.9 gate and has no PBO estimate, so until it has a positive paper record of 20
 sessions the allocator's own tiers would give it at most the 5% probation weight. Every
-`allocator.jsonl` row of the run records the weight, its written reason and the allocator reason
-`override`. The defund check still applies: a negative 40-session record takes the sleeve to 0
+`allocator.jsonl` row of the run records the allocator reason `override` and, for the pin, the
+weight, its written reason, whether it was applied and the tier and weight the evidence alone
+gave; `paper_report.py` prints them. The defund check still applies: a negative 40-session record takes the sleeve to 0
 (it is then shadow-tracked and can recover). The restructure replaces the runs `portfolio-broad`
 and `portfolio-accruals`; the account-2 `momentum` run is not touched.
 
-Do it in market hours after 10:30 ET on the last session of the old runs, when the session's marks are
-written and market orders fill within seconds. Market orders sent after the close wait for the next
-open: the account is then flat only after 09:30 ET, and the new run starts then (its trade window
-runs to 10:30 ET). The new run refuses to start on an account that holds positions or open orders
-or has less than the $5,000 budget in free cash.
+**When.** Run it on Monday 2027-01-04 after 10:30 ET, the last session of the old runs: their
+marks for the session are written by then and market orders fill within seconds. The new run starts
+after its trade window (09:31-10:30 ET), so it decides nothing that day and makes its first decisions
+on Tuesday 2027-01-05 at 09:31 ET. Do not run the procedure on 01-05 itself: the old runs could act
+that morning first, and the first decisions of the new run would move to 01-06. Market orders sent
+after the close wait for the next open, so after the close the account is flat only after 09:30 ET
+on the next session. The new run refuses to start on an account that holds positions or open
+orders or has less than the $5,000 budget in free cash.
 
-1. **Remove the old cron lines first.** In `crontab -e`, delete the watchdog, `@reboot` and record
-   lines of `portfolio-broad` and `portfolio-accruals`. Otherwise a watchdog restarts a stopped run
-   at its next tick (every ten minutes from 07:00 to 16:50 ET, so also the next morning) and the
-   `@reboot` line does so after a reboot.
+1. **Remove the old cron lines first.** In `crontab -e` (the owner edits the crontab), delete the
+   watchdog, `@reboot` and record lines of `portfolio-broad` and `portfolio-accruals`. Otherwise
+   a watchdog restarts a stopped run at its next tick (every ten minutes from 07:00 to 16:50 ET,
+   so also the next morning) and the `@reboot` line does so after a reboot.
 2. **Stop the old runs.** Stopping cancels open orders and keeps positions.
 
    ```bash
@@ -524,15 +528,17 @@ or has less than the $5,000 budget in free cash.
    PY
    ```
 
-   Continue only at `0 positions, 0 open orders` with cash of at least $5,000.
+   Continue only at `0 positions, 0 open orders` with cash of at least $5,000. In market hours the
+   fills take seconds: re-run the last block until it shows that.
 4. **Start the new run** (detached on cores 4-5; writes `tmp/portfolio-v2.pid`):
 
    ```bash
    SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-v2.toml RUN=portfolio-v2 tmp/start-portfolio.sh
    ```
 
-5. **Install the new cron lines** (the owner edits the crontab), modelled on the `portfolio-broad` ones.
-   The `$` keeps the watchdog's `pgrep` from matching a shadow run of the same config:
+5. **Install the new cron lines** in `crontab -e`, modelled on the `portfolio-broad` ones above; the
+   record line runs at 16:30 ET. The `$` keeps the watchdog's `pgrep` from matching a shadow run of
+   the same config:
 
    ```bash
    */10 7-16 * * 1-5 cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:configs/portfolio-v2.toml --name portfolio-v2$" >/dev/null || SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-v2.toml RUN=portfolio-v2 tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
@@ -544,7 +550,7 @@ or has less than the $5,000 budget in free cash.
    0.60 and the reason `override`; then record the retired runs once:
 
    ```bash
-   python -m hft trade --status
+   .venv/bin/python -m hft trade --status
    .venv/bin/python scripts/paper_report.py --run portfolio-v2
    scripts/record_paper_day.sh portfolio-broad; scripts/record_paper_day.sh portfolio-accruals
    ```

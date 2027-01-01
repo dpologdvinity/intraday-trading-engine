@@ -396,10 +396,11 @@ Kelly weight up to the 0.40 cap, probation 5%, unfunded 0, with the fallback bas
 remainder. A config may instead pin one sleeve's weight with `weight_override` and a written
 `override_reason`, at most the cap in total. This is the forward-evidence tier: it replaces the
 weight the sleeve's evidence tier would give, except that a defunded sleeve still gets 0. It is
-paper evidence, not research funding. It is never a holdout pass or graduation evidence, and
-every `allocator.jsonl` row records the weight, the reason text and the allocator reason
-`override`. `configs/portfolio-v2.toml` uses it for the accruals sleeve (0.40, fallback 0.60)
-from 2027-01-05.
+paper evidence, not research funding. It is never a holdout pass or graduation evidence. Every
+`allocator.jsonl` row records the allocator reason `override` and, per configured override, the
+weight, the reason text, whether it was applied and the tier and weight the sleeve's evidence
+alone would have given; the forward report prints them. `configs/portfolio-v2.toml` uses it for
+the accruals sleeve (0.40, fallback 0.60) from 2027-01-05.
 
 One local owner per broker account, with file locking independent of log
 directory. Store account-keyed state under a fixed project state root;
