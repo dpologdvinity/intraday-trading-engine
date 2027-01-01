@@ -95,9 +95,10 @@ def test_overlap_rule_ignores_the_step_count():
 def test_seam_check_flags_an_unstable_seam():
     days = [f"2016-01-{d:02d}" for d in range(4, 30)]
     tiingo = _series(days, np.full(len(days), 10.0))
-    bad = np.r_[np.full(12, 36.0), np.full(len(days) - 12, 8.5)]  # 12 of 20 off-level
+    # No level holds a majority of the 20 seam sessions (APTV-like): not established.
+    bad = np.r_[np.full(6, 36.0), np.full(6, 20.0), np.full(len(days) - 12, 8.5)]
     ratio, share = tp.seam_check(tiingo, _series(days, bad))
-    assert share < tp.SEAM_MAJORITY
+    assert ratio == 2.0 and share == 0.3 and share < tp.SEAM_MAJORITY
     noisy = np.r_[np.full(4, 30.0), np.full(len(days) - 4, 10.0)]  # 4 outliers of 20
     ratio, share = tp.seam_check(tiingo, _series(days, noisy))
     assert ratio == 1.0 and share == 0.8
