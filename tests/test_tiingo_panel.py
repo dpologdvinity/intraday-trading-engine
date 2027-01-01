@@ -10,7 +10,7 @@ import pytest
 
 from hft.ideas.harness import load_bars
 from hft.ml import tiingo_panel as tp
-from hft.ml.long_history import Series, write_symbol
+from hft.ml.long_history import OverlapResult, Series, write_symbol
 from hft.ml.tiingo import PRICE_SCHEMA
 
 
@@ -84,3 +84,9 @@ def test_on_sessions_drops_stray_rows():
     s = _series(["2015-12-24", "2015-12-25", "2015-12-28"], [1.0, 2.0, 3.0])
     kept = tp.on_sessions(s, np.array(["2015-12-24", "2015-12-28"]))
     assert kept.dates.tolist() == ["2015-12-24", "2015-12-28"]
+
+
+def test_overlap_rule_ignores_the_step_count():
+    assert tp.overlap_passes(OverlapResult(1762, 0.998, 1.0, False, steps=6))
+    assert not tp.overlap_passes(OverlapResult(1762, 0.90, 1.0, True, steps=1))
+    assert not tp.overlap_passes(OverlapResult(99, 1.0, 1.0, True, steps=0))

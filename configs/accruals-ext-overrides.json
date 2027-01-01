@@ -1,0 +1,6 @@
+{
+  "about": "Family J manual identity and CIK decisions (hft.ml.cik_map.load_overrides). Names only, decided before any return. identity: the ticker's Tiingo bars belong to the member in these years; cik: the member's SEC registrant in these years; exclude: force an identity failure. Every entry needs a reason.",
+  "identity": [],
+  "cik": [],
+  "exclude": []
+}

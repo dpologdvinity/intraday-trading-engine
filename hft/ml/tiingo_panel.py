@@ -16,6 +16,11 @@ layout and helpers of `hft.ml.long_history` (`Series`, `Stitched`, `overlap_chec
   SIP closes on `OVERLAP_J`; the stitch multiplies the Tiingo adjusted prices by
   `seam_ratio`, the median SIP/Tiingo close ratio of the first `SEAM_SESSIONS` overlapping
   sessions (the ratio at the 2015/2016 seam).
+* The pass rule is the pre-registered one (`overlap_passes`): the ratio within 1% on at
+  least 95% of at least 100 overlapping sessions. `overlap_check` additionally fails a
+  series with more than three one-day ratio jumps (tuned on family I's 470-session window);
+  on the 1,762-session window one-day bad prints alone exceed it for same-company series
+  (BAC, CVX, NKE: 99.8% of sessions within 1%), so that limit is recorded, not applied.
 * As pre-registered, Tiingo supplies 2009-2015 only: a symbol without SIP bars has no bars
   after 2015.
 """
@@ -28,7 +33,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 
-from .long_history import SIP_START, Series, Stitched
+from .long_history import MIN_OVERLAP, OVERLAP_SHARE, SIP_START, OverlapResult, Series, Stitched
 
 TIINGO_FIRST = "2009-01-01"  # 2009 is warmup (momentum lookback); no fold uses it
 TIINGO_LAST = "2015-12-31"
@@ -89,6 +94,13 @@ def seam_ratio(
     good = np.isfinite(kc) & np.isfinite(sc) & (kc > 0) & (sc > 0)
     ratio = (sc[good] / kc[good])[:sessions]
     return float(np.median(ratio)) if len(ratio) else float("nan")
+
+
+def overlap_passes(result: OverlapResult) -> bool:
+    """The pre-registered overlap rule: at least `MIN_OVERLAP` common sessions and the
+    (aligned) ratio within 1% of its level on at least `OVERLAP_SHARE` of them; the
+    family-I step-count limit is not part of it (see the module docstring)."""
+    return bool(result.sessions >= MIN_OVERLAP and result.share_within >= OVERLAP_SHARE)
 
 
 def on_sessions(series: Series, sessions: np.ndarray) -> Series:

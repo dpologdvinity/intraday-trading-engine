@@ -30,7 +30,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .long_history import _tokens
+from .long_history import ANCHOR_YEARS, NON_TICKERS, _tokens, same_company
 from .membership import Interval, html_tables, parse_constituents, parse_date
 from .membership import _ticker as wiki_ticker
 
@@ -175,6 +175,31 @@ def same_entity(a: str, b: str) -> bool:
     return _close("".join(_tokens(a)), "".join(_tokens(b)))
 
 
+def name_score(a: str, b: str) -> float:
+    """Similarity in [0, 1] of two names' squashed token forms (legal-form words removed,
+    industry words kept): ranks the `same_entity` matches, so "Apple Inc." prefers Apple
+    Inc. (1.0) over Apple Hospitality REIT (0.4)."""
+    sa, sb = "".join(_tokens(a)), "".join(_tokens(b))
+    if not sa or not sb:
+        return 0.0
+    return difflib.SequenceMatcher(None, sa, sb).ratio()
+
+
+def best_registrants(
+    index: FilerIndex, names: Iterable[str], first_year: int, last_year: int
+) -> tuple[set[int], dict[int, float]]:
+    """`(winners, scores)`: the CIKs with the top score over `names` in the filing window
+    (ties kept) and every matching CIK's score."""
+    scores: dict[int, float] = {}
+    for name in names:
+        for cik, score in index.scored(name, first_year, last_year).items():
+            scores[cik] = max(scores.get(cik, 0.0), score)
+    if not scores:
+        return set(), scores
+    top = max(scores.values())
+    return {c for c, s in scores.items() if s >= top - 1e-9}, scores
+
+
 # member names -------------------------------------------------------------------------------
 
 
@@ -192,20 +217,32 @@ class MemberYear:
 def snapshot_members(
     snapshots: Mapping[int, list[tuple[str, str]]],
     weights: Mapping[int, dict[tuple[str, str], float]],
-    member_years: Mapping[str, Iterable[int]],
     years: Iterable[int],
+    anchors: Iterable[int] = ANCHOR_YEARS,
 ) -> list[MemberYear]:
-    """Member years from the SPY snapshots: a ticker's accepted years (`member_years`, from
-    `long_history.snapshot_membership`) with the snapshot company names of that year."""
-    out = []
-    for year in years:
+    """Member years from the SPY snapshots with the ACCEPTED company names of each year.
+
+    A row is accepted exactly as in `long_history.snapshot_membership`: a real ticker whose
+    company resembles (`same_company`) one of the ticker's names in the latest snapshot
+    year (among `years` and `anchors`) that lists it. Successor-mapped rows (Motorola
+    Mobility under GOOGL in 2011) are left out, so they never feed the CIK search."""
+    years = tuple(years)
+    latest: dict[str, list[str]] = {}
+    for year in sorted(set(years) | set(anchors)):
         by_ticker: dict[str, list[str]] = defaultdict(list)
         for company, ticker in snapshots.get(year, []):
             by_ticker[ticker].append(company)
-        for ticker, spells in member_years.items():
-            if year not in set(spells):
+        latest.update(by_ticker)
+    out = []
+    for year in years:
+        accepted: dict[str, list[str]] = defaultdict(list)
+        for company, ticker in snapshots.get(year, []):
+            if ticker in NON_TICKERS:
                 continue
-            names = tuple(dict.fromkeys(by_ticker.get(ticker, [])))
+            if any(same_company(company, anchor) for anchor in latest.get(ticker, [])):
+                accepted[ticker].append(company)
+        for ticker in sorted(accepted):
+            names = tuple(dict.fromkeys(accepted[ticker]))
             weight = sum(weights.get(year, {}).get((c, ticker), 0.0) for c in names)
             out.append(MemberYear(ticker, year, names, "snapshot", weight))
     return out
@@ -342,6 +379,22 @@ class FilerIndex:
                     break
         return out
 
+    def scored(self, name: str, first_year: int, last_year: int) -> dict[int, float]:
+        """CIK -> best `name_score` of its `same_entity` filing-time (or former) names on
+        10-Ks filed in `first_year..last_year`; CIKs without such a name are absent."""
+        out: dict[int, float] = {}
+        for cik in self.candidates(name):
+            best = 0.0
+            for filed, filer, former in self.names[cik]:
+                if not first_year <= int(filed[:4]) <= last_year:
+                    continue
+                for text in (filer, former):
+                    if text and same_entity(name, text):
+                        best = max(best, name_score(name, text))
+            if best > 0:
+                out[cik] = best
+        return out
+
     def names_match(self, cik: int, name: str) -> bool:
         """True when any filing-time name (or former name) of `cik` matches `name`."""
         return any(
@@ -423,7 +476,8 @@ def check_identity(
     if any(same_entity(n, tiingo_name) for n in member.names):
         return True, "name"
     for name in member.names:
-        for cik in index.matches(name, member.year - 1, member.year + 1):
+        winners, _ = best_registrants(index, [name], member.year - 1, member.year + 1)
+        for cik in sorted(winners):
             if index.names_match(cik, tiingo_name):
                 return True, f"registrant {cik}"
     return False, "names differ"
@@ -435,25 +489,36 @@ def assign_cik(
     index: FilerIndex,
     overrides: Overrides,
 ) -> tuple[int | None, str]:
-    """`(cik, reason)` of the member year's registrant, or `(None, reason)` when unmatched."""
+    """`(cik, reason)` of the member year's registrant, or `(None, reason)` when unmatched.
+
+    Order: override; a ticker candidate with a matching 10-K name filed in year-1..year;
+    for Wikipedia years (their names are CURRENT names) a ticker candidate that filed a
+    10-K in the window and carries the name on any filing (a later rename); the unique
+    best-scoring name match (`best_registrants`); among tied winners the one with a 10-K
+    filed inside the year; otherwise unmatched."""
     key = (member.ticker, member.year)
     if key in overrides.cik:
         cik, reason = overrides.cik[key]
         return cik, f"override: {reason}"
     window = (member.year - 1, member.year)
-    found: set[int] = set()
-    for name in member.names:
-        found |= index.matches(name, *window)
+    winners, scores = best_registrants(index, member.names, *window)
     for cik in ticker_ciks:
-        if cik in found:
+        if cik in scores:
             return int(cik), "ticker candidate, name matches"
-    if len(found) == 1:
-        return int(next(iter(found))), "unique name match"
-    if len(found) > 1:
-        inside = {c for c in found if member.year in index.filed_years(c)}
+    if member.source == "wikipedia":
+        for cik in ticker_ciks:
+            filed = index.filed_years(cik)
+            if filed & set(range(window[0], window[1] + 1)) and any(
+                index.names_match(cik, n) for n in member.names
+            ):
+                return int(cik), "ticker candidate, current name on a later filing"
+    if len(winners) == 1:
+        return int(next(iter(winners))), "best name match"
+    if len(winners) > 1:
+        inside = {c for c in winners if member.year in index.filed_years(c)}
         if len(inside) == 1:
-            return int(next(iter(inside))), "name match filing inside the year"
-        return None, f"ambiguous: {sorted(found)[:6]}"
+            return int(next(iter(inside))), "best name match filing inside the year"
+        return None, f"ambiguous: {sorted(winners)[:6]}"
     return None, "no registrant with a matching 10-K name"
 
 

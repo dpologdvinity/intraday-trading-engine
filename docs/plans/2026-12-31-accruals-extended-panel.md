@@ -98,8 +98,13 @@ selection order, ambiguity, overrides.
   histories (EQR AMBC PSKY IAC SBEV SLE BBBY KLG PEAK WRK) are missing.
 - SIP `data/ml-broad` year files 2016-2022 are copied byte for byte (`write_symbol`). A
   symbol with SIP bars passes the family-I `overlap_check` of Tiingo adjusted vs SIP
-  closes on 2016-01-04..2022-12-30 (1% on >= 95% of >= 100 sessions, at most three
-  aligned steps) or its Tiingo rows are dropped (listed). The stitch multiplies the Tiingo
+  closes on 2016-01-04..2022-12-30 (1% on >= 95% of >= 100 sessions) or its Tiingo rows
+  are dropped (listed). Amendment (before any return, from the build): `overlap_check` also
+  fails a series with more than three one-day ratio jumps, a limit tuned on family I's
+  470-session window; on this 1,762-session window one-day bad prints alone exceed it for
+  35 same-company series (BAC, CVX, NKE, TJX: at least 99.8% of sessions within 1%). The
+  pre-registration states the rule as 1% on 95% only, so the step limit is recorded, not
+  applied (`tiingo_panel.overlap_passes`); both failure lists are in `build.json`. The stitch multiplies the Tiingo
   adjusted prices by the seam ratio: the median SIP/Tiingo close ratio of the first 20
   overlapping sessions (the ratio at the 2015/2016 seam); the check's own scale and the
   seam ratio are both recorded and their gap is disclosed.

@@ -110,7 +110,7 @@ def test_assign_cik_order_and_ambiguity():
     index = FilerIndex(NAMES)
     none = Overrides()
     google = MemberYear("GOOGL", 2012, ("Google Inc.",), "snapshot")
-    assert cik_map.assign_cik(google, [1652044], index, none) == (1288776, "unique name match")
+    assert cik_map.assign_cik(google, [1652044], index, none) == (1288776, "best name match")
     assert cik_map.assign_cik(google, [1288776], index, none)[1] == "ticker candidate, name matches"
     acme = MemberYear("ACME", 2012, ("Acme Holdings Inc",), "snapshot")
     # 5 and 6 filed inside 2012 under matching names, 7 only in 2011: still two inside.
@@ -131,7 +131,7 @@ def test_assign_cik_tie_break_by_filing_inside_the_year():
     member = MemberYear("ZETA", 2012, ("Zeta Corp",), "snapshot")
     assert cik_map.assign_cik(member, [], FilerIndex(names), Overrides()) == (
         8,
-        "name match filing inside the year",
+        "best name match filing inside the year",
     )
 
 
@@ -164,8 +164,17 @@ def test_parse_change_names_and_wikipedia_members():
 def test_snapshot_members_keep_accepted_years_and_weights():
     snapshots = {2012: [("Apple Inc.", "AAPL"), ("Google Inc.", "GOOG")]}
     weights = {2012: {("Apple Inc.", "AAPL"): 4.0, ("Google Inc.", "GOOG"): 2.0}}
-    members = cik_map.snapshot_members(snapshots, weights, {"AAPL": {2012}, "GOOG": set()}, [2012])
-    assert members == [MemberYear("AAPL", 2012, ("Apple Inc.",), "snapshot", 4.0)]
+    snapshots[2011] = [("Motorola Mobility Holdings, Inc.", "GOOG"), ("Google Inc.", "GOOG")]
+    weights[2011] = {
+        ("Motorola Mobility Holdings, Inc.", "GOOG"): 0.1,
+        ("Google Inc.", "GOOG"): 1.0,
+    }
+    snapshots[2013] = [("Apple Inc.", "AAPL"), ("Google Inc.", "GOOG"), ("Delisted Co", "DELISTED")]
+    members = cik_map.snapshot_members(snapshots, weights, [2011, 2012], anchors=[2013])
+    got = {(m.ticker, m.year): (m.names, m.weight) for m in members}
+    assert got[("GOOG", 2011)] == (("Google Inc.",), 1.0)  # the successor row is left out
+    assert got[("AAPL", 2012)] == (("Apple Inc.",), 4.0)
+    assert all(m.ticker != "DELISTED" for m in members)
 
 
 def test_load_overrides_requires_reasons(tmp_path):
@@ -194,3 +203,30 @@ def test_ticker_ciks_merge_and_sec_file(tmp_path):
     assert sec == {"BRK-B": 1}
     merged = cik_map.ticker_ciks_from({"BRK.B": [2]}, sec)
     assert merged == {"BRK.B": [2, 1]}
+
+
+def test_best_registrant_prefers_the_closest_name():
+    names = {
+        320193: [("2012-10-31", "APPLE INC", "")],
+        1418121: [("2012-03-01", "APPLE HOSPITALITY REIT INC", "")],
+    }
+    index = FilerIndex(names)
+    winners, scores = cik_map.best_registrants(index, ["Apple, Inc."], 2011, 2012)
+    assert winners == {320193} and set(scores) == {320193, 1418121}
+    member = MemberYear("AAPL", 2012, ("Apple, Inc.",), "snapshot")
+    assert cik_map.assign_cik(member, [], index, Overrides()) == (320193, "best name match")
+
+
+def test_wikipedia_current_name_matches_a_later_filing():
+    index = FilerIndex(NAMES)
+    member = MemberYear("TT", 2017, ("Trane Technologies",), "wikipedia")
+    assert index.matches("Trane Technologies", 2016, 2017) == set()
+    names = dict(NAMES)
+    names[1466258] = [*NAMES[1466258], ("2017-02-15", "INGERSOLL-RAND PLC", "")]
+    index = FilerIndex(names)
+    assert cik_map.assign_cik(member, [1466258], index, Overrides()) == (
+        1466258,
+        "ticker candidate, current name on a later filing",
+    )
+    snapshot = MemberYear("TT", 2017, ("Trane Technologies",), "snapshot")
+    assert cik_map.assign_cik(snapshot, [1466258], index, Overrides())[0] is None
