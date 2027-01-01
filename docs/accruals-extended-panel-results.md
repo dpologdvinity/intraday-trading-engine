@@ -7,9 +7,11 @@ Issue #80. Code: `hft/ml/fsds.py`, `hft/ml/cik_map.py`, `hft/ml/tiingo_panel.py`
 `configs/accruals-ext-overrides.json`. Data (`data/fsds/`, `data/tiingo/`, `data/tiingo-long/`)
 and artifacts (`artifacts/accruals-ext/`) stay local.
 
-**Status: the data, identity, mapping, consistency and coverage sections below were written
-and committed before any long-panel accruals return was computed. The results table is
-pending.**
+**Verdict: FAIL.** Both pre-registered trials miss the pass rule: the 98.75% interval of the
+excess over point-in-time holding includes zero (hold 63: +182.1 bp per trade, interval -7.2
+to +409.9, Sharpe 0.88, DSR 0.56 at 423 trials; hold 21: +52.1 bp, -24.8 to +139.9, Sharpe
+0.79, DSR 0.44). The data, identity, mapping, consistency and coverage sections were committed
+(f0e4105) before any long-panel accruals return was computed; the results were added after.
 
 ## Data
 
@@ -199,4 +201,90 @@ a control ranks among mask names only.
 
 ## Results
 
-PENDING: computed only after this document is committed.
+DSR at 423 trials (ledger trials + 2) for every row; 98.75% moving-block bootstrap interval of the excess over PIT holding; 3x = pooled net at three times the costs; all per trade in bp. PBO is not estimable from two variants (the summary's CSCV value over two columns is not reported).
+
+| row | trades | net | excess | CI low | CI high | 3x | Sharpe | DSR | ledger rule |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| trial 1: top 25, hold 63 | 38,203 | +552.8 | +182.1 | -7.2 | +409.9 | +515.0 | 0.88 | 0.56 | fail |
+| trial 2: top 25, hold 21 | 38,699 | +179.0 | +52.1 | -24.8 | +139.9 | +155.4 | 0.79 | 0.44 | fail |
+| control: PIT equal-weight holding, hold 63 (after costs) | 1,200,170 | +359.4 | -11.2 | -11.3 | -11.2 | +325.0 | 0.99 | 0.70 | fail |
+| control: PIT equal-weight holding, hold 21 (after costs) | 1,221,536 | +115.7 | -11.3 | -11.3 | -11.2 | +92.1 | 0.84 | 0.51 | fail |
+| control: hold 63, 2010-2015 only | 22,998 | +467.0 | +108.6 | -73.6 | +323.5 | +445.5 | 0.97 | 0.27 | fail |
+| control: hold 21, 2010-2015 only | 23,081 | +141.7 | +25.5 | -40.7 | +101.0 | +120.3 | 0.86 | 0.19 | fail |
+| control: hold 63, 2016-2022 only | 15,205 | +628.9 | +247.4 | -72.6 | +620.3 | +574.5 | 0.86 | 0.22 | fail |
+| control: hold 21, 2016-2022 only | 15,618 | +211.3 | +75.2 | -56.3 | +220.3 | +185.4 | 0.79 | 0.18 | fail |
+| control: hold 63, unmasked current constituents | 79,385 | +695.1 | +255.3 | +107.5 | +439.1 | +650.2 | 1.28 | 0.94 | pass |
+| control: hold 21, unmasked current constituents | 80,435 | +223.2 | +73.6 | +22.0 | +130.7 | +198.4 | 1.18 | 0.89 | pass |
+| control: momentum 126/21 top 10 hold 21 (data-source check) | 15,866 | +162.6 | +35.6 | -48.7 | +121.7 | +140.2 | 0.72 | 0.34 | fail |
+| control: hold 63, ranked among mask names only | 70,505 | +532.8 | +162.1 | +22.8 | +334.5 | +496.3 | 1.02 | 0.73 | pass |
+| control: hold 21, ranked among mask names only | 71,809 | +171.2 | +44.3 | -2.8 | +100.3 | +147.9 | 0.93 | 0.63 | fail |
+
+Excess over PIT holding per calendar year (bp per trade):
+
+| trial | 2010 | 2011 | 2012 | 2013 | 2014 | 2015 | 2016 | 2017 | 2018 | 2019 | 2020 | 2021 | 2022 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| accruals-top25-h63 | +203 | +133 | -180 | +544 | -50 | -2 | +296 | -297 | +416 | -53 | +705 | +601 | -2 |
+| accruals-top25-h21 | +21 | +31 | -38 | +160 | -20 | -2 | +156 | -107 | +96 | +82 | +142 | +172 | -24 |
+
+Ranking universe (review finding c). The trials rank every panel name with a value, as family H's trial did, and then keep the mask names. Per year, the share of whole-panel picks the mask removes and, as a post-hoc descriptive count (no returns, not a control), why (`scripts/accruals_extended.py picks`, `artifacts/accruals-ext/pick-diagnostic.json`):
+
+| year | removed | no bar that day | bar, not a member | member, masked | names kept per day |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2010 | 12% | 0% | 12% | 0% | 21.8 |
+| 2011 | 22% | 0% | 18% | 5% | 19.4 |
+| 2012 | 43% | 2% | 40% | 1% | 14.2 |
+| 2013 | 45% | 0% | 41% | 4% | 13.8 |
+| 2014 | 41% | 0% | 37% | 4% | 14.8 |
+| 2015 | 60% | 3% | 56% | 1% | 10.0 |
+| 2016 | 50% | 18% | 32% | 0% | 12.5 |
+| 2017 | 37% | 11% | 26% | 0% | 15.8 |
+| 2018 | 54% | 21% | 33% | 0% | 11.5 |
+| 2019 | 60% | 28% | 32% | 0% | 10.1 |
+| 2020 | 55% | 30% | 26% | 0% | 11.1 |
+| 2021 | 55% | 35% | 20% | 0% | 11.3 |
+| 2022 | 64% | 19% | 45% | 0% | 9.1 |
+
+## Reading
+
+- Pre-registered verdict: fail. Per the spec, "the accruals edge is a 2016-2022 artefact and
+  the live run falls back to the trend-filtered holding sleeve only". Both point estimates are
+  positive, with 3x costs positive, but 11 of the 26 trial-years lose to holding (6 of 13
+  at hold 63, 5 of 13 at hold 21) and the intervals include zero.
+- The extension years add little: 2010-2015 alone gives +108.6 bp at hold 63 (interval -73.6
+  to +323.5).
+- The 2016-2022 control also fails here (+247.4 bp, interval -72.6 to +620.3), where family H
+  passed on the same years (+293 bp, interval +103 to +542, Sharpe 1.25). The trial ranks
+  every panel name with a value and then keeps the members, as family H's trial did. This
+  panel holds many names without a bar or outside the index on the day (former members that
+  still file 10-Ks, future members in 2010-2015), so the trial keeps 9 to 22 names a day
+  instead of 25 (table above), and the interval widens.
+- Ranked among mask names only (a control, about 22 names a day), hold 63 passes the ledger
+  rule: +162.1 bp, interval +22.8 to +334.5, Sharpe 1.02, DSR 0.73, below the 0.9 gate. Hold 21
+  does not (interval low -2.8). Testing that ranking as a trial needs its own
+  pre-registration; this document does not change the verdict.
+- Survivorship still inflates: the unmasked current-constituent control reaches Sharpe 1.28 and
+  DSR 0.94 at hold 63, against 0.88 and 0.56 for the trial.
+- Data-source check: momentum 126/21 top 10 hold 21 under the mask gives +35.6 bp (interval
+  -48.7 to +121.7, DSR 0.34), in line with family I's +55 bp (-21 to +138) on 2001-2022. The
+  Tiingo panel does not change momentum's picture.
+
+## Disclosures and limitations
+
+- As pre-registered, Tiingo supplies 2010-2015 only. Members without SIP bars have no bars after
+  2015, so 2016-2022 keeps family H's current-constituent coverage, and entries of such names in
+  late 2015 have no exit (untradable).
+- The trials' whole-panel ranking counts names that cannot be traded that day (no bar), mostly
+  in 2016-2022 (11% to 35% of picks). Family H's panel (current constituents only) hardly had
+  such names. The pick counts in the table are a post-hoc description, not a trial or control.
+- Plan amendments before any return: the overlap rule is the pre-registered 1%/95% rule
+  without family I's three-step limit (43 names would otherwise have failed, 35 of them
+  same-company series), and a seam must hold a majority of its 20 sessions (APTV dropped).
+- Identity: the stricter `same_entity` rule replaces `same_company`, 12 identity and 7
+  registrant overrides were set from names and SEC registrant data before any return, and 25
+  tickers (89 member years) are excluded. United Technologies is missing from 2010-2015 (the
+  snapshot data files it under UAL) and Bank of New York Mellon has no Tiingo history.
+- FSDS period ends are month-end rounded. Early 2010 is thin (minimum 16 names with a value on
+  a session), because fiscal-2008 10-Ks predate XBRL.
+- PBO is not estimable from two variants. The run took 77 s at 1.3 GB RSS; the panel build
+  took 3 min at 0.7 GB; the FSDS extraction took 4.6 min at 1.6 GB.
+- `--record` was not run; the controller records the two ledger rows once.

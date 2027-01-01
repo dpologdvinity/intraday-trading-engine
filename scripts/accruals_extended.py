@@ -18,6 +18,7 @@ docs/plans/2026-12-31-accruals-extended-panel.md. Development only: nothing afte
   closes, volumes and factors only to build the mask; no returns.
 * `run`: the 2 trials and the controls (refuses to run without coverage and a passing
   consistency check).
+* `picks`: post-hoc descriptive count of why the mask removes whole-panel picks (no returns).
 * `summarize`: `wave2_summarize(method="accruals_ext", expected=2, pbo_per_session=True)`,
   the comparison table (DSR at ledger trials + 2) and per-year excess. `--record` is for
   the controller only.
@@ -841,6 +842,43 @@ def run(args: argparse.Namespace) -> int:
     return 0
 
 
+def picks_cmd(args: argparse.Namespace) -> int:
+    """Post-hoc descriptive count (no returns; not a trial or control): per year, why the mask
+    removes whole-panel accruals picks (no bar that day, a bar but not a member, a member
+    masked by identity/dead/price rules) and how many names a day remain. Writes
+    `<out>/pick-diagnostic.json`."""
+    built = _built(args)
+    identity = _identity(args)
+    bars = load_bars(args.root, built["symbols"], "development")
+    mask, _ = masks(args, bars, identity)
+    accruals = accruals_matrix(_cik_tables(args), identity["year_cik"], bars.symbols, bars.dates)
+    picks = top_picks(factor_percentile(accruals, "accruals"), TOP)
+    member = member_mask(load_membership(args.root / "membership.json"), bars.symbols, bars.dates)
+    has = np.isfinite(bars.opens)
+    years = np.array([int(str(d)[:4]) for d in bars.dates])
+    out = {}
+    for year in ALL_YEARS:
+        rows = years == year
+        p = picks[rows]
+        total = max(int(p.sum()), 1)
+        removed = p & ~mask[rows]
+        out[str(year)] = {
+            "picks_per_day": round(int(p.sum()) / rows.sum(), 1),
+            "kept_per_day": round(int((p & mask[rows]).sum()) / rows.sum(), 1),
+            "removed_no_bar": round(int((removed & ~has[rows]).sum()) / total, 3),
+            "removed_bar_not_member": round(
+                int((removed & has[rows] & ~member[rows]).sum()) / total, 3
+            ),
+            "removed_member_masked": round(
+                int((removed & has[rows] & member[rows]).sum()) / total, 3
+            ),
+        }
+    write_json_atomic(args.out / "pick-diagnostic.json", out, indent=2)
+    for year, row in out.items():
+        _log(f"{year} {row}")
+    return 0
+
+
 # summarize ---------------------------------------------------------------------------------
 
 
@@ -939,6 +977,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("identity", identity_cmd),
         ("coverage", coverage_cmd),
         ("run", run),
+        ("picks", picks_cmd),
     )
     for name, handler in handlers:
         cmd = sub.add_parser(name)
