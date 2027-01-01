@@ -1640,7 +1640,16 @@ def test_a_weight_override_sizes_the_sleeve_and_is_logged(tmp_path):
     run(broker, runner, DAY1.open_ns + 30 * MINUTE)
     (row,) = allocator_rows(tmp_path)
     assert row["weights"]["momentum"] == 0.4 and row["reasons"] == {"momentum": "override"}
-    assert row["overrides"] == {"momentum": {"weight_override": 0.4, "override_reason": REASON}}
+    # The row says what the evidence alone gave: probation, from the positive validation mean.
+    assert row["overrides"] == {
+        "momentum": {
+            "weight_override": 0.4,
+            "override_reason": REASON,
+            "applied": True,
+            "evidence_tier": "probation",
+            "evidence_weight": 0.05,
+        }
+    }
     assert row["evidence"]["applied_weights"] == pytest.approx({"momentum": 0.4, "fallback": 0.6})
     assert broker.extra["portfolio"]["weights"] == pytest.approx({"momentum": 0.4, "fallback": 0.6})
     # Sized from the pinned weight: 0.5 of 0.40 x 1000 (probation would be 0.5 of 0.05 x 1000).

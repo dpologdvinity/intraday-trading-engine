@@ -9,7 +9,9 @@ returns as fractions, 0.001 = 10 bp). Tiers are evaluated in this order:
 * ``override``: not from evidence. The sleeve's config pins a weight (``WeightOverride``: a
   weight and a written reason) and the sleeve is not defunded, so it gets exactly that
   weight whatever tier its evidence would give. It is an explicit paper-evidence allocation
-  (for example to collect a forward record), not research funding, and the log row says so.
+  (for example to collect a forward record), not research funding, and the log row says so:
+  it records each configured override with its reason, whether it was applied and the tier
+  and weight the sleeve's evidence alone gave (``OverrideOutcome``).
   The tier sits right after ``defunded`` because the defund check is a loss guard on the
   sleeve's own forward record: a pinned weight never overrides it. Like probation, an
   override is never scaled down by funded overflow. ``check_overrides`` keeps all overrides
@@ -172,17 +174,34 @@ def check_overrides(overrides: Mapping[str, WeightOverride], config: AllocatorCo
 
 
 @dataclass(frozen=True)
+class OverrideOutcome:
+    """What one configured override did in one allocation.
+
+    ``applied`` is False when the sleeve was defunded: the defund check comes first, so its
+    weight stayed 0. ``evidence_tier`` and ``evidence_weight`` are what the sleeve's evidence
+    alone gave: ``funded`` (its Kelly weight before any scaling), ``probation``, ``unfunded``
+    or ``defunded`` (weight 0 for the last two). They let a forward record show how far a
+    pinned weight is from an earned one.
+    """
+
+    override: WeightOverride
+    applied: bool
+    evidence_tier: str
+    evidence_weight: float
+
+
+@dataclass(frozen=True)
 class Allocation:
     """Weights per sleeve plus the fallback remainder; they always sum to 1.
 
-    ``overrides`` holds the overrides that set a weight in this allocation (a defunded
-    sleeve's override is not applied, so it is absent); empty for every evidence-only run.
+    ``overrides`` has one ``OverrideOutcome`` per configured override, applied or not; it is
+    empty for every evidence-only allocation.
     """
 
     weights: dict[str, float]
     fallback: float
     reasons: dict[str, str]
-    overrides: dict[str, WeightOverride] = field(default_factory=dict)
+    overrides: dict[str, OverrideOutcome] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if any(w < 0 for w in self.weights.values()) or self.fallback < -SUM_TOLERANCE:
@@ -252,6 +271,19 @@ def _is_funded(evidence: SleeveEvidence, config: AllocatorConfig) -> bool:
     return len(paper) >= config.paper_sessions_min and float(paper.sum()) > 0.0
 
 
+def _evidence_tier(evidence: SleeveEvidence, config: AllocatorConfig) -> tuple[str, float]:
+    """The tier a sleeve's evidence alone gives, and its weight before any scaling.
+
+    ``funded`` (its Kelly weight), ``probation`` (``config.probation``) or ``unfunded`` (0).
+    The defund check comes before this and is not part of it.
+    """
+    if _is_funded(evidence, config):
+        return "funded", _kelly_weight(evidence, config)
+    if len(evidence.validation_daily) and float(evidence.validation_daily.mean()) > 0.0:
+        return "probation", config.probation
+    return "unfunded", 0.0
+
+
 def allocate(
     evidence: dict[str, SleeveEvidence],
     config: AllocatorConfig = DEFAULT_CONFIG,
@@ -264,8 +296,9 @@ def allocate(
     ``overrides`` maps a sleeve name to a ``WeightOverride``. An overridden sleeve gets that
     weight in place of its evidence tier's weight (reason ``"override"``), unless it is
     defunded, which is checked first for every sleeve. Overrides must name sleeves in
-    ``evidence`` and fit under the cap (``check_overrides``). Without overrides the result
-    is exactly the evidence-only allocation.
+    ``evidence`` and fit under the cap (``check_overrides``). Every configured override gets
+    an ``OverrideOutcome`` in the result, applied or not. Without overrides the result is
+    exactly the evidence-only allocation.
 
     Funded weights are scaled down proportionally when funded plus fixed (probation and
     override) weights exceed 1 (fixed weights never scale). If fixed weights alone exceed 1,
@@ -279,23 +312,26 @@ def allocate(
     reasons: dict[str, str] = {}
     funded: dict[str, float] = {}
     fixed: dict[str, float] = {}  # probation and override weights: never scaled by funded
-    applied: dict[str, WeightOverride] = {}
+    outcomes: dict[str, OverrideOutcome] = {}
     for name in sorted(evidence):
-        item = evidence[name]
-        if _is_defunded(item, config, seed):
+        defunded = _is_defunded(evidence[name], config, seed)
+        tier, tier_weight = (
+            ("defunded", 0.0) if defunded else _evidence_tier(evidence[name], config)
+        )
+        pinned = overrides.get(name)
+        if pinned is not None:
+            outcomes[name] = OverrideOutcome(pinned, not defunded, tier, tier_weight)
+        if defunded:
             reasons[name] = "defunded"
-        elif name in overrides:
+        elif pinned is not None:
             reasons[name] = "override"
-            fixed[name] = overrides[name].weight
-            applied[name] = overrides[name]
-        elif _is_funded(item, config):
-            reasons[name] = "funded"
-            funded[name] = _kelly_weight(item, config)
-        elif len(item.validation_daily) and float(item.validation_daily.mean()) > 0.0:
-            reasons[name] = "probation"
-            fixed[name] = config.probation
+            fixed[name] = pinned.weight
         else:
-            reasons[name] = "unfunded"
+            reasons[name] = tier
+            if tier == "funded":
+                funded[name] = tier_weight
+            elif tier == "probation":
+                fixed[name] = tier_weight
 
     fixed_total = sum(fixed.values())
     funded_total = sum(funded.values())
@@ -310,7 +346,7 @@ def allocate(
     weights.update(funded)
     weights.update(fixed)
     fallback = max(0.0, 1.0 - sum(weights.values()))
-    return Allocation(weights=weights, fallback=fallback, reasons=reasons, overrides=applied)
+    return Allocation(weights=weights, fallback=fallback, reasons=reasons, overrides=outcomes)
 
 
 class AllocatorLog:
@@ -338,9 +374,12 @@ class AllocatorLog:
     ) -> None:
         """Write one line: session, weights, fallback, reasons and the evidence summary.
 
-        A row of an allocation with applied overrides also has ``overrides``: per sleeve the
-        pinned ``weight_override`` and its written ``override_reason``. Evidence-only rows
-        keep the original five keys.
+        A row of an allocation with configured overrides also has ``overrides``. Per sleeve:
+        the configured ``weight_override`` (``weights`` holds the final weight, which differs
+        only when fixed weights had to be scaled), its written ``override_reason``,
+        ``applied`` (False for a defunded sleeve) and ``evidence_tier`` / ``evidence_weight``,
+        what the sleeve's evidence alone gave before any scaling. Evidence-only rows keep the
+        original five keys.
         """
         record: dict[str, object] = {
             "session": session_id,
@@ -351,8 +390,14 @@ class AllocatorLog:
         }
         if allocation.overrides:
             record["overrides"] = {
-                name: {"weight_override": item.weight, "override_reason": item.reason}
-                for name, item in sorted(allocation.overrides.items())
+                name: {
+                    "weight_override": outcome.override.weight,
+                    "override_reason": outcome.override.reason,
+                    "applied": outcome.applied,
+                    "evidence_tier": outcome.evidence_tier,
+                    "evidence_weight": outcome.evidence_weight,
+                }
+                for name, outcome in sorted(allocation.overrides.items())
             }
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # A line torn by a crash mid-write must not swallow this row: start a new line.
