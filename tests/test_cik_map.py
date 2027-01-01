@@ -1,0 +1,196 @@
+"""Tests for `hft.ml.cik_map`: the name rule, identity checks and CIK selection (synthetic)."""
+
+import json
+
+import pytest
+
+from hft.ml import cik_map
+from hft.ml.cik_map import FilerIndex, MemberYear, Overrides, same_entity
+from hft.ml.long_history import same_company
+from hft.ml.membership import Interval
+
+# (member name, name behind the ticker's bars): acquirers filing under the reused ticker,
+# from the family-I review.
+ACQUIRER_CASES = [
+    ("QLogic Corp.", "Marvell Technology Inc"),
+    ("QEP Resources Inc", "Diamondback Energy Inc"),
+    ("Barr Pharmaceuticals Inc", "Teva Pharmaceutical Industries Ltd"),
+    ("Thermo Electron Corp", "Avnet Inc"),
+    ("Tribune Media Co", "Nexstar Media Group Inc"),
+    ("Solectron Corp", "Flex Ltd"),
+    ("Supervalu Inc", "United Natural Foods Inc"),
+    ("MedImmune Inc", "AstraZeneca PLC"),
+    ("Reynolds American Inc", "British American Tobacco PLC"),
+    ("Symbol Technologies Inc", "Zebra Technologies Corp"),
+    ("American Standard Cos", "Trane Technologies plc"),
+]
+SAME = [
+    ("Wal-Mart Stores Inc", "Walmart Inc"),
+    ("Exxon Mobil Corp.", "Exxon Mobil Corp"),
+    ("Apple, Inc.", "Apple Inc"),
+    ("International Business Machines Corp.", "International Business Machines Corp"),
+    ("E. I. du Pont de Nemours & Co.", "DuPont de Nemours Inc"),
+    ("Bank of America Corp.", "Bank of America Corp"),
+    ("General Electric Co.", "General Electric Co"),
+    ("Dominion Resources Inc", "Dominion Energy Inc"),
+    ("3M Co.", "3M Company"),
+    ("Berkshire Hathaway Inc. Cl B", "Berkshire Hathaway Inc"),
+]
+
+
+@pytest.mark.parametrize(("member", "bars"), ACQUIRER_CASES)
+def test_acquirer_cases_are_different_entities(member, bars):
+    assert not same_entity(member, bars)
+
+
+@pytest.mark.parametrize(("a", "b"), SAME)
+def test_cosmetic_differences_are_the_same_entity(a, b):
+    assert same_entity(a, b)
+
+
+def test_same_company_accepts_three_review_cases_that_same_entity_rejects():
+    loose = [(a, b) for a, b in ACQUIRER_CASES if same_company(a, b)]
+    assert {a for a, _ in loose} >= {
+        "Symbol Technologies Inc",
+        "Reynolds American Inc",
+        "Tribune Media Co",
+    }
+    assert not any(same_entity(a, b) for a, b in loose)
+
+
+def test_unrelated_names_with_a_common_first_word():
+    assert not same_entity("American Express Co", "American Electric Power Co")
+    assert not same_entity("General Mills Inc", "General Motors Co")
+    assert not same_entity("United Parcel Service", "United Technologies Corp")
+
+
+NAMES = {
+    1466258: [
+        ("2012-02-15", "INGERSOLL-RAND PLC", ""),
+        ("2021-02-10", "TRANE TECHNOLOGIES PLC", "INGERSOLL-RAND PLC"),
+    ],
+    1288776: [("2012-01-26", "GOOGLE INC.", "")],
+    1652044: [("2016-02-11", "ALPHABET INC.", "")],
+    5: [("2012-03-01", "ACME HOLDINGS INC", "")],
+    6: [("2012-03-02", "ACME HOLDINGS CORP", "")],
+    7: [("2011-03-01", "ACME HOLDINGS LTD", ""), ("2012-05-01", "OTHER NAME INC", "")],
+}
+
+
+def test_filer_index_matches_within_years_and_former_names():
+    index = FilerIndex(NAMES)
+    assert index.matches("Ingersoll-Rand PLC", 2011, 2013) == {1466258}
+    assert index.matches("Ingersoll-Rand PLC", 2014, 2015) == set()
+    assert index.matches("Trane Technologies plc", 2020, 2022) == {1466258}
+    assert index.names_match(1466258, "Trane Technologies plc")
+    assert index.filed_years(1466258) == {2012, 2021}
+
+
+def test_identity_by_name_registrant_override_and_failure():
+    index = FilerIndex(NAMES)
+    none = Overrides()
+    member = MemberYear("TT", 2012, ("Ingersoll-Rand PLC",), "snapshot", 0.2)
+    assert cik_map.check_identity(member, "Trane Technologies plc", index, none) == (
+        True,
+        "registrant 1466258",
+    )
+    google = MemberYear("GOOGL", 2012, ("Google Inc.",), "snapshot", 1.5)
+    assert cik_map.check_identity(google, "Alphabet Inc", index, none) == (False, "names differ")
+    override = Overrides(identity={("GOOGL", 2012): "holding-company reorganisation"})
+    ok, why = cik_map.check_identity(google, "Alphabet Inc", index, override)
+    assert ok and why.startswith("override")
+    same = MemberYear("AAPL", 2012, ("Apple, Inc.",), "snapshot", 4.0)
+    assert cik_map.check_identity(same, "Apple Inc", index, none) == (True, "name")
+    assert cik_map.check_identity(same, None, index, none) == (False, "no Tiingo name")
+    excluded = Overrides(exclude={("AAPL", 2012): "test"})
+    assert not cik_map.check_identity(same, "Apple Inc", index, excluded)[0]
+
+
+def test_assign_cik_order_and_ambiguity():
+    index = FilerIndex(NAMES)
+    none = Overrides()
+    google = MemberYear("GOOGL", 2012, ("Google Inc.",), "snapshot")
+    assert cik_map.assign_cik(google, [1652044], index, none) == (1288776, "unique name match")
+    assert cik_map.assign_cik(google, [1288776], index, none)[1] == "ticker candidate, name matches"
+    acme = MemberYear("ACME", 2012, ("Acme Holdings Inc",), "snapshot")
+    # 5 and 6 filed inside 2012 under matching names, 7 only in 2011: still two inside.
+    cik, why = cik_map.assign_cik(acme, [], index, none)
+    assert cik is None and why.startswith("ambiguous")
+    assert cik_map.assign_cik(acme, [6], index, none) == (6, "ticker candidate, name matches")
+    forced = Overrides(cik={("ACME", 2012): (5, "checked by hand")})
+    assert cik_map.assign_cik(acme, [], index, forced) == (5, "override: checked by hand")
+    nobody = MemberYear("ZZZ", 2012, ("Nobody Corp",), "snapshot")
+    assert cik_map.assign_cik(nobody, [], index, none) == (
+        None,
+        "no registrant with a matching 10-K name",
+    )
+
+
+def test_assign_cik_tie_break_by_filing_inside_the_year():
+    names = {8: [("2012-03-01", "ZETA CORP", "")], 9: [("2011-03-01", "ZETA CORP", "")]}
+    member = MemberYear("ZETA", 2012, ("Zeta Corp",), "snapshot")
+    assert cik_map.assign_cik(member, [], FilerIndex(names), Overrides()) == (
+        8,
+        "name match filing inside the year",
+    )
+
+
+HISTORY = """<table id="changes"><tr><th>Date</th><th colspan="2">Added</th>
+<th colspan="2">Removed</th><th>Reason</th></tr>
+<tr><th>Ticker</th><th>Security</th><th>Ticker</th><th>Security</th></tr>
+<tr><td>March 19, 2019</td><td>FOXA</td><td>Fox Corporation</td><td>XX</td>
+<td>Old Co</td><td>merger</td></tr>
+<tr><td>June 1, 2020</td><td></td><td></td><td>FOXA</td><td>Fox Corp</td><td>cut</td></tr>
+</table>"""
+
+
+def test_parse_change_names_and_wikipedia_members():
+    changes = cik_map.parse_change_names(HISTORY)
+    assert [(c.date, c.added, c.added_name, c.removed) for c in changes] == [
+        ("2019-03-19", "FOXA", "Fox Corporation", "XX"),
+        ("2020-06-01", None, "", "FOXA"),
+    ]
+    intervals = {
+        "FOXA": [Interval("2019-03-19", "2020-06-01")],
+        "NEW": [Interval("2021-01-04", None)],
+    }
+    members = cik_map.wikipedia_members(intervals, changes, {"NEW": "New Co"}, [2019, 2020, 2021])
+    got = {(m.ticker, m.year): m.names for m in members}
+    assert got[("FOXA", 2019)] == ("Fox Corporation", "Fox Corp")
+    assert ("FOXA", 2021) not in got
+    assert got[("NEW", 2021)] == ("New Co",)
+
+
+def test_snapshot_members_keep_accepted_years_and_weights():
+    snapshots = {2012: [("Apple Inc.", "AAPL"), ("Google Inc.", "GOOG")]}
+    weights = {2012: {("Apple Inc.", "AAPL"): 4.0, ("Google Inc.", "GOOG"): 2.0}}
+    members = cik_map.snapshot_members(snapshots, weights, {"AAPL": {2012}, "GOOG": set()}, [2012])
+    assert members == [MemberYear("AAPL", 2012, ("Apple Inc.",), "snapshot", 4.0)]
+
+
+def test_load_overrides_requires_reasons(tmp_path):
+    path = tmp_path / "o.json"
+    path.write_text(json.dumps({"identity": [{"ticker": "googl", "years": [2010, 2011]}]}))
+    with pytest.raises(ValueError):
+        cik_map.load_overrides(path)
+    path.write_text(
+        json.dumps(
+            {
+                "identity": [{"ticker": "googl", "years": [2010, 2011], "reason": "r"}],
+                "cik": [{"ticker": "GOOGL", "years": [2012, 2012], "cik": 1288776, "reason": "c"}],
+            }
+        )
+    )
+    loaded = cik_map.load_overrides(path)
+    assert set(loaded.identity) == {("GOOGL", 2010), ("GOOGL", 2011)}
+    assert loaded.cik[("GOOGL", 2012)] == (1288776, "c")
+    assert cik_map.load_overrides(tmp_path / "missing.json") == Overrides()
+
+
+def test_ticker_ciks_merge_and_sec_file(tmp_path):
+    path = tmp_path / "company_tickers.json"
+    path.write_text(json.dumps({"0": {"cik_str": 1, "ticker": "BRK-B", "title": "B"}}))
+    sec = cik_map.read_sec_tickers(path)
+    assert sec == {"BRK-B": 1}
+    merged = cik_map.ticker_ciks_from({"BRK.B": [2]}, sec)
+    assert merged == {"BRK.B": [2, 1]}
