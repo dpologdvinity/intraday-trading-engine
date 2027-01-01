@@ -1729,3 +1729,53 @@ def test_v2_config_file_is_the_accruals_config_with_a_forward_evidence_weight():
     v2 = run_identity(book_budgets(config), parse_strategy(f"portfolio:{path}"), **base)
     old = run_identity(book_budgets(shadow), parse_strategy(f"portfolio:{shadow_path}"), **base)
     assert v2 != old
+
+
+def test_documented_by_hand_close_and_flat_check_call_only_the_described_endpoints(
+    tmp_path, monkeypatch, capsys
+):
+    """The restructure procedure's two Python blocks run against a fake paper client."""
+    import re
+    import runpy
+    import textwrap
+
+    from hft import broker as broker_module
+    from hft.trading.command import ROOT
+
+    text = (ROOT / "docs" / "operations.md").read_text()
+    section = text.split("### Restructure to portfolio-v2 (2027-01-05)")[1].split("\n## ")[0]
+    blocks = re.findall(r"<<'PY'\n(.*?)\n[ \t]*PY\n", section, flags=re.DOTALL)
+    assert len(blocks) == 2
+    calls = []
+
+    class Client:
+        def __init__(self, mode):
+            assert mode == "broker-paper"
+
+        def request(self, method, path, body=None):
+            calls.append((method, path))
+            if (method, path) == ("GET", "/v2/positions"):
+                return [{"symbol": "AMD", "qty": "0.1"}] if len(calls) == 1 else []
+            if (method, path) == ("GET", "/v2/orders?status=open&limit=500"):
+                return []
+            if (method, path) == ("GET", "/v2/account"):
+                return {"cash": "100256.00"}
+            if (method, path) == ("DELETE", "/v2/positions?cancel_orders=true"):
+                return [{"symbol": "AMD", "status": 200}]
+            raise AssertionError((method, path))
+
+    monkeypatch.setattr(broker_module, "AlpacaClient", Client)
+    for number, block in enumerate(blocks):
+        script = tmp_path / f"block{number}.py"
+        script.write_text(textwrap.dedent(block) + "\n")
+        runpy.run_path(str(script))  # imports the patched `hft.broker.AlpacaClient`
+    assert calls == [
+        ("GET", "/v2/positions"),
+        ("DELETE", "/v2/positions?cancel_orders=true"),
+        ("GET", "/v2/positions"),
+        ("GET", "/v2/orders?status=open&limit=500"),
+        ("GET", "/v2/account"),
+    ]
+    out = capsys.readouterr().out
+    assert "[('AMD', '0.1')]" in out
+    assert "0 positions, 0 open orders, cash 100256.00" in out

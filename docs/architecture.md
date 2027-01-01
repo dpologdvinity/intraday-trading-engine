@@ -105,8 +105,9 @@ operator activation remain prerequisites for the live path.
 ### Portfolio core and idea harness
 
 - `hft/portfolio/`: the sleeve interface and edge gate (`sleeve.py`), the momentum and
-  fallback sleeves (`sleeves/`), the evidence-based allocator (`allocator.py`) and the
-  nested walk-forward daily backtester (`backtest.py`). Daily horizon only; no live orders.
+  fallback sleeves (`sleeves/`), the evidence-based allocator with an explicit
+  forward-evidence weight override (`allocator.py`) and the nested walk-forward daily
+  backtester (`backtest.py`). Daily horizon only; no live orders.
 - `hft/ideas/`: the idea harness (`harness.py`) and registered daily-bar signals
   (`signals.py`). Shared half-spread plus slippage costs, entry-day block bootstrap and
   deflated Sharpe; the reserved test years are refused before any bar is read.
@@ -127,7 +128,7 @@ account. Paper only; the live gate is unchanged.
 - `hft/portfolio/live_bars.py`: the morning daily-bar refresh, the rebuild of bars from disk
   and today's opening price appended as the last row (live-only, not split-guarded).
 - `hft/trading/portfolio_config.py`: the TOML config (budget, schedule, sleeves, per-sleeve
-  drawdown limits) and the per-book budgets.
+  drawdown limits, optional pinned sleeve weights) and the per-book budgets.
 - `hft/trading/portfolio_runner.py`: the session schedule, weekly allocator step, sleeve
   decisions, sizing, exits and trims, shadow tracking, `ShadowBroker` for `--shadow-only` and
   the `paper_daily` evidence the allocator reads. Journals go to `allocator.jsonl` and

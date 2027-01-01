@@ -258,8 +258,10 @@ taskset -c 0-3,6-9 .venv/bin/python scripts/idea_loop.py --root data/ml --cycles
 sleeve and a trend-filtered, lowest-spread fallback basket) with an evidence-based
 allocator: a sleeve with a positive validation mean but weak evidence gets a 5% probation
 weight, funded sleeves get a fractional Kelly weight capped at 40%, and whatever is not
-allocated goes to the fallback basket. A nested walk-forward backtester
-replays the sleeves and the allocator on daily bars with the idea harness's cost model.
+allocated goes to the fallback basket. A config may pin one sleeve's weight (at most the
+cap) with a written reason as forward paper evidence; that is not research funding. A nested
+walk-forward backtester replays the sleeves and the allocator on daily bars with the idea
+harness's cost model.
 The development dry run (2016-2022 bars, criteria over 2021-2022) fails: +1.3% total at
 1x costs against +12.8% for holding, 10 of 24 months positive, 2022 at -21.7%
 ([results](docs/portfolio-backtest-results.md)). The holdout run is deferred. A live paper
