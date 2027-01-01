@@ -118,7 +118,7 @@ class MassiveClient:
             try:
                 body = self._transport(url, headers)
             except urllib.error.HTTPError as error:
-                text = _scrub(_body_prefix(error), self._token)
+                text = _body_prefix(error, self._token)
                 if error.code == 429 and not last:
                     delay = RATE_WAIT
                 elif error.code not in RETRY_STATUS or last:
@@ -142,12 +142,17 @@ class MassiveClient:
         raise MassiveError(f"no answer from {label}")  # pragma: no cover - loop always returns
 
 
-def _body_prefix(error: urllib.error.HTTPError, limit: int = 160) -> str:
-    """First `limit` characters of an HTTP error body (never any request header)."""
+def _body_prefix(error: urllib.error.HTTPError, secret: str = "", limit: int = 160) -> str:
+    """First `limit` characters of an HTTP error body with `secret` masked (never a header).
+
+    The mask is applied to up to 4,096 bytes before cutting, so a key that straddles the cut
+    cannot leak as a fragment.
+    """
     try:
-        return error.read()[:limit].decode("utf-8", "replace")
+        text = error.read()[:4096].decode("utf-8", "replace")
     except (OSError, ValueError):  # an unreadable body is not worth masking the status
         return ""
+    return _scrub(text, secret)[:limit]
 
 
 def tickers_url(*, active: bool, limit: int = PAGE_LIMIT) -> str:

@@ -208,3 +208,29 @@ def test_a_few_late_ipo_rows_are_tolerated_and_counted(tmp_path):
     av.fetch_listings(client, cache, ["2010-12-31"], include_delisted=False)
     manifest = json.loads((cache / "manifest.json").read_text())
     assert manifest["listing-active-2010-12-31.csv"]["ipo_after_date"] == 1
+
+
+def test_a_key_straddling_the_truncation_point_is_masked_before_cutting(tmp_path):
+    body = ("x" * 110 + KEY + " trailing").encode()  # the old 120-character cut split the key
+    client, _, _, _, _ = _client(tmp_path, [body])
+    with pytest.raises(av.AlphaVantageError) as caught:
+        client.get_csv("active", "2010-12-31")
+    assert "SECRET" not in str(caught.value) and "***" in str(caught.value)
+
+
+def test_a_header_only_csv_is_not_cached_and_ends_the_run(tmp_path):
+    client, _, transport, _, _ = _client(tmp_path, [_csv(), _csv(ROW_A)])
+    cache = tmp_path / "av"
+    outcomes = av.fetch_listings(client, cache, ["2010-12-31", "2011-12-31"])
+    assert outcomes == {"listing-delisted.csv": "stopped: the CSV has a header and no rows"}
+    assert not list(cache.glob("listing-*")) and len(transport.calls) == 1
+
+
+def test_listing_files_are_written_through_a_temp_file(tmp_path):
+    client, _, _, _, _ = _client(tmp_path, [_csv(ROW_A)])
+    cache = tmp_path / "av"
+    av.fetch_listings(client, cache, ["2010-12-31"], include_delisted=False)
+    assert sorted(p.name for p in cache.iterdir()) == [
+        "listing-active-2010-12-31.csv",
+        "manifest.json",
+    ]

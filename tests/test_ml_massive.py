@@ -186,3 +186,12 @@ def test_a_non_object_or_undecodable_answer_is_an_error():
         client.get_json("https://api.massive.com/v3/reference/tickers")
     with pytest.raises(massive.MassiveError, match="unexpected JSON shape"):
         client.get_json("https://api.massive.com/v3/reference/tickers")
+
+
+def test_a_key_straddling_the_truncation_point_is_masked_before_cutting():
+    body = b"x" * 150 + KEY.encode() + b" trailing"  # the 160-character cut falls inside the key
+    client, _ = _client(FakeTransport([_http_error(403, body)]))
+    with pytest.raises(massive.MassiveError) as caught:
+        client.get_json("https://api.massive.com/v3/reference/tickers")
+    assert "SECRET" not in str(caught.value) and "SECRET" not in caught.value.body
+    assert "***" in caught.value.body

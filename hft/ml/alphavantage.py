@@ -21,6 +21,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 import time
 import urllib.error
 import urllib.parse
@@ -176,7 +177,7 @@ class AlphaVantageClient:
         message = ""
         if isinstance(parsed, dict):
             message = next((str(v) for v in parsed.values() if isinstance(v, str)), "")
-        message = _scrub(message or text[:120], self._token).strip()[:160]
+        message = _scrub(message or text[:4096], self._token).strip()[:160]
         # an invalid parameter arrives as a JSON `Error Message` or, for a date before the
         # supported range, as a plain-text "Invalid data parameter" line
         rejected = (isinstance(parsed, dict) and "Error Message" in parsed) or (
@@ -207,6 +208,16 @@ IGNORED_DATE_SHARE = 0.05  # more IPO-after-date rows than this means the date w
 def ipo_after_date(rows: list[dict[str, str]], date: str) -> int:
     """Rows whose IPO date is after `date` (impossible in a true snapshot as of `date`)."""
     return sum(1 for r in rows if r["ipoDate"] and r["ipoDate"] > date)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Write `text` to `path` through a temp file and `os.replace` (no half-written CSV)."""
+    temp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        temp.write_text(text)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def listing_file(state: str, date: str | None) -> str:
@@ -257,18 +268,22 @@ def fetch_listings(
             log(f"{name}: stopped ({error})")
             break
         rows = parse_listing(text)
+        if not rows:  # a header with no rows is a hiccup, not a list: do not cache it
+            outcomes[name] = "stopped: the CSV has a header and no rows"
+            log(f"{name}: no rows; not cached")
+            break
         later = ipo_after_date(rows, date) if state == "active" and date else 0
         cache_dir.mkdir(parents=True, exist_ok=True)
         if rows and later / len(rows) > IGNORED_DATE_SHARE:
             # the API most likely ignored `date` and sent today's list: keep it for
             # inspection under another name, and do not ask for this date again
-            (cache_dir / f"{name}.ignored-date").write_text(text)
+            _write_text_atomic(cache_dir / f"{name}.ignored-date", text)
             rejected[name] = f"{later} of {len(rows)} rows have an IPO date after {date}"
             write_json_atomic(rejected_path, rejected, indent=1, sort_keys=True)
             outcomes[name] = f"rejected: {rejected[name]}"
             log(f"{name}: rejected ({rejected[name]})")
             continue
-        (cache_dir / name).write_text(text)
+        _write_text_atomic(cache_dir / name, text)
         manifest[name] = {
             "sha256": hashlib.sha256(text.encode()).hexdigest(),
             "rows": len(rows),
