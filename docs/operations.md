@@ -38,6 +38,15 @@ eligibility. A recording directory holds one stock. Missing history produces an
 insufficient-data report, never invented historical quotes. Calendar records
 handle holidays, DST and early closes.
 
+## External data keys
+
+Research data adapters read their keys from the environment (export them or keep them in the
+git-ignored `.env`; never print or commit the values): `TIINGO_API_KEY` for
+`scripts/tiingo_download.py` (end-of-day bars into `data/tiingo/`; `tickers`, `download`,
+`coverage`) and `FRED_API_KEY` for `scripts/fred_download.py` (macro series into `data/fred/`).
+Both adapters are acquisition only: they store the provider responses and a manifest with
+row counts, date spans, checksums and fetch times, and compute no returns or statistics.
+
 ## Train and compare
 
 ```bash
