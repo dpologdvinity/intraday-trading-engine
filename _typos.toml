@@ -26,3 +26,5 @@ extend-exclude = [
 "abd" = "abd"
 # DuPont / DowDuPont (company names in the point-in-time membership overrides).
 "pont" = "pont"
+# WestRock's ticker WRK (a Tiingo suspect history in the family-J extended panel).
+"wrk" = "wrk"
