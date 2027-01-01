@@ -12,6 +12,10 @@
         "@playwright/mcp@latest"
       ],
       "env": {}
+    },
+    "mcp-tradingview": {
+      "type": "http",
+      "url": "https://mcp.tradingview.com/mcp"
     }
   }
 }

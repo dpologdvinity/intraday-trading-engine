@@ -10,6 +10,9 @@
     "commit-commands@claude-plugins-official": true,
     "clangd-lsp@claude-plugins-official": true,
     "pyright-lsp@claude-plugins-official": true,
-    "github@claude-plugins-official": true
+    "github@claude-plugins-official": true,
+    "alpaca-trading@alpaca-plugins": true,
+    "alpaca-broker@alpaca-plugins": true,
+    "trading-skills-backtesting@claude-trading-skills": true
   }
 }
