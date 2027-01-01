@@ -428,3 +428,121 @@ def test_invalid_symbols_never_enter_the_panel():
     entry = symbols["BAD TICKER!"]
     assert not entry["in_panel"] and entry["excluded"] in {"invalid_symbol", "type:note"}
     assert symbols["GOOD"]["in_panel"]
+
+
+def test_a_reused_ticker_with_an_active_holder_is_not_delisted_and_is_flagged():
+    rows = [trow("RE", start="2019-01-02", end="2026-12-31")]
+    records = [
+        mrec("RE", name="New Co", active=True),
+        mrec("RE", name="Old Co", active=False, delisted="2015-04-01"),
+    ]
+    entry = build(rows, records)["symbols"]["RE"]
+    assert entry["delisted"] is False and entry["delisted_date"] is None
+    assert {"delist_date_conflict", "ticker_reuse_suspected", "ticker_reuse_likely"} <= set(
+        entry["flags"]
+    )
+    # a delisting dated before the served holder existed belongs to an earlier holder
+    assert entry["delisting_earlier_holder"] == {"massive": "2015-04-01"}
+    assert entry["delisting_candidates"] == {}
+
+
+def test_an_alphavantage_delisting_inside_an_active_holders_span_is_a_conflict_not_a_delisting():
+    rows = [trow("LAT", start="2001-01-03", end="2026-12-31")]
+    snapshots = {"2012-12-31": [avrow("LAT")]}
+    entry = build(rows, [], snapshots, [avrow("LAT", delisting="2024-05-01")])["symbols"]["LAT"]
+    assert not entry["delisted"] and entry["delisted_date"] is None
+    assert {"delist_date_conflict", "ticker_reuse_suspected"} <= set(entry["flags"])
+    assert entry["delisting_candidates"] == {"alphavantage": "2024-05-01"}
+
+
+def test_massive_delisting_wins_over_a_tiingo_tail_that_runs_to_the_end_of_the_list():
+    rows = [trow("TAIL", start="2001-01-03", end="2026-12-31")]
+    entry = build(rows, [mrec("TAIL", active=False, delisted="2012-05-03")])["symbols"]["TAIL"]
+    assert entry["delisted"] and entry["delisted_date"] == "2012-05-03"
+    assert entry["delisted_source"] == "massive"
+    assert "delist_date_conflict" in entry["flags"]  # Tiingo's rows continue after the delisting
+    assert "ticker_reuse_suspected" not in entry["flags"]  # a stale tail is the likelier reason
+
+
+def test_a_delisted_holder_while_massive_lists_an_active_record_is_flagged_as_reuse():
+    # the second row fixes the list's last date, so "GONE" ended long before it
+    rows = [trow("GONE", start="2001-01-03", end="2015-05-05"), trow("LIVE")]
+    entry = build(rows, [mrec("GONE", active=True)])["symbols"]["GONE"]
+    assert entry["delisted"] and entry["delisted_date"] == "2015-05-05"
+    assert entry["delisted_source"] == "tiingo"
+    assert {"delist_date_conflict", "ticker_reuse_suspected"} <= set(entry["flags"])
+
+
+def test_tiingo_rows_without_dates_are_ignored_and_counted_not_fatal():
+    rows = [
+        trow("GOOD"),
+        trow("NOSTART", start=""),
+        trow("NOEND", end=""),
+        trow("MIXED"),
+        trow("MIXED", start=""),  # the dated row of the same ticker still counts
+    ]
+    universe = build(rows)
+    assert sorted(universe["symbols"]) == ["GOOD", "MIXED"]
+    assert universe["counts"]["tiingo"]["rows_without_dates"] == 3
+    assert len(universe["symbols"]["MIXED"]["tiingo_rows"]) == 1
+
+
+def test_summary_uses_the_window_the_universe_was_built_with():
+    rows = [trow("OLD", end="2014-03-03"), trow("LIVE")]
+    massive = [mrec("OLD", active=False, delisted="2014-03-03")]
+    inside = build_universe(rows, massive, {}, [], window=("2010-01-01", "2022-12-31"))
+    narrow = build_universe(rows, massive, {}, [], window=("2010-01-01", "2012-12-31"))
+    assert inside["counts"]["panel_delisted"]["by_window_end"] == 1
+    assert narrow["counts"]["panel_delisted"]["by_window_end"] == 0  # 2014 is after that window
+    assert narrow["counts"]["panel_delisted"]["after_window"] == 1
+
+
+def test_ipo_date_is_the_served_holders_not_an_earlier_holders():
+    rows = [
+        trow("MON", "NYSE", "2000-10-18", "2018-06-08"),
+        trow("MON", "NASDAQ", "2021-03-16", "2022-12-23"),
+        trow("ONE", "NYSE", "1995-05-02", "2026-12-31"),
+    ]
+    snapshots = {
+        "2010-01-04": [avrow("MON", "Monsanto Company", ipo="2000-10-18")],
+        "2021-12-31": [avrow("MON", "Monument Circle Acquisition Corp", ipo="2021-03-17")],
+        "2012-12-31": [avrow("ONE", ipo="1995-05-02")],
+    }
+    symbols = build(rows, snapshots=snapshots)["symbols"]
+    assert (
+        symbols["MON"]["ipo_date"] == "2021-03-17"
+        and symbols["MON"]["ipo_source"] == "alphavantage"
+    )
+    assert symbols["ONE"]["ipo_date"] == "1995-05-02"
+    # without Alpha Vantage the served row's own start is used
+    assert (
+        build([trow("NOAV", "NYSE", "2003-04-07", "2026-12-31")])["symbols"]["NOAV"]["ipo_date"]
+        == "2003-04-07"
+    )
+
+
+def test_massive_delisted_coverage_counts_records_tiingo_cannot_supply():
+    rows = [trow("HAVE", end="2013-05-06"), trow("PFDX", end="2014-01-02"), trow("LIVE")]
+    massive = [
+        mrec("HAVE", active=False, delisted="2013-05-06"),
+        mrec("PFDX", type="PFD", active=False, delisted="2014-01-02"),
+        mrec("LOST", active=False, delisted="2013-08-09"),
+        mrec("DOT.B", active=False, delisted="2013-09-09"),  # Tiingo spells it DOT-B
+        mrec("OLD", active=False, delisted="2009-05-05"),  # before the window
+        mrec("LATE", active=False, delisted="2023-05-05"),  # after the window
+        mrec("OTCX", active=False, delisted="2013-09-09", exch="OTCM"),  # not a US exchange
+        mrec("LIVE"),
+    ]
+    rows.append(trow("DOT-B", end="2013-09-09"))
+    coverage = build(rows, massive)["counts"]["massive_delisted_coverage"]
+    assert coverage == {"2013": {"records": 3, "with_tiingo_ticker": 2, "in_panel": 2}}
+
+
+def test_a_delisting_in_the_lists_final_weeks_counts_when_tiingos_last_row_agrees():
+    rows = [trow("NEWDEL", end="2026-12-28"), trow("AHTR", end="2026-12-31"), trow("LIVE")]
+    delisted = [avrow("NEWDEL", delisting="2026-12-28"), avrow("AHTR", delisting="2026-12-04")]
+    symbols = build(rows, [], {"2020-12-31": [avrow("NEWDEL"), avrow("AHTR")]}, delisted)["symbols"]
+    assert symbols["NEWDEL"]["delisted"] and symbols["NEWDEL"]["delisted_date"] == "2026-12-28"
+    assert "delist_date_conflict" not in symbols["NEWDEL"]["flags"]
+    # Tiingo's rows run 27 days past Alpha Vantage's date: not delisted, and flagged
+    assert not symbols["AHTR"]["delisted"] and "delist_date_conflict" in symbols["AHTR"]["flags"]

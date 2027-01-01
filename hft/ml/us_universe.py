@@ -54,6 +54,7 @@ DELIST_TOLERANCE_DAYS = 10  # candidate delisting dates further apart than this 
 OVERLAP_DAYS = 7  # two Tiingo rows overlapping by more than this are two listings at once
 NAME_OVERLAP = 0.5  # share of the shorter name's words two names must share to count as alike
 ACTIVE_MARGIN_DAYS = 30  # a Tiingo row ending this close to the list's last date is active
+IPO_SLACK_DAYS = 30  # an IPO this long after the served row's start still belongs to its holder
 SHADOW_MIN_DAYS = 60  # window days of an unserved row that make its history "hidden"
 VERSION = 1
 
@@ -267,41 +268,70 @@ def _type_decision(
 
 
 def _delisting(
-    tiingo_rows: Sequence[Mapping[str, str]],
+    served: Mapping[str, str],
     massive_records: Sequence[Mapping],
     av_info: Mapping | None,
     cutoff: str,
 ) -> dict:
-    """Delisting evidence per source, the chosen date (Massive, then Alpha Vantage, then
-    Tiingo's last date) and whether the sources disagree by more than `DELIST_TOLERANCE_DAYS`."""
-    candidates: dict[str, str] = {}
+    """Delisting evidence for the holder whose prices the ticker serves (`served` row).
+
+    Candidate dates: Massive's `delisted_utc` of an inactive record, Alpha Vantage's
+    `delistingDate`, and the served row's last date when it ended before `cutoff`. A date
+    before the served row's start belongs to an earlier holder of the ticker: it is kept in
+    `earlier_holder`, never chosen. The chosen date follows the order Massive, Alpha Vantage,
+    Tiingo; while Tiingo still lists the served row as trading, only Massive can delist it (the
+    Tiingo rows are then a stale tail). Returns `delisted`, `delisted_date`, `delisted_source`,
+    `candidates`, `earlier_holder`, `conflict` (the sources disagree: dates more than
+    `DELIST_TOLERANCE_DAYS` apart, an earlier holder, or a status that contradicts Tiingo's),
+    `reuse` (the evidence points to two holders) and `reuse_likely` (an earlier holder's
+    delisting predates the served row).
+    """
+    start, end = served["startDate"], served["endDate"]
+    found: dict[str, str] = {}
     stamps = [
         str(r["delisted_utc"])[:10]
         for r in massive_records
         if not r.get("active", True) and r.get("delisted_utc")
     ]
     if stamps:
-        candidates["massive"] = max(stamps)
+        found["massive"] = max(stamps)
     av_dates = [
         r["delistingDate"] for r in (av_info["delisted"] if av_info else []) if r["delistingDate"]
     ]
     if av_dates:
-        candidates["alphavantage"] = max(av_dates)
-    last_end = max((r["endDate"] for r in tiingo_rows), default="")
-    if last_end and last_end < cutoff:
-        candidates["tiingo"] = last_end
-    chosen_source = next(
-        (s for s in ("massive", "alphavantage", "tiingo") if s in candidates), None
+        found["alphavantage"] = max(av_dates)
+    # Tiingo shows the served holder stopped trading when its last row is before the cutoff, or
+    # when Massive or Alpha Vantage date the delisting within tolerance of that last row
+    # (a delisting in the list's final weeks has no row-free tail yet to show it)
+    agrees = any(
+        day >= start and _days_between(day, end) <= DELIST_TOLERANCE_DAYS for day in found.values()
     )
-    inactive = any(not r.get("active", True) for r in massive_records)
+    ended = (bool(cutoff) and end < cutoff) or agrees
+    if ended:
+        found["tiingo"] = end
+    earlier = {source: day for source, day in found.items() if day < start}
+    candidates = {source: day for source, day in found.items() if day >= start}
+    massive_active = any(r.get("active", True) for r in massive_records)
+    undated_inactive = any(
+        not r.get("active", True) and not r.get("delisted_utc") for r in massive_records
+    )
+    chosen = None
+    if ended or "massive" in candidates:
+        chosen = next((s for s in ("massive", "alphavantage", "tiingo") if s in candidates), None)
     dates = list(candidates.values())
-    conflict = len(dates) > 1 and _days_between(min(dates), max(dates)) > DELIST_TOLERANCE_DAYS
+    spread = len(dates) > 1 and _days_between(min(dates), max(dates)) > DELIST_TOLERANCE_DAYS
+    contradicts = (not ended and bool(candidates)) or (ended and massive_active)
     return {
-        "delisted": chosen_source is not None or inactive,
-        "delisted_date": candidates[chosen_source] if chosen_source else None,
-        "delisted_source": chosen_source or ("massive" if inactive else None),
+        "delisted": chosen is not None or undated_inactive,
+        "delisted_date": candidates[chosen] if chosen else None,
+        "delisted_source": chosen or ("massive" if undated_inactive else None),
         "candidates": candidates,
-        "conflict": conflict,
+        "earlier_holder": earlier,
+        "conflict": spread or bool(earlier) or contradicts,
+        "reuse": bool(earlier)
+        or (ended and massive_active)
+        or (not ended and bool(candidates) and "massive" not in candidates),
+        "reuse_likely": bool(earlier),
     }
 
 
@@ -450,7 +480,7 @@ def build_symbol(
     if massive_records and not relevant:
         flags.append("massive_record_before_window")
 
-    delist = _delisting(tiingo_rows, relevant, av_info, cutoff)
+    delist = _delisting(served, relevant, av_info, cutoff)
     if delist["conflict"]:
         flags.append("delist_date_conflict")
 
@@ -468,9 +498,10 @@ def build_symbol(
         flags.append("av_relisted")
     if massive_name and av_names and names_differ(massive_name, av_names[-1][1]):
         flags.append("massive_name_mismatch")
-    if overlap or relisted:
+    if overlap or relisted or delist["reuse_likely"]:
         flags.append("ticker_reuse_likely")
-    if {"tiingo_multi_row", "av_name_change", "av_relisted", "massive_name_mismatch"} & set(flags):
+    hints = {"tiingo_multi_row", "av_name_change", "av_relisted", "massive_name_mismatch"}
+    if delist["reuse"] or hints & set(flags):
         flags.append("ticker_reuse_suspected")
 
     av_exchange = (
@@ -490,13 +521,19 @@ def build_symbol(
         (x for x in (served["exchange"], av_exchange, massive_exchange) if x in US_EXCHANGES),
         served["exchange"],
     )
-    av_ipos = [
-        r["ipoDate"]
-        for r in (list(av_info["snapshots"].values()) + av_info["delisted"] if av_info else [])
-        if r["ipoDate"]
-    ]
-    tiingo_start = min(r["startDate"] for r in tiingo_rows)
-    ipo_date, ipo_source = (min(av_ipos), "alphavantage") if av_ipos else (tiingo_start, "tiingo")
+    av_ipos = sorted(
+        {
+            r["ipoDate"]
+            for r in (list(av_info["snapshots"].values()) + av_info["delisted"] if av_info else [])
+            if r["ipoDate"]
+        }
+    )
+    # a reused ticker has one IPO date per holder: take the latest one not after the served
+    # row's start, which is the holder whose prices the file contains
+    limit = (date.fromisoformat(served["startDate"]) + timedelta(days=IPO_SLACK_DAYS)).isoformat()
+    before = [d for d in av_ipos if d <= limit]
+    av_ipo = max(before) if before else (av_ipos[0] if av_ipos else None)
+    ipo_date, ipo_source = (av_ipo, "alphavantage") if av_ipo else (served["startDate"], "tiingo")
     cik = next((str(r["cik"]) for r in relevant if r.get("cik")), None)
     figi = next((str(r["composite_figi"]) for r in relevant if r.get("composite_figi")), None)
 
@@ -522,6 +559,7 @@ def build_symbol(
         "delisted_date": delist["delisted_date"],
         "delisted_source": delist["delisted_source"],
         "delisting_candidates": delist["candidates"],
+        "delisting_earlier_holder": delist["earlier_holder"],
         "tiingo_rows": [
             {"exchange": r["exchange"], "start": r["startDate"], "end": r["endDate"]}
             for r in sorted(in_window, key=lambda r: (r["startDate"], r["endDate"]))
@@ -584,15 +622,16 @@ def build_universe(
     Tickers Tiingo does not list cannot be downloaded and are only counted in the snapshot
     coverage. `symbols` maps upper-case Tiingo tickers to `build_symbol` entries.
     """
+    dated_rows = [r for r in tiingo_rows if r["startDate"] and r["endDate"]]
     stock_rows = [
-        r for r in tiingo_rows if r["assetType"] == "Stock" and r["priceCurrency"] == "USD"
+        r for r in dated_rows if r["assetType"] == "Stock" and r["priceCurrency"] == "USD"
     ]
-    cutoff = _latest_end_cutoff(tiingo_rows)
+    cutoff = _latest_end_cutoff(dated_rows)
     by_ticker: dict[str, list[Mapping[str, str]]] = {}
     for row in stock_rows:
         by_ticker.setdefault(row["ticker"].upper(), []).append(row)
     every_row: dict[str, list[Mapping[str, str]]] = {}
-    for row in tiingo_rows:
+    for row in dated_rows:
         if row["ticker"].upper() in by_ticker:
             every_row.setdefault(row["ticker"].upper(), []).append(row)
     exact, upper = index_massive(massive_records)
@@ -622,23 +661,27 @@ def build_universe(
         for t, rows in by_ticker.items()
         if any(_overlaps(r["startDate"], r["endDate"], window) for r in rows)
     }
-    counts = summarize(symbols)
+    counts = summarize(symbols, window)
     counts["tiingo"] = {
         "rows": len(tiingo_rows),
+        "rows_without_dates": len(tiingo_rows) - len(dated_rows),
         "stock_usd_rows": len(stock_rows),
         "stock_usd_tickers": len(by_ticker),
         "tickers_in_window": len(in_window_tickers),
         "tickers_not_us_listed": len(in_window_tickers) - len(symbols),
     }
     counts["av_snapshot_coverage"] = snapshot_coverage(av_snapshots, symbols, by_ticker)
+    counts["massive_delisted_coverage"] = massive_delisted_coverage(
+        massive_records, by_ticker, symbols, window
+    )
     return {"version": VERSION, "window": list(window), "counts": counts, "symbols": symbols}
 
 
-def summarize(symbols: Mapping[str, Mapping]) -> dict:
+def summarize(symbols: Mapping[str, Mapping], window: tuple[str, str] = WINDOW) -> dict:
     """Counts of a universe: types, exclusions, and for the panel exchange, listing decade,
     delisting status, flags, and the sources that decided type and listing."""
     panel = [e for e in symbols.values() if e["in_panel"]]
-    window_end = WINDOW[1]
+    window_end = window[1]
     dated = [e["delisted_date"] for e in panel if e["delisted"] and e["delisted_date"]]
     delisted = sum(1 for e in panel if e["delisted"])
     return {
@@ -699,6 +742,42 @@ def snapshot_coverage(
             for key in ("stocks", "in_panel", "excluded", "no_tiingo_ticker", "no_universe_entry")
         }
     return report
+
+
+def massive_delisted_coverage(
+    massive_records: Iterable[Mapping],
+    stock_tickers: Iterable[str],
+    symbols: Mapping[str, Mapping],
+    window: tuple[str, str] = WINDOW,
+) -> dict[str, dict[str, int]]:
+    """By delisting year: Massive common-stock records delisted inside the window on a US
+    exchange, how many have a Tiingo Stock/USD ticker, and how many are in the panel.
+
+    The gap is the honest size of what Tiingo cannot supply. It overstates the loss: a
+    ticker change (the history then sits under the new ticker), a closed-end fund that
+    Massive types `CS`, a SPAC shell and a when-issued line also count as missing. Tickers
+    match Tiingo's spelling (`.` becomes `-`); lower-case suffixes (`AANw`) never match.
+    """
+    tickers = set(stock_tickers)
+    report: dict[str, Counter] = {}
+    for record in massive_records:
+        stamp = str(record.get("delisted_utc") or "")[:10]
+        if (
+            record.get("type") != "CS"
+            or record.get("active", True)
+            or not window[0] <= stamp <= window[1]
+            or str(record.get("primary_exchange")) not in MASSIVE_EXCHANGES
+        ):
+            continue
+        key = str(record["ticker"]).upper().replace(".", "-")
+        row = report.setdefault(stamp[:4], Counter())
+        row["records"] += 1
+        row["with_tiingo_ticker"] += key in tickers
+        row["in_panel"] += bool(symbols.get(key, {}).get("in_panel"))
+    return {
+        year: {k: row[k] for k in ("records", "with_tiingo_ticker", "in_panel")}
+        for year, row in sorted(report.items())
+    }
 
 
 def panel_symbols(universe: Mapping) -> list[str]:
