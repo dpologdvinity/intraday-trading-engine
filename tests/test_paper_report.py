@@ -680,3 +680,105 @@ def test_malformed_override_entries_fall_back_to_the_bare_reason():
         row = _override_row()
         row["overrides"] = junk
         assert _reasons(module, row) == ["- accruals: override", "- momentum: probation"]
+
+
+def _write_cash_yield_run(tmp_path):
+    """A portfolio run whose fallback sleeve holds SGOV as its cash yield and KO as a risk lot.
+
+    The SGOV book's `start` row says role "cash_yield", as the portfolio runner writes it. It
+    bought SGOV on 2025-10-08, sold it on 10-09 (a completed round trip) and bought it again.
+    """
+    day8, day9, day10 = 1_759_952_100 * NS, 1_760_038_500 * NS, 1_760_124_900 * NS
+    log = EventLog(tmp_path / "fallback" / "SGOV-1.jsonl", clock=lambda: day10)
+    log.write("start", event_ns=1, metadata={"sleeve": "fallback", "role": "cash_yield"})
+    for execution_id, quantity, price, stamp in (
+        ("s1", "10", "100.40", day8),
+        ("s2", "-10", "100.50", day9),
+        ("s3", "9", "100.45", day10),
+    ):
+        log.write(
+            "fill",
+            event_ns=stamp,
+            execution={
+                "execution_id": execution_id,
+                "signed_quantity": quantity,
+                "price": price,
+                "timestamp_ns": stamp,
+            },
+        )
+        if execution_id == "s2":
+            log.write(
+                "trade",
+                event_ns=day9,
+                entry_ns=day8,
+                exit_ns=day9,
+                pnl="1.00",
+                opening_notional="1004",
+            )
+    log.write(
+        "equity",
+        event_ns=day10,
+        symbol="SGOV",
+        equity="1000.45",
+        cash="96.40",
+        position="9",
+        session="2025-10-10",
+        sleeve_capital="1000",
+    )
+    log.close()
+    log = EventLog(tmp_path / "fallback" / "KO-1.jsonl", clock=lambda: day10)
+    log.write("start", event_ns=1, metadata={"sleeve": "fallback"})
+    log.write(
+        "fill",
+        event_ns=day9,
+        execution={
+            "execution_id": "k1",
+            "signed_quantity": "2",
+            "price": "50",
+            "timestamp_ns": day9,
+        },
+    )
+    log.write(
+        "trade", event_ns=day9, entry_ns=day8, exit_ns=day9, pnl="-2.00", opening_notional="100"
+    )
+    log.write("equity", event_ns=day10, equity="1000", cash="898", position="2")
+    log.close()
+
+
+def test_the_cash_yield_holding_is_labelled_and_kept_apart_from_risk_positions(tmp_path):
+    _write_cash_yield_run(tmp_path)
+    module = _module()
+    trades = module.load_trades(tmp_path)
+    roles = {t["symbol"]: t.get("role") for t in trades}
+    assert roles == {"SGOV": "cash_yield", "KO": None}  # risk items carry no role key
+    lots = module.load_open_lots(tmp_path)
+    assert [(lot["symbol"], lot.get("role")) for lot in lots] == [
+        ("KO", None),
+        ("SGOV", "cash_yield"),
+    ]
+    sessions = module.load_sessions(tmp_path)
+    market = ["2025-10-08", "2025-10-09", "2025-10-10"]
+    marks = module.load_marks(tmp_path)
+    text = module.markdown("demo", trades, sessions, market, lots, marks=marks, today="2025-10-10")
+    # Session rows name the holding.
+    assert "| 2025-10-08 | fallback | - | SGOV (cash yield) | 100.40 | - | open | |" in text
+    assert "| 2025-10-09 | fallback | - | SGOV (cash yield) | - | 100.50 | +1.00 | +10 |" in text
+    assert "| 2025-10-09 | fallback | - | KO | 50.00 | - | -2.00 | -200 |" in text
+    assert "| 2025-10-10 | fallback | - | SGOV (cash yield) | 100.45 | - | open | |" in text
+    # Trade totals, the sleeve table and the months count the risk trade only.
+    assert "| 2025-10-09 | -2.00 | -2.00% | -2.00 |" in text
+    assert "Total -2.00 over 1 trades on 1 sessions." in text
+    assert "| fallback | 1 | -2.00 | 1000.00 | - | 0 | 0% | no halt |" in text
+    assert "| 2025-10 | -2.00 | - |" in text
+    risk, cash = text.split("## Open positions")[1].split("## Cash yield")
+    assert "| fallback | KO | 2025-10-09 | 2 | 2 | 50.00 | 51.00 | +2.00% | +2.00 |" in risk
+    assert "SGOV" not in risk
+    assert "| fallback | SGOV | 2025-10-10 | 1 | 9 | 100.45 | 100.45 | +0.00% | +0.00 |" in cash
+    assert "Realised on 1 completed cash-yield round trips: +1.00." in cash
+    assert "not a risk position" in cash
+    plain = module.report(trades, lots)
+    closed, held = plain.split("open positions")
+    assert "SGOV" not in closed and "total -2.00 over 1 trades" in closed
+    risk_text, cash_text = held.split("cash yield")
+    assert "KO" in risk_text and "SGOV" not in risk_text
+    assert "SGOV" in cash_text and "realised on 1 completed round trips: +1.00" in cash_text
