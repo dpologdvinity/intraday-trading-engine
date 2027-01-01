@@ -199,6 +199,7 @@ def download_quarters(
         if entry and path.exists() and _sha256(path) == entry["sha256"]:
             continue
         temp = path.with_name(f".{path.name}.tmp")
+        meta: dict[str, str] = {}  # response headers of the successful attempt
         for attempt in range(ATTEMPTS):
             wait = last + interval - clock()
             if wait > 0:

@@ -19,6 +19,9 @@ docs/plans/2026-12-31-accruals-extended-panel.md. Development only: nothing afte
 * `run`: the 2 trials and the controls (refuses to run without coverage and a passing
   consistency check).
 * `picks`: post-hoc descriptive count of why the mask removes whole-panel picks (no returns).
+* `run-amendment`: Amendment 1 (post-hoc, written after the pre-registered trials ran): the
+  two tradable-pool trials and the control set on the corrected identity data.
+* `identity-diff`: Amendment 1's identity and CIK corrections and the picks they change.
 * `summarize`: `wave2_summarize(method="accruals_ext", expected=2, pbo_per_session=True)`,
   the comparison table (DSR at ledger trials + 2) and per-year excess. `--record` is for
   the controller only.
@@ -102,7 +105,13 @@ from hft.ml.tiingo_panel import (
     stitch_tiingo,
 )
 from hft.ml.universe import read_symbol_file
-from hft.ml.wave2 import controls_table, wave2_summarize, write_json_atomic, write_variant
+from hft.ml.wave2 import (
+    controls_table,
+    variant_id,
+    wave2_summarize,
+    write_json_atomic,
+    write_variant,
+)
 
 METHOD = "accruals_ext"
 EXPECTED = 2
@@ -355,7 +364,19 @@ def identity_cmd(args: argparse.Namespace) -> int:
     year_cik: dict[str, dict[int, int | None]] = {}
     defaults: dict[str, dict] = {}
     for symbol in symbols:
-        assigned = {y: by_key[(symbol, y)].cik for y in range(2010, 2023) if (symbol, y) in by_key}
+        tiingo_years = _tiingo_years(detail.get(symbol, {}))
+        # Amendment 1: a member year whose identity fails (checked in Tiingo years) gets no
+        # CIK, so a mislabelled row (UAL 2010-2014 carrying United Technologies' CIK) does not
+        # enter the ranking pool.
+        assigned = {
+            y: (
+                None
+                if y in tiingo_years and not by_key[(symbol, y)].identity
+                else by_key[(symbol, y)].cik
+            )
+            for y in range(2010, 2023)
+            if (symbol, y) in by_key
+        }
         default, why = None, "none"
         cf_cik = _companyfacts_cik(args, cf.get(symbol, []))
         labels = [tiingo_names.get(symbol, "")] + [
@@ -761,6 +782,32 @@ def variant_plan() -> list[tuple[str, dict, str, tuple[int, ...]]]:
     return plan
 
 
+AMENDMENT_RULES = (
+    ("accruals-top25-h63-pit-ext-tradable", 63),
+    ("accruals-top25-h21-pit-ext-tradable", 21),
+)
+
+
+def amendment_plan() -> list[tuple[str, dict, str, tuple[int, ...]]]:
+    """Amendment 1 (post-hoc, docs/specs/2026-12-31-accruals-extended-panel-preregistration.md):
+    the two tradable-pool trials, then the pre-registered control set re-run on the
+    corrected data, each accruals control with the tradable pool. Configs carry
+    `amendment: 1` so no variant id collides with a pre-registered one."""
+    tag = {"amendment": 1}
+    plan = []
+    for rule, hold in AMENDMENT_RULES:
+        config = {"method": METHOD, "rule": rule, "top": TOP, "hold": hold, "universe": UNIVERSE}
+        plan.append((rule, config | {"pool": "tradable"} | tag, "pit", ALL_YEARS))
+    for name, config, mode, years in variant_plan():
+        if not config.get("control"):
+            continue
+        extra = dict(tag)
+        if mode in ("pit", "members", "current"):
+            extra["pool"] = "tradable"
+        plan.append((f"{name}-amendment-1", config | extra, mode, years))
+    return plan
+
+
 def _columns(bars: Bars, names: list[str]) -> tuple[Bars, np.ndarray]:
     """Bars restricted to `names` (in bars order) and the column indices."""
     wanted = set(names)
@@ -786,15 +833,27 @@ def masked_pick_share(picks: np.ndarray, mask: np.ndarray, dates: np.ndarray) ->
     return out
 
 
-def run(args: argparse.Namespace) -> int:
-    """Score the trials and controls; coverage and a passing consistency check come first."""
+def _ready(args: argparse.Namespace) -> bool:
+    """Coverage exists and the FSDS-vs-companyfacts consistency check passed."""
     if not (args.out / "coverage.json").exists():
         print(f"error: {args.out / 'coverage.json'} is missing; run `coverage` first")
-        return 2
-    check = json.loads((args.out / "consistency.json").read_text())
-    if not check["passed"]:
+        return False
+    if not json.loads((args.out / "consistency.json").read_text())["passed"]:
         print("error: the FSDS-vs-companyfacts consistency check failed; no returns computed")
-        return 2
+        return False
+    return True
+
+
+def tradable(values: np.ndarray, opens: np.ndarray) -> np.ndarray:
+    """`values` with NaN where the name has no bar (no open) on the session: Amendment 1's
+    ranking pool, so a name that cannot be traded on the entry day takes no rank."""
+    return np.where(np.isfinite(np.asarray(opens, float)), np.asarray(values, float), np.nan)
+
+
+def run_plan(args: argparse.Namespace, plan, *, ranking_file: str) -> int:
+    """Score every variant of `plan`; a variant whose folder already holds a summary is
+    skipped unless `--overwrite` (the pre-registered artifacts are never replaced by a
+    later run on corrected data)."""
     built = _built(args)
     identity = _identity(args)
     bars = load_bars(args.root, built["symbols"], "development")
@@ -802,32 +861,40 @@ def run(args: argparse.Namespace) -> int:
     spreads = universe_half_spreads(bars.symbols, args.half_spread_default)
     tables = _cik_tables(args)
     accruals = accruals_matrix(tables, identity["year_cik"], bars.symbols, bars.dates)
-    pct = factor_percentile(accruals, "accruals")
     current, cols = _columns(bars, built["current"])
-    current_pct = factor_percentile(accruals[:, cols], "accruals")
-    whole = top_picks(pct, TOP)
-    share = masked_pick_share(whole, mask, bars.dates)
+    pools = {"all": accruals, "tradable": tradable(accruals, bars.opens)}
+    pct = {k: factor_percentile(v, "accruals") for k, v in pools.items()}
+    current_pct = {k: factor_percentile(v[:, cols], "accruals") for k, v in pools.items()}
+    whole = {k: top_picks(v, TOP) for k, v in pct.items()}
+    share = {k: masked_pick_share(v, mask, bars.dates) for k, v in whole.items()}
     write_json_atomic(
-        args.out / "ranking.json",
-        {"ranking": "whole panel, then & mask (family H trial mode)", "masked_pick_share": share},
+        args.out / ranking_file,
+        {
+            "ranking": "whole panel (pool), then & mask (family H trial mode)",
+            "masked_pick_share": share,
+        },
         indent=2,
     )
     _log(f"{len(bars.symbols)} symbols, {len(bars.dates)} rows {bars.dates[0]}..{bars.dates[-1]}")
     _log(f"share of whole-panel picks removed by the mask: {share}")
-    for name, config, mode, years in variant_plan():
+    for name, config, mode, years in plan:
+        if (args.out / variant_id(config) / "summary.json").exists() and not args.overwrite:
+            _log(f"{name}: already scored ({variant_id(config)}); skipped")
+            continue
         hold = config["hold"]
+        pool = config.get("pool", "all")
         panel, cost, universe = bars, spreads, mask
         if mode == "pit":
-            picks = whole & mask
+            picks = whole[pool] & mask
         elif mode == "holding":
             picks = mask & np.isfinite(bars.opens)
         elif mode == "members":
-            picks = top_picks(np.where(mask, pct, np.nan), TOP)
+            picks = top_picks(np.where(mask, pct[pool], np.nan), TOP)
         elif mode == "momentum":
             picks = momentum(bars, MOMENTUM) & mask
         else:  # current constituents, no mask
             panel, cost, universe = current, spreads[cols], None
-            picks = top_picks(current_pct, TOP)
+            picks = top_picks(current_pct[pool], TOP)
         folds, daily, dates = evaluate_variant(
             panel, cost, picks, hold=hold, universe=universe, years=years
         )
@@ -840,6 +907,20 @@ def run(args: argparse.Namespace) -> int:
             f"passed={summary['passed']}"
         )
     return 0
+
+
+def run(args: argparse.Namespace) -> int:
+    """Score the pre-registered trials and controls (coverage and consistency first)."""
+    if not _ready(args):
+        return 2
+    return run_plan(args, variant_plan(), ranking_file="ranking.json")
+
+
+def run_amendment(args: argparse.Namespace) -> int:
+    """Score Amendment 1 (post-hoc): the two tradable-pool trials and their controls."""
+    if not _ready(args):
+        return 2
+    return run_plan(args, amendment_plan(), ranking_file="ranking-amendment-1.json")
 
 
 def picks_cmd(args: argparse.Namespace) -> int:
@@ -879,6 +960,63 @@ def picks_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def identity_diff(args: argparse.Namespace) -> int:
+    """Amendment 1's identity and CIK corrections, counted (no returns): member years whose
+    identity verdict or CIK changed between `identity-prereg.json` and `identity.json`, and
+    the pre-registered trial's picks (whole panel, all names, then & mask) that change.
+    Writes `<out>/identity-diff.json`."""
+    old = json.loads((args.prereg_dir / "identity.json").read_text())
+    new = _identity(args)
+    before = {(r["ticker"], r["year"]): r for r in old["verdicts"]}
+    after = {(r["ticker"], r["year"]): r for r in new["verdicts"]}
+    flips = sorted(
+        f"{t} {y}: {before[(t, y)]['identity']} -> {after[(t, y)]['identity']}"
+        for t, y in after
+        if (t, y) in before and before[(t, y)]["identity"] != after[(t, y)]["identity"]
+    )
+    cik_changes = sorted(
+        f"{s} {y}: {old['year_cik'].get(s, {}).get(y)} -> {c}"
+        for s, years in new["year_cik"].items()
+        for y, c in years.items()
+        if old["year_cik"].get(s, {}).get(y) != c
+    )
+    built = _built(args)
+    bars = load_bars(args.root, built["symbols"], "development")
+    raw_old = json.loads((args.prereg_dir / "fsds-fiscal-tables.json").read_text())
+    tables_old = {int(c): [FiscalYear(**row) for row in rows] for c, rows in raw_old.items()}
+    picks = {}
+    for label, ident, tables in (("before", old, tables_old), ("after", new, _cik_tables(args))):
+        mask, _ = masks(args, bars, ident)
+        accruals = accruals_matrix(tables, ident["year_cik"], bars.symbols, bars.dates)
+        picks[label] = top_picks(factor_percentile(accruals, "accruals"), TOP) & mask
+        if label == "after":  # Amendment 1's pool on the corrected data
+            pool = tradable(accruals, bars.opens)
+            picks["tradable"] = top_picks(factor_percentile(pool, "accruals"), TOP) & mask
+    years = np.array([int(str(d)[:4]) for d in bars.dates])
+    changed = picks["before"] != picks["after"]
+    per_year = {
+        str(y): {
+            "pick_cells_changed": int(changed[years == y].sum()),
+            "picks_before": int(picks["before"][years == y].sum()),
+            "picks_after": int(picks["after"][years == y].sum()),
+            "picks_tradable_pool": int(picks["tradable"][years == y].sum()),
+            "sessions": int((years == y).sum()),
+        }
+        for y in ALL_YEARS
+    }
+    result = {
+        "identity_flips": flips,
+        "cik_changes": cik_changes,
+        "pre_registered_pick_changes": per_year,
+    }
+    write_json_atomic(args.out / "identity-diff.json", result, indent=2)
+    _log(f"identity flips {len(flips)}: {flips[:30]}")
+    _log(f"CIK changes {len(cik_changes)}: {cik_changes[:30]}")
+    for y, row in per_year.items():
+        _log(f"{y} {row}")
+    return 0
+
+
 # summarize ---------------------------------------------------------------------------------
 
 
@@ -890,7 +1028,7 @@ def comparison(out: Path, trials: int) -> list[dict]:
         if ready and json.loads((path / "config.json").read_text()).get("method") == METHOD:
             by_name[json.loads((path / "summary.json").read_text())["name"]] = path
     rows = []
-    for name, config, mode, _ in variant_plan():
+    for name, config, mode, _ in [*variant_plan(), *amendment_plan()]:
         if name not in by_name:
             continue
         s = json.loads((by_name[name] / "summary.json").read_text())
@@ -899,6 +1037,7 @@ def comparison(out: Path, trials: int) -> list[dict]:
                 "name": name,
                 "mode": mode,
                 "trial": not config.get("control", False),
+                "amendment": config.get("amendment", 0),
                 "trades": s["trades"],
                 "net_bp": s["net_bp"],
                 "excess_bp": s["excess_bp"],
@@ -977,7 +1116,9 @@ def build_parser() -> argparse.ArgumentParser:
         ("identity", identity_cmd),
         ("coverage", coverage_cmd),
         ("run", run),
+        ("run-amendment", run_amendment),
         ("picks", picks_cmd),
+        ("identity-diff", identity_diff),
     )
     for name, handler in handlers:
         cmd = sub.add_parser(name)
@@ -997,6 +1138,15 @@ def build_parser() -> argparse.ArgumentParser:
         cmd.add_argument("--symbols-file", type=Path, default=Path("configs/sp500-2026-12-26.txt"))
         cmd.add_argument("--out", type=Path, default=out)
         cmd.add_argument("--half-spread-default", type=float, default=5.0)
+        cmd.add_argument(
+            "--overwrite", action="store_true", help="rescore variants that already have a summary"
+        )
+        cmd.add_argument(
+            "--prereg-dir",
+            type=Path,
+            default=out,
+            help="pre-registered identity.json and fsds-fiscal-tables.json (identity-diff)",
+        )
 
     summ = sub.add_parser("summarize")
     summ.set_defaults(handler=summarize)

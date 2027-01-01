@@ -96,6 +96,14 @@
         2015
       ],
       "reason": "PerkinElmer renamed Revvity in 2023; same registrant CIK 31791"
+    },
+    {
+      "ticker": "WBA",
+      "years": [
+        2010,
+        2014
+      ],
+      "reason": "Amendment 1: Walgreens Boots Alliance became Walgreen Co.'s holding company on 2014-12-31 (1:1 share exchange); Tiingo's WBA history continues Walgreen's. The registrant check separates Walgreen (CIK 104207) from WBA (CIK 1618921), as for Google/Alphabet"
     }
   ],
   "cik": [

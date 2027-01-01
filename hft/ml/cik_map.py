@@ -420,6 +420,30 @@ class FilerIndex:
                 out[cik] = best
         return out
 
+    def best_score(
+        self,
+        cik: int,
+        names: Iterable[str],
+        first_year: int | None = None,
+        last_year: int | None = None,
+    ) -> float:
+        """Best `name_score` between `names` and the `same_entity` filing-time (or former)
+        names of `cik`, on filings in `first_year..last_year` (every filing when None)."""
+        names = list(names)
+        best = 0.0
+        for filed, filer, former in self.names.get(int(cik), ()):
+            year = int(filed[:4])
+            bounded = first_year is not None and last_year is not None
+            if bounded and not first_year <= year <= last_year:
+                continue
+            for text in (filer, former):
+                if not text:
+                    continue
+                for name in names:
+                    if same_entity(name, text):
+                        best = max(best, name_score(name, text))
+        return best
+
     def names_match(self, cik: int, name: str) -> bool:
         """True when any filing-time name (or former name) of `cik` matches `name`."""
         return any(
@@ -490,7 +514,11 @@ class Verdict:
 def check_identity(
     member: MemberYear, tiingo_name: str | None, index: FilerIndex, overrides: Overrides
 ) -> tuple[bool, str]:
-    """`(ok, reason)`: do the ticker's Tiingo bars belong to `member` (see the module)?"""
+    """`(ok, reason)`: do the ticker's Tiingo bars belong to `member` (see the module)?
+
+    Snapshot years (Amendment 1 of the pre-registration): a name match is overruled when the
+    two names resolve to different SEC registrants (`different_registrants`), and the
+    registrant route needs a `name_score` of at least `MIN_SCORE` for the Tiingo name."""
     key = (member.ticker, member.year)
     if key in overrides.exclude:
         return False, f"override exclude: {overrides.exclude[key]}"
@@ -498,14 +526,32 @@ def check_identity(
         return True, f"override: {overrides.identity[key]}"
     if not tiingo_name:
         return False, "no Tiingo name"
-    if any(same_entity(n, tiingo_name) for n in member.names):
+    overruled = False
+    for name in member.names:
+        if not same_entity(name, tiingo_name):
+            continue
+        if member.source == "snapshot" and different_registrants(
+            index, name, tiingo_name, member.year
+        ):
+            overruled = True  # Family Dollar / Dollar Tree share "dollar", not a registrant
+            continue
         return True, "name"
     for name in member.names:
         winners, _ = best_registrants(index, [name], member.year - 1, member.year + 1)
         for cik in sorted(winners):
-            if index.names_match(cik, tiingo_name):
+            if index.best_score(cik, [tiingo_name]) >= MIN_SCORE:
                 return True, f"registrant {cik}"
-    return False, "names differ"
+    return False, "names resolve to different registrants" if overruled else "names differ"
+
+
+def different_registrants(index: FilerIndex, member_name: str, tiingo_name: str, year: int) -> bool:
+    """True when both names resolve (`best_registrants`, score >= `MIN_SCORE`) and to no
+    common registrant: the member name on 10-Ks filed in year-1..year+1, the Tiingo name
+    on any filing. A loose `same_entity` match (a shared word such as "dollar" or "cooper")
+    is then not evidence of one company. Unresolved names never overrule."""
+    member, _ = best_registrants(index, [member_name], year - 1, year + 1)
+    bars, _ = best_registrants(index, [tiingo_name], 0, 9999)
+    return bool(member and bars and not member & bars)
 
 
 def assign_cik(
@@ -538,8 +584,13 @@ def assign_cik(
     window = (member.year - 1, member.year)
     winners, scores = best_registrants(index, names, *window)
     in_window = set(range(window[0], window[1] + 1))
+    # Snapshot names are time-specific (Amendment 1): the "name matches" branch needs a
+    # name score of at least MIN_SCORE (Cooper Industries vs Cooper Companies, Family Dollar
+    # vs Dollar Tree share one word). The rename branch is unchanged; a member year whose
+    # identity then fails gets no CIK in the accruals matrix (scripts/accruals_extended.py).
+    strong = member.source == "snapshot"
     for cik in ticker_ciks:
-        if cik in scores:
+        if cik in scores and (not strong or scores[cik] >= MIN_SCORE):
             return int(cik), "ticker candidate, name matches"
     for cik in ticker_ciks:
         if index.filed_years(cik) & in_window and any(index.names_match(cik, n) for n in names):

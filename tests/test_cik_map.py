@@ -271,3 +271,45 @@ def test_weak_name_matches_are_not_assigned():
     assert winners == set() and 0 < scores[315853] < cik_map.MIN_SCORE
     cik, why = cik_map.assign_cik(member, [], index, Overrides())
     assert cik is None and why.startswith("weak name match")
+
+
+AMENDMENT_NAMES = {
+    34408: [("2011-10-26", "FAMILY DOLLAR STORES INC", "")],
+    935703: [("2011-03-17", "DOLLAR TREE INC", ""), ("2016-03-15", "DOLLAR TREE, INC.", "")],
+    104169: [("2011-03-30", "WAL-MART STORES INC", ""), ("2019-03-20", "WALMART INC.", "")],
+}
+
+
+def test_amendment_overrules_a_shared_word_between_two_registrants():
+    index = FilerIndex(AMENDMENT_NAMES)
+    family = MemberYear("DLTR", 2011, ("Family Dollar Stores, Inc.",), "snapshot", 0.05)
+    assert same_entity("Family Dollar Stores, Inc.", "Dollar Tree Inc")  # the loose match
+    assert cik_map.check_identity(family, "Dollar Tree Inc", index, Overrides()) == (
+        False,
+        "names resolve to different registrants",
+    )
+    # The "name matches" branch no longer accepts Dollar Tree on a weak score in a snapshot
+    # year; the unchanged rename branch still names it, and the failed identity above is what
+    # removes the CIK from the accruals matrix (scripts/accruals_extended.py identity).
+    assert cik_map.assign_cik(family, [935703], index, Overrides()) == (
+        935703,
+        "ticker candidate, name on another filing (rename)",
+    )
+    strong = MemberYear("DLTR", 2011, ("Dollar Tree, Inc.",), "snapshot")
+    assert cik_map.assign_cik(strong, [935703], index, Overrides()) == (
+        935703,
+        "ticker candidate, name matches",
+    )
+
+
+def test_amendment_keeps_renames_of_one_registrant():
+    index = FilerIndex(AMENDMENT_NAMES)
+    walmart = MemberYear("WMT", 2011, ("Wal-Mart Stores Inc",), "snapshot", 2.0)
+    assert cik_map.check_identity(walmart, "Walmart Inc", index, Overrides()) == (True, "name")
+    assert not cik_map.different_registrants(index, "Wal-Mart Stores Inc", "SLB", 2011)
+
+
+def test_wikipedia_years_keep_the_loose_ticker_rule():
+    index = FilerIndex(AMENDMENT_NAMES)
+    member = MemberYear("DLTR", 2016, ("Dollar Tree",), "wikipedia")
+    assert cik_map.assign_cik(member, [935703], index, Overrides())[0] == 935703
