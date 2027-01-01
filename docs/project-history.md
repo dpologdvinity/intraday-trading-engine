@@ -621,3 +621,40 @@ on 2026-12-30.
 - Decision: no candidate from 26 trials, ledger about 400 trials, free-daily-data long-only lever
   set exhausted. Remaining routes: forward paper record (momentum, accruals) and a point-in-time
   universe (#63). Nothing frozen; holdout and test unopened. Results: docs/idea-sprint-results.md.
+
+## 2026-12-31: idea sprint 2 (net issuance, release similarity, value, point-in-time universe)
+
+- Idea: keep testing the levers left on free daily data after sprint 1, and re-test the two ledger
+  passes on a point-in-time S&P universe. Pre-registered before any return
+  (docs/specs/2026-12-31-idea-sprint-2-preregistration.md).
+- Method: broad universe, development years 2016-2022, harness costs, 3x costs, DSR at the running
+  ledger count, PBO per family; `--record` once per family (D 404, E 403, F 403, H 405 trials).
+- Family D net issuance (5): all fail, excess -19.4 to +32.7 bp/trade, PBO 0.32; 87 large share
+  ratios with no split match were kept (41 extreme). Family F value ratios (4): all fail (book-to-market
+  +129.4 bp, interval -216 to +514; free-cash-flow yield +92.0, DSR 0.29), PBO 0.04.
+- Family E release similarity (4): all fail (excess -47.8 to -27.8 bp), PBO 0.006. Disclosure: the
+  fetched 8-K primary document is the cover page, not the EX-99.1 release, so similarity measured
+  boilerplate (median about 0.96). Closed as pre-registered; a fair test needs exhibit text under a
+  new pre-registration.
+- Family H point-in-time universe: momentum 126/21 masked +26.9 bp excess (interval -107 to +156, DSR
+  0.07, fail) vs +198.4 unmasked; accruals masked +292.5 (interval +103 to +542, DSR 0.60, pass) vs
+  +363.6 unmasked. Review decomposition: about half of the unmasked momentum picks were non-members
+  on entry (+510 bp/pick vs +178 for members).
+- Decision: no candidate. Broad-universe momentum ledger rows flagged survivorship-inflated; the live
+  run reweights toward accruals at the 2027-01-05 restructure, momentum on probation. Next lever is
+  extended history (family I, pending). Results: docs/idea-sprint-2-results.md.
+
+## 2026-12-31: point-in-time ML ranker (family G)
+
+- Idea: models failed before on price features and a survivor-biased universe; try point-in-time
+  fundamentals and the point-in-time membership mask (docs/specs/2026-12-31-ml-ranker-pit-preregistration.md).
+- Method: 32,308-row monthly panel (84 dates, 339-423 members per date, 14 features plus missing
+  indicators), walk-forward 2018-2022, fixed hyperparameters; GBM on CPU, MLP on CPU (fallback).
+- Result (5 trials, 415 in the summary, PBO 0.90): gbm-top10 +37.4 bp excess (interval -107 to +269),
+  gbm-top25 +33.4, mlp-top10 -10.3, mlp-top25 -2.2, ensemble-top25 +3.6; all fail. Rank IC GBM +0.006,
+  MLP -0.002, negative in 2022 for all.
+- Controls: shuffled-target null -16.6 bp (interval -52 to -4); PIT holding -11.2; PIT accruals top 25
+  hold 63 +342.6 (pass); PIT momentum -23.1. Top features by gain: vol_63, ret_21, low_max_21.
+- Decision: the model lever is closed for this data tier; the signal that exists is simple (accruals)
+  and already known. Nothing frozen, holdout and test unopened.
+  Results: docs/ml-ranker-pit-results.md.
