@@ -1742,7 +1742,7 @@ def test_v2_config_file_is_the_accruals_config_with_a_forward_evidence_weight():
     }
     assert applied == pytest.approx({"accruals": 0.40, "fallback": 0.60})
     assert sum(applied.values()) == pytest.approx(1.0)
-    # A new run identity: the same books as the shadow run, but different file bytes.
+    # A new run identity: different file bytes and one more book.
     base = {
         "daily_loss": 0.02,
         "max_drawdown": 0.05,
@@ -1751,10 +1751,49 @@ def test_v2_config_file_is_the_accruals_config_with_a_forward_evidence_weight():
         "engine_version": "1",
         "feed": "iex",
     }
-    assert book_budgets(config) == book_budgets(shadow)
+    # The shadow run's books plus one for the fallback's cash holding (SGOV).
+    assert book_budgets(config) == {**book_budgets(shadow), ("fallback", "SGOV"): Decimal(5000)}
     v2 = run_identity(book_budgets(config), parse_strategy(f"portfolio:{path}"), **base)
     old = run_identity(book_budgets(shadow), parse_strategy(f"portfolio:{shadow_path}"), **base)
     assert v2 != old
+
+
+def test_v2_config_holds_idle_fallback_cash_in_sgov_under_a_new_identity(tmp_path):
+    """portfolio-v2 has not started: adding the holding changes its bytes, books and identity."""
+    import hashlib
+
+    from hft.trading.command import ROOT, run_identity
+
+    path = ROOT / "configs" / "portfolio-v2.toml"
+    config = load_config(path)
+    assert config.cash_symbols == {"fallback": "SGOV"}
+    assert config.fallback.fraction == 1.0
+    # The file before this change: the same bytes without the setting and its comment block.
+    lines = path.read_text().splitlines(keepends=True)
+    end = next(i for i, line in enumerate(lines) if line.startswith("cash_symbol")) + 1
+    start = end - 1
+    while lines[start - 1].startswith("#"):
+        start -= 1  # the comment lines right above the setting
+    previous = "".join(lines[:start] + lines[end:])
+    digest = hashlib.sha256(previous.encode()).hexdigest()
+    assert digest == "5b606c5fba3d01c90d027088bfb8c3ffa4e7256a35e78f2ba71559546e0deb2d"
+    old_path = tmp_path / "portfolio-v2.toml"
+    old_path.write_text(previous)
+    old = load_config(old_path, root=ROOT)
+    assert old.cash_symbols == {}
+    books, old_books = book_budgets(config), book_budgets(old)
+    assert books == {**old_books, ("fallback", "SGOV"): Decimal("5000.00")}
+    base = {
+        "daily_loss": 0.02,
+        "max_drawdown": 0.05,
+        "max_spread_bps": 10.0,
+        "engine": "python",
+        "engine_version": "1",
+        "feed": "iex",
+    }
+    new_id = run_identity(books, parse_strategy(f"portfolio:{path}"), **base)
+    old_id = run_identity(old_books, parse_strategy(f"portfolio:{old_path}"), **base)
+    assert new_id != old_id
 
 
 def test_documented_by_hand_close_and_flat_check_call_only_the_described_endpoints(

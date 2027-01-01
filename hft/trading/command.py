@@ -213,15 +213,18 @@ def _symbol_budgets(budgets) -> dict[str, Decimal]:
 def check_portfolio_assets(client, portfolio) -> str:
     """`--check-assets`: read-only check of a portfolio's symbols before a run.
 
-    Raises `ValueError` naming every offender (the CLI prints it and exits 1); returns a
-    one-line confirmation when all symbols can be traded.
+    The symbols are the config's plus every sleeve's `cash_symbol` (the Treasury bill ETF
+    that holds idle fallback capital), which must be fractionable like the rest. Raises
+    `ValueError` naming every offender (the CLI prints it and exits 1); returns a one-line
+    confirmation when all symbols can be traded.
     """
     from .broker import check_assets
 
     if portfolio is None:
         raise ValueError("--check-assets checks a portfolio:<config.toml> strategy only")
-    check_assets(client, portfolio.symbols)
-    return f"all {len(portfolio.symbols)} symbols are active, tradable, fractionable stocks"
+    symbols = tuple(dict.fromkeys((*portfolio.symbols, *portfolio.cash_symbols.values())))
+    check_assets(client, symbols)
+    return f"all {len(symbols)} symbols are active, tradable, fractionable stocks"
 
 
 def _portfolio_budgets(args, strategy):
