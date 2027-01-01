@@ -90,13 +90,14 @@ from hft.ml.tiingo import load_manifest
 from hft.ml.tiingo_panel import (
     DEV_END,
     OVERLAP_J,
+    SEAM_MAJORITY,
     SUSPECT_HISTORIES,
     TIINGO_FIRST,
     TIINGO_LAST,
     on_sessions,
     overlap_passes,
     read_tiingo,
-    seam_ratio,
+    seam_check,
     stitch_tiingo,
 )
 from hft.ml.universe import read_symbol_file
@@ -189,7 +190,7 @@ def build(args: argparse.Namespace) -> int:
 
     args.root.mkdir(parents=True, exist_ok=True)
     report: dict[str, dict] = {}
-    failures, step_rule_failures = [], []
+    failures, step_rule_failures, seam_failures = [], [], []
     for symbol in union:
         sip, sip_raw = read_sip(args.sip, symbol) if symbol in current else (None, None)
         adjusted, raw = series.get(symbol, (None, None))
@@ -200,14 +201,19 @@ def build(args: argparse.Namespace) -> int:
         if adjusted is not None and sip is not None:
             overlap, _ = read_tiingo(args.tiingo / f"{symbol}.parquet", *OVERLAP_J)
             result = overlap_check(overlap, sip, window=OVERLAP_J)
-            seam = seam_ratio(overlap, sip)
+            seam, seam_share = seam_check(overlap, sip)
             entry["overlap"] = result.__dict__
             entry["seam_ratio"] = seam
+            entry["seam_share_within"] = seam_share
             entry["check_scale"] = result.scale
             entry["family_i_step_rule_passed"] = result.passed
             if not result.passed:
                 step_rule_failures.append(symbol)
-            if overlap_passes(result) and math.isfinite(seam):
+            if overlap_passes(result) and not seam_share > SEAM_MAJORITY:
+                seam_failures.append(symbol)
+                entry["seam_not_established"] = True
+                adjusted = raw = None
+            elif overlap_passes(result) and math.isfinite(seam):
                 scale = seam
             else:
                 failures.append(symbol)
@@ -247,7 +253,10 @@ def build(args: argparse.Namespace) -> int:
     gaps = [
         abs(e["seam_ratio"] / e["check_scale"] - 1.0)
         for e in report.values()
-        if not e.get("overlap_failure") and "seam_ratio" in e and e["check_scale"]
+        if not e.get("overlap_failure")
+        and not e.get("seam_not_established")
+        and "seam_ratio" in e
+        and e["check_scale"]
     ]
     summary = {
         "built": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -260,6 +269,7 @@ def build(args: argparse.Namespace) -> int:
         "overlap_failures": failures,
         "overlap_rule": "ratio within 1% on >= 95% of >= 100 sessions 2016-01-04..2022-12-30",
         "family_i_step_rule_failures": step_rule_failures,
+        "seam_not_established": seam_failures,
         "tiingo_missing": missing,
         "tiingo_suspect_histories": suspects,
         "seam_vs_check_scale": {
@@ -273,6 +283,7 @@ def build(args: argparse.Namespace) -> int:
     write_json_atomic(args.root / "build.json", summary, indent=2, sort_keys=True)
     _log(f"written {len(written)}; overlap failures {len(failures)}: {failures}")
     _log(f"family-I step-rule failures (recorded, not applied): {len(step_rule_failures)}")
+    _log(f"seam not established (Tiingo rows dropped): {seam_failures}")
     _log(f"tiingo missing {len(missing)}, suspects {suspects}")
     _log(f"seam vs check scale: {summary['seam_vs_check_scale']}")
     return 0

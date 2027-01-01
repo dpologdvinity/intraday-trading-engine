@@ -90,3 +90,14 @@ def test_overlap_rule_ignores_the_step_count():
     assert tp.overlap_passes(OverlapResult(1762, 0.998, 1.0, False, steps=6))
     assert not tp.overlap_passes(OverlapResult(1762, 0.90, 1.0, True, steps=1))
     assert not tp.overlap_passes(OverlapResult(99, 1.0, 1.0, True, steps=0))
+
+
+def test_seam_check_flags_an_unstable_seam():
+    days = [f"2016-01-{d:02d}" for d in range(4, 30)]
+    tiingo = _series(days, np.full(len(days), 10.0))
+    bad = np.r_[np.full(12, 36.0), np.full(len(days) - 12, 8.5)]  # 12 of 20 off-level
+    ratio, share = tp.seam_check(tiingo, _series(days, bad))
+    assert share < tp.SEAM_MAJORITY
+    noisy = np.r_[np.full(4, 30.0), np.full(len(days) - 4, 10.0)]  # 4 outliers of 20
+    ratio, share = tp.seam_check(tiingo, _series(days, noisy))
+    assert ratio == 1.0 and share == 0.8

@@ -33,13 +33,22 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 
-from .long_history import MIN_OVERLAP, OVERLAP_SHARE, SIP_START, OverlapResult, Series, Stitched
+from .long_history import (
+    MIN_OVERLAP,
+    OVERLAP_SHARE,
+    OVERLAP_TOLERANCE,
+    SIP_START,
+    OverlapResult,
+    Series,
+    Stitched,
+)
 
 TIINGO_FIRST = "2009-01-01"  # 2009 is warmup (momentum lookback); no fold uses it
 TIINGO_LAST = "2015-12-31"
 DEV_END = "2022-12-30"  # last development session; nothing later is ever read
 OVERLAP_J = ("2016-01-04", DEV_END)
 SEAM_SESSIONS = 20
+SEAM_MAJORITY = 0.5  # share of seam sessions within 1% of the seam ratio needed
 # Single-row junk histories found by the Tiingo download (PR #77): treated as missing.
 SUSPECT_HISTORIES = frozenset(
     {"EQR", "AMBC", "PSKY", "IAC", "SBEV", "SLE", "BBBY", "KLG", "PEAK", "WRK"}
@@ -83,17 +92,30 @@ def read_tiingo(path: Path, first: str, last: str) -> tuple[Series, Series]:
     )
 
 
-def seam_ratio(
+def seam_check(
     tiingo: Series, sip: Series, *, sessions: int = SEAM_SESSIONS, window=OVERLAP_J
-) -> float:
-    """Median SIP/Tiingo close ratio over the first `sessions` common sessions of `window`
-    (NaN when there is none)."""
+) -> tuple[float, float]:
+    """`(ratio, share)`: the median SIP/Tiingo close ratio over the first `sessions` common
+    sessions of `window` and the share of those sessions within 1% of it ((NaN, 0.0) when
+    there is none). The seam is established when `share > SEAM_MAJORITY`: a median stands
+    when fewer than half of its inputs are outliers (APTV's first SIP sessions of 2016 sit
+    3.6 times the later level, so its median is not the seam ratio)."""
     k, s = tiingo.window(*window), sip.window(*window)
     _, ki, si = np.intersect1d(k.dates, s.dates, return_indices=True)
     kc, sc = k.c[ki], s.c[si]
     good = np.isfinite(kc) & np.isfinite(sc) & (kc > 0) & (sc > 0)
     ratio = (sc[good] / kc[good])[:sessions]
-    return float(np.median(ratio)) if len(ratio) else float("nan")
+    if not len(ratio):
+        return float("nan"), 0.0
+    middle = float(np.median(ratio))
+    return middle, float(np.mean(np.abs(ratio / middle - 1.0) <= OVERLAP_TOLERANCE))
+
+
+def seam_ratio(
+    tiingo: Series, sip: Series, *, sessions: int = SEAM_SESSIONS, window=OVERLAP_J
+) -> float:
+    """The median of `seam_check` (NaN when there is no common session)."""
+    return seam_check(tiingo, sip, sessions=sessions, window=window)[0]
 
 
 def overlap_passes(result: OverlapResult) -> bool:

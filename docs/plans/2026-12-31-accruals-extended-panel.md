@@ -104,7 +104,11 @@ selection order, ambiguity, overrides.
   470-session window; on this 1,762-session window one-day bad prints alone exceed it for
   35 same-company series (BAC, CVX, NKE, TJX: at least 99.8% of sessions within 1%). The
   pre-registration states the rule as 1% on 95% only, so the step limit is recorded, not
-  applied (`tiingo_panel.overlap_passes`); both failure lists are in `build.json`. The stitch multiplies the Tiingo
+  applied (`tiingo_panel.overlap_passes`); both failure lists are in `build.json`.
+  Second amendment (same build, before any return): the seam ratio is established only when
+  more than half of its 20 sessions lie within 1% of it (a median's breakdown point);
+  otherwise the Tiingo rows are dropped and listed (`seam_not_established`: APTV, whose
+  first SIP sessions of 2016 sit 3.6 times the later level). The stitch multiplies the Tiingo
   adjusted prices by the seam ratio: the median SIP/Tiingo close ratio of the first 20
   overlapping sessions (the ratio at the 2015/2016 seam); the check's own scale and the
   seam ratio are both recorded and their gap is disclosed.
