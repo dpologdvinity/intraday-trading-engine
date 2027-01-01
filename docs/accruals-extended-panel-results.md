@@ -11,9 +11,10 @@ and artifacts (`artifacts/accruals-ext/`) stay local.
 excess over point-in-time holding includes zero (hold 63: +182.1 bp per trade, interval -7.2
 to +409.9, Sharpe 0.88, DSR 0.56 at 423 trials; hold 21: +52.1 bp, -24.8 to +139.9, Sharpe
 0.79, DSR 0.44). The data, identity, mapping, consistency and coverage sections were committed
-(f0e4105, rebased onto master as 1371b13 with its author time 21:07 ET kept) before any
-long-panel accruals return was computed; the run started after it and the results were added
-after.
+in the commit "docs(research): family J data, identity, mapping, consistency and coverage
+before any return" (originally f0e4105; author time 2026-12-31 21:07 ET, kept by later
+rebases) before any long-panel accruals return was computed; the run started after it and
+the results were added after.
 
 ## Data
 
