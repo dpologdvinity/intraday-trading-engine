@@ -1792,3 +1792,100 @@ def test_documented_by_hand_close_and_flat_check_call_only_the_described_endpoin
     ]
     assert "[('AMD', '0.1')]" in outputs[0]
     assert outputs[-1].strip() == "0 positions, 0 open orders, cash 100256.00"
+
+
+# The pinned accruals sleeve after a mid-month start (the portfolio-v2 switch) ------------------
+
+WIDE = ("AAPL", "ABBV", "ADBE", "AMD", "AMZN", "AVGO")  # ML-universe names: spreads are known
+WIDE_PRICE = {"AAPL": 75, "ABBV": 150, "ADBE": 400, "AMD": 400, "AMZN": 200, "AVGO": 150}
+V2_SHAPE = """
+total_budget = 1000
+k = 2.0
+symbols = ["AAPL", "ABBV", "ADBE", "AMD", "AMZN", "AVGO"]
+allocate_weekday = 0
+
+[multiday_drawdown]
+accruals = 0.10
+fallback = 0.10
+
+[[sleeves]]
+name = "fallback"
+kind = "fallback"
+fraction = 1.0
+names = 2
+trend_window = 1000   # longer than the history: the fallback stays in cash
+
+[[sleeves]]
+name = "accruals"
+kind = "accruals"
+fraction = 0.4
+top = 3
+weight_override = 0.4
+override_reason = "forward paper evidence; not research-funded"
+"""
+
+
+def wide_history(through):
+    """Business-day rows from 2024-10-01 through `through` for six flat-priced names."""
+    end = np.datetime64(through) + np.timedelta64(1, "D")
+    days = np.arange(np.datetime64("2024-10-01"), end)
+    days = days[np.is_busday(days)]
+    closes = np.tile([float(WIDE_PRICE[s]) for s in WIDE], (len(days), 1))
+    ones = np.ones_like(closes)
+    return Bars(
+        days.astype(str), closes.copy(), closes.copy(), closes.copy(), closes, ones, WIDE, None
+    )
+
+
+def wide_quotes(symbol, at):
+    return Decimal(WIDE_PRICE[symbol])
+
+
+def test_the_pinned_accruals_sleeve_buys_on_its_first_session_after_a_mid_month_start(
+    tmp_path, monkeypatch
+):
+    """A run started mid-month decides at its first session, from the month's first row.
+
+    Accruals emits targets on a month's first row only and `_decide` looks back `hold + 3`
+    rows, so the January decision is made on 2025-01-06 from the 2025-01-01 row instead of
+    waiting for February. The override pins the weight, so the sleeve trades without
+    research funding: its evidence alone would leave it at weight 0.
+    """
+    from hft.ml.fundamentals import FiscalYear
+    from hft.portfolio.fundamentals_refresh import RefreshReport
+    from hft.trading import portfolio_runner
+
+    def year(accrual):  # accruals = accrual / 100 (assets 100, cfo 0), filed before January
+        values = {"revenue": np.nan, "cogs": np.nan, "gross_profit": np.nan}
+        values |= {"assets": 100.0, "net_income": accrual, "cfo": 0.0}
+        return FiscalYear("2024-09-30", "2024-12-01", "0001", values, 90.0)
+
+    tables = {symbol: [year(float(i))] for i, symbol in enumerate(WIDE)}
+    monkeypatch.setattr(
+        portfolio_runner.FactorSource,
+        "from_cache",
+        staticmethod(lambda root, symbols, ciks: portfolio_runner.FactorSource(tables)),
+    )
+    monkeypatch.setattr(portfolio_runner, "filing_ciks", lambda root: {"AAPL": 320193})
+    monkeypatch.setattr(portfolio_runner, "EARNINGS_ROOT", tmp_path / "earnings")
+    (tmp_path / "portfolio.toml").write_text(V2_SHAPE)
+    clock = Clock(PRE_OPEN)
+    exchange = Exchange(clock, wide_quotes)
+    broker, runner, _ = make(
+        tmp_path,
+        clock,
+        exchange,
+        bars=wide_history,
+        prices=wide_quotes,
+        fundamentals=lambda root, symbols, ciks, *, since, stop: RefreshReport(
+            0, [], [], "2025-01-06"
+        ),
+    )
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    decision = runner.state["decisions"]["accruals"]
+    # Monday 2025-01-06 is not the month's first session: the decision is from the 01-01 row.
+    assert decision["session"] == "2025-01-06" and decision["date"] == "2025-01-01"
+    assert decision["targets"] == pytest.approx({"AAPL": 1 / 3, "ABBV": 1 / 3, "ADBE": 1 / 3})
+    buys = sorted(symbol for symbol, side, _, _ in exchange.posts if side == "buy")
+    assert buys == ["AAPL", "ABBV", "ADBE"]
+    assert broker.extra["portfolio"]["weights"]["accruals"] == 0.4
