@@ -375,8 +375,9 @@ class AllocatorLog:
         """Write one line: session, weights, fallback, reasons and the evidence summary.
 
         A row of an allocation with configured overrides also has ``overrides``. Per sleeve:
-        the configured ``weight_override`` (``weights`` holds the final weight, which differs
-        only when fixed weights had to be scaled), its written ``override_reason``,
+        the configured ``weight_override`` (``weights`` holds the final weight; the two differ
+        only when a direct caller's fixed weights had to be scaled, which a portfolio config
+        cannot cause), its written ``override_reason``,
         ``applied`` (False for a defunded sleeve) and ``evidence_tier`` / ``evidence_weight``,
         what the sleeve's evidence alone gave before any scaling. Evidence-only rows keep the
         original five keys.

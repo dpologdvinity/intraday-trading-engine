@@ -1607,6 +1607,23 @@ def test_overrides_exactly_at_the_cap_load(tmp_path):
         load_config(path, root=tmp_path)
 
 
+def test_overrides_that_could_push_fixed_weights_above_one_are_rejected(tmp_path):
+    """Probation and override weights are never scaled, so a config may not let them exceed 1."""
+    fits = _toml(WITH_OVERRIDE) + "\n[allocator]\nprobation = 0.4\n"  # 0.4 + one other x 0.4
+    too_many = fits.replace("accruals2 = 0.10", "accruals2 = 0.10\naccruals3 = 0.10") + (
+        '\n[[sleeves]]\nname = "accruals3"\nkind = "accruals"\nfraction = 0.2\n'
+    )  # 0.4 + two others x 0.4 = 1.2
+    path = tmp_path / "p.toml"
+    path.write_text(fits)
+    assert load_config(path, root=tmp_path).allocator.probation == 0.4
+    path.write_text(too_many)
+    with pytest.raises(ValueError, match="scale a pinned weight down"):
+        load_config(path, root=tmp_path)
+    # The same sleeves without a pin load: an evidence-only config is never refused here.
+    path.write_text(too_many.replace(PIN, ""))
+    assert len(load_config(path, root=tmp_path).sleeves) == 4
+
+
 def test_a_weight_override_changes_the_run_identity(tmp_path):
     from hft.trading.command import run_identity
 
