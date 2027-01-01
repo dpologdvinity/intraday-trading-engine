@@ -79,7 +79,9 @@ def _client(router: Router, clock: Clock) -> tiingo.TiingoClient:
     return tiingo.TiingoClient(TOKEN, 2.0, transport=router, clock=clock.time, sleep=clock.sleep)
 
 
-def _universe(*tickers: str, excluded: tuple[str, ...] = ()) -> dict:
+def _universe(*tickers: str, excluded: tuple[str, ...] = (), **overrides: dict) -> dict:
+    """A hand-made universe; `overrides` maps a ticker to entry fields that replace the defaults."""
+
     def entry(ticker: str, in_panel: bool) -> dict:
         return {
             "in_panel": in_panel,
@@ -88,9 +90,11 @@ def _universe(*tickers: str, excluded: tuple[str, ...] = ()) -> dict:
             "ipo_date": "1999-01-04",
             "delisted": ticker == "DEL",
             "delisted_date": "2015-01-05" if ticker == "DEL" else None,
+            "flags": [],
+            "av_snapshots": [],
             "tiingo_served": {"start": "1999-01-04", "end": "2026-12-31"},
             "tiingo_shadowed": [],
-        }
+        } | overrides.get(ticker, {})
 
     symbols = {t: entry(t, True) for t in tickers} | {t: entry(t, False) for t in excluded}
     return {"window": ["2010-01-01", "2022-12-31"], "symbols": symbols}
@@ -146,15 +150,23 @@ def test_names_without_rows_are_recorded_as_skipped_not_failed(tmp_path):
 
 def test_a_burst_of_rate_limit_errors_pauses_then_retries_the_failures(tmp_path):
     days = _days("2010-01-04", 10)
-    tickers = ("AAA", "BBB", "CCC", "DDD")
+    tickers = tuple(f"T{i:02d}" for i in range(8))
     # the client retries 5 times per request, so 5 failures use up the first attempt of a name
     router = Router(
         {t: _prices(days) for t in tickers}, fail_first={t: tiingo.ATTEMPTS for t in tickers}
     )
     clock = Clock()
-    manifest = _download(tmp_path, _universe(*tickers), router, clock, cooldown=600.0)
+    manifest = _download(tmp_path, _universe(*tickers), router, clock, cooldown=600.0, batch=4)
     assert sorted(manifest["symbols"]) == list(tickers) and not manifest["failed"]
-    assert clock.sleeps.count(600.0) >= 2  # a pause after the bad batch, one before the retry round
+    # one pause between the two bad batches, one before the retry round; none after the last batch
+    assert clock.sleeps.count(600.0) == 2
+
+
+def test_no_cooldown_is_slept_when_nothing_follows(tmp_path):
+    router = Router({"AAA": _prices(_days("2010-01-04", 10))}, fail_first={"AAA": 10**6})
+    clock = Clock()
+    _download(tmp_path, _universe("AAA"), router, clock, rounds=1, cooldown=600.0)
+    assert 600.0 not in clock.sleeps
 
 
 def test_persistent_failures_are_reported_after_the_rounds(tmp_path):
@@ -241,7 +253,7 @@ def test_summary_counts_by_exchange_type_decade_delisting_and_failures(tmp_path)
     assert (
         summary["panel_names"] == 4
         and summary["stored"] == 2
-        and summary["not_yet_downloaded"] == 2
+        and summary["not_yet_downloaded"] == 1  # BAD; GONE is settled as skipped
     )
     assert summary["skipped"] == {"no rows": 1}
     assert summary["failed"]["count"] == 1 and summary["failed"]["by_status"] == {"429": 1}
@@ -272,3 +284,134 @@ def test_the_token_never_reaches_the_manifest_or_the_reports(tmp_path):
     )
     for path in tmp_path.glob("*.json"):
         assert TOKEN not in path.read_text()
+
+
+def test_a_refresh_into_a_new_window_leaves_no_old_window_entry_behind(tmp_path):
+    days = _days("2010-01-04", 10)
+    router = Router({t: _prices(days) for t in ("AAA", "BBB", "CCC")})
+    clock = Clock()
+    universe = _universe("AAA", "BBB", "CCC")
+    _download(tmp_path, universe, router, clock)  # the default window
+    router.fail_first = {"BBB": 10**6}  # BBB cannot be refreshed
+    _download(
+        tmp_path, universe, router, clock, end="2024-12-31", refresh=True, rounds=2, cooldown=1.0
+    )
+    manifest = tiingo.load_manifest(tmp_path)
+    assert manifest["end"] == "2024-12-31" and sorted(manifest["symbols"]) == ["AAA", "CCC"]
+    assert us_panel.remaining(universe, tmp_path) == ["BBB"]  # never treated as done
+    router.fail_first, router.requested = {}, []
+    _download(tmp_path, universe, router, clock, end="2024-12-31")  # the next plain run
+    assert router.requested == ["BBB"]
+    with pytest.raises(ValueError, match="pass refresh"):  # the old window is now refused
+        _download(tmp_path, universe, router, clock)
+
+
+def test_transient_failures_are_retried_under_refresh_too(tmp_path):
+    days = _days("2010-01-04", 10)
+    router = Router({t: _prices(days) for t in ("AAA", "BBB")})
+    clock = Clock()
+    universe = _universe("AAA", "BBB")
+    _download(tmp_path, universe, router, clock)
+    router.fail_first = {"BBB": tiingo.ATTEMPTS}  # fails once, then answers
+    manifest = _download(tmp_path, universe, router, clock, refresh=True, cooldown=5.0)
+    assert sorted(manifest["symbols"]) == ["AAA", "BBB"] and not manifest["failed"]
+
+
+def test_an_interrupted_refresh_resumes_in_the_new_window_only(tmp_path):
+    days = _days("2010-01-04", 10)
+    router = Router({t: _prices(days) for t in ("AAA", "BBB", "CCC")})
+    clock = Clock()
+    universe = _universe("AAA", "BBB", "CCC")
+    _download(tmp_path, universe, router, clock)
+    _download(tmp_path, universe, router, clock, end="2024-12-31", refresh=True, limit=1)
+    assert sorted(tiingo.load_manifest(tmp_path)["symbols"]) == ["AAA"]
+    router.requested.clear()
+    _download(tmp_path, universe, router, clock, end="2024-12-31")
+    assert router.requested == ["BBB", "CCC"]
+    with pytest.raises(ValueError, match="pass refresh"):
+        _download(tmp_path, universe, router, clock)
+
+
+def test_skipped_names_are_settled_until_retry_skipped_is_asked_for(tmp_path):
+    days = _days("2010-01-04", 10)
+    router = Router({"AAA": _prices(days)})
+    clock = Clock()
+    universe = _universe("AAA", "GONE")
+    _download(tmp_path, universe, router, clock)
+    assert us_panel.remaining(universe, tmp_path) == []  # GONE answered "no rows": settled
+    assert us_panel.remaining(universe, tmp_path, retry_skipped=True) == ["GONE"]
+    router.requested.clear()
+    _download(tmp_path, universe, router, clock)
+    assert router.requested == []
+    router.series["GONE"] = _prices(days)  # the answer changed
+    _download(tmp_path, universe, router, clock, retry_skipped=True)
+    manifest = tiingo.load_manifest(tmp_path)
+    assert (
+        router.requested == ["GONE"] and "GONE" in manifest["symbols"] and not manifest["skipped"]
+    )
+
+
+def test_failures_and_skips_of_a_batch_without_any_success_still_reach_the_manifest(tmp_path):
+    days = _days("2010-01-04", 10)
+    router = Router({"AAA": _prices(days)}, fail_first={"BBB": 10**6})
+    clock = Clock()
+    _download(tmp_path, _universe("AAA"), router, clock)  # the manifest file exists now
+    _download(tmp_path, _universe("AAA", "BBB", "GONE"), router, clock, rounds=1, cooldown=1.0)
+    saved = json.loads((tmp_path / "manifest.json").read_text())  # read from disk, not memory
+    assert "BBB" in saved["failed"] and "GONE" in saved["skipped"]
+
+
+def test_audit_counts_trading_after_the_delisting_date(tmp_path):
+    days = _days("2012-01-02", 40)
+    volumes = [500.0] * 30 + [0.0] * 5 + [300.0] * 5  # trading resumes after a quiet stretch
+    path = _stored(tmp_path, days, volumes)
+    facts = us_panel.audit_file(path, {"delisted_date": days[20]}, ("2010-01-01", "2022-12-31"))
+    # bars after days[20] + 7 days start at index 28; traded rows there: 28, 29 and 35..39
+    assert facts["traded_after_delisting_rows"] == 2 + 5
+    assert "traded_after_delisting_rows" not in us_panel.audit_file(
+        path, {}, ("2010-01-01", "2022-12-31")
+    )
+
+
+def test_snapshot_bar_coverage_counts_listed_names_with_bars_near_the_date(tmp_path):
+    days = _days("2010-01-04", 30)
+    router = Router({"AAA": _prices(days), "BBB": _prices(_days("2014-03-03", 30))})
+    universe = _universe(
+        "AAA",
+        "BBB",
+        "MISS",
+        AAA={"av_snapshots": ["2010-01-04", "2013-12-31"]},
+        BBB={"av_snapshots": ["2010-01-04", "2014-03-05"]},
+        MISS={"av_snapshots": ["2010-01-04"]},
+    )
+    _download(tmp_path, universe, router, Clock())
+    coverage = us_panel.snapshot_bar_coverage(tmp_path, universe)
+    # 2010-01-04: AAA has bars, BBB (starts 2014) and MISS (no file) do not
+    assert coverage["2010-01-04"] == {"listed": 3, "with_bars": 1, "share": round(1 / 3, 4)}
+    assert coverage["2013-12-31"] == {"listed": 1, "with_bars": 0, "share": 0.0}
+    assert coverage["2014-03-05"] == {"listed": 1, "with_bars": 1, "share": 1.0}
+
+
+def test_summary_separates_names_the_served_row_explains_from_the_rest(tmp_path):
+    router = Router({"AAA": _prices(_days("2010-01-04", 10))})
+    universe = _universe(
+        "AAA",
+        "SHDW",
+        "DEL",
+        SHDW={"flags": ["tiingo_served_outside_window"]},
+    )
+    _download(tmp_path, universe, router, Clock())
+    block = us_panel.panel_summary(tmp_path, universe)["no_rows"]
+    assert block["total"] == 2 and block["served_row_outside_window"] == 1
+    assert block["no_prices_at_tiingo"] == 1 and block["no_prices_delisted"] == 1
+    assert block["no_prices_examples"] == ["DEL"]
+
+
+def test_audit_marks_names_that_stopped_trading_before_the_window_end(tmp_path):
+    window = ("2010-01-01", "2022-12-31")
+    early = _stored(tmp_path, _days("2012-01-02", 40), None)
+    assert us_panel.audit_file(early, None, window)["stopped_before_window_end"] is True
+    late = _stored(tmp_path, _days("2022-12-01", 30), None)  # bars until 2022-12-30
+    assert us_panel.audit_file(late, None, window)["stopped_before_window_end"] is False
+    silent = _stored(tmp_path, _days("2022-12-01", 5), [0.0] * 5)  # never traded
+    assert us_panel.audit_file(silent, None, window)["stopped_before_window_end"] is None

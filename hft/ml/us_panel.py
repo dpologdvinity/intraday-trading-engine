@@ -7,16 +7,21 @@ checks the files and records facts about them. It computes no returns and makes 
 claim. Raw files are stored exactly as Tiingo returned them.
 
 * `download_panel`: requests the panel names in batches and is resumable: a name with a
-  manifest entry and a file is never requested again, and a rerun retries failures. When a
-  batch shows rate-limit or server errors the run pauses (`cooldown`) instead of recording a
-  burst of failures, and transient failures get further rounds. The requested window is
-  recorded; rerunning with a different window needs `refresh`.
+  manifest entry and a file is never requested again, a name Tiingo answered with no rows is
+  settled (`retry_skipped` asks again), and a rerun retries failures. When a batch shows
+  rate-limit or server errors the run pauses (`cooldown`) instead of recording a burst of
+  failures, and transient failures get further rounds. Every entry of a manifest belongs to
+  the manifest's window; another window needs `refresh`, which first forgets all entries so
+  that a failed or interrupted refresh cannot leave old-window data that looks complete.
 * `verify_panel`: every manifest entry against its file (size, sha256, row count, schema) and
   stray or temporary files.
 * `audit_panel`: per-file facts that matter before any use: first and last date, rows inside
   the universe window, the last date with traded volume and the run of zero-volume rows after
-  it (Tiingo keeps writing the last close after a delisting), the longest gap, and whether the
-  history of a ticker's earlier holder (`tiingo_shadowed` rows) is present in the file.
+  it (Tiingo keeps writing the last close after a delisting), rows with volume after the
+  delisting date, the longest gap, and whether the history of a ticker's earlier holder
+  (`tiingo_shadowed` rows) is present in the file.
+* `snapshot_bar_coverage`: for each Alpha Vantage snapshot date, how many of the panel names it
+  lists have a stored bar near that date (the practical survivorship check).
 * `panel_summary`: counts by exchange, type, listing decade, delisting status and failures.
 """
 
@@ -25,6 +30,7 @@ from __future__ import annotations
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +48,8 @@ TRANSIENT_STATUS = frozenset({0, 429, 500, 502, 503, 504})  # 0: connection erro
 ROUNDS = 3  # passes over the names whose last failure was transient
 STALE_MIN_ROWS = 5  # a zero-volume tail at least this long counts as a stale tail
 GAP_DAYS = 30  # a calendar gap above this between two bars is counted
+STOPPED_DAYS = 30  # no traded bar in the last 30 days of the window: the name stopped trading
+DELIST_SLACK_DAYS = 7  # trading this long after the delisting date counts as trading after it
 SHADOW_HIT_ROWS = 20  # bars inside a hidden row's own dates that show the history is present
 
 
@@ -55,10 +63,35 @@ def is_done(manifest: Mapping, root: Path, symbol: str) -> bool:
     return symbol in manifest["symbols"] and (Path(root) / f"{symbol}.parquet").exists()
 
 
-def remaining(universe: Mapping, root: Path) -> list[str]:
-    """Panel names without a completed download, in ticker order."""
+def remaining(universe: Mapping, root: Path, *, retry_skipped: bool = False) -> list[str]:
+    """Panel names still to request, in ticker order.
+
+    A name Tiingo answered with no rows (or a 404) is settled: the answer does not change, so it
+    is not requested again unless `retry_skipped`. Failed names always count as remaining.
+    """
     manifest = tiingo.load_manifest(root)
-    return [s for s in panel_symbols(universe) if not is_done(manifest, root, s)]
+    return [
+        s
+        for s in panel_symbols(universe)
+        if not is_done(manifest, root, s) and (retry_skipped or s not in manifest["skipped"])
+    ]
+
+
+def _save(root: Path, manifest: dict) -> None:
+    """Write `manifest.json` atomically with a fresh `updated_at` (as `tiingo` does)."""
+    manifest["updated_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    write_json_atomic(Path(root) / "manifest.json", manifest, indent=1, sort_keys=True)
+
+
+def _persist(root: Path, manifest: dict) -> None:
+    """Save the manifest when its failures or skips differ from the file on disk.
+
+    `tiingo.download_daily` only writes when a name was stored, so a batch that produced only
+    failures or skips would otherwise lose them.
+    """
+    on_disk = tiingo.load_manifest(root)
+    if (on_disk["failed"], on_disk["skipped"]) != (manifest["failed"], manifest["skipped"]):
+        _save(root, manifest)
 
 
 def download_panel(
@@ -73,6 +106,7 @@ def download_panel(
     cooldown: float = COOLDOWN_SECONDS,
     rounds: int = ROUNDS,
     refresh: bool = False,
+    retry_skipped: bool = False,
     limit: int | None = None,
     log: Callable[[str], None] = lambda message: None,
     sleep: Callable[[float], None] = time.sleep,
@@ -80,9 +114,12 @@ def download_panel(
 ) -> dict:
     """Download the panel names missing from `root` and return the manifest.
 
-    Raises `ValueError` when `root` already holds a download of another window and `refresh`
-    is not set (mixed windows would silently break the panel). `limit` stops after that many
-    requested names (a probe). Returns the final manifest.
+    Every entry in a manifest belongs to the manifest's own window (`start`, `end`). Asking
+    for another window on a non-empty manifest raises `ValueError` unless `refresh` is set.
+    `refresh` forgets every stored, skipped and failed entry first (the files stay until a new
+    download replaces them), so an interrupted or partly failed refresh never leaves an entry of
+    the old window that looks complete; a plain rerun then finishes it in the new window.
+    `limit` stops after that many requested names (a probe).
     """
     root = Path(root)
     manifest = tiingo.load_manifest(root)
@@ -92,14 +129,18 @@ def download_panel(
             f"{root} holds {held[0]}..{held[1]}; asked for {start}..{end}; "
             "pass refresh to re-download"
         )
-    todo = panel_symbols(universe) if refresh else remaining(universe, root)
+    if refresh:
+        manifest.update({"start": start, "end": end, "symbols": {}, "skipped": {}, "failed": {}})
+        _save(root, manifest)
+    todo = remaining(universe, root, retry_skipped=retry_skipped)
     if limit is not None:
         todo = todo[:limit]
-    started, total = clock(), len(todo)
-    log(f"download: {total} names to request ({start}..{end})")
+    started = clock()
+    log(f"download: {len(todo)} names to request ({start}..{end})")
     for round_number in range(1, rounds + 1):
         transient: list[str] = []
-        for index, chunk in enumerate(_chunks(todo, batch), 1):
+        chunks = list(_chunks(todo, batch))
+        for index, chunk in enumerate(chunks, 1):
             manifest = tiingo.download_daily(
                 client,
                 chunk,
@@ -107,23 +148,23 @@ def download_panel(
                 start=start,
                 end=end,
                 supported=supported,
-                refresh=refresh and round_number == 1,
                 log=lambda message: None,
             )
+            _persist(root, manifest)
             bad = [
                 s for s in chunk if manifest["failed"].get(s, {}).get("status") in TRANSIENT_STATUS
             ]
             transient.extend(bad)
             done = sum(1 for s in chunk if s in manifest["symbols"])
-            elapsed = clock() - started
             log(
                 f"round {round_number} batch {index}: {done} stored, {len(bad)} transient "
-                f"failures, {len(manifest['skipped'])} skipped so far, {elapsed:.0f}s elapsed"
+                f"failures, {len(manifest['skipped'])} skipped so far, "
+                f"{clock() - started:.0f}s elapsed"
             )
-            if len(bad) >= max(3, len(chunk) // 10):
+            if len(bad) >= max(3, len(chunk) // 10) and index < len(chunks):
                 log(f"pausing {cooldown:.0f}s after {len(bad)} transient failures")
                 sleep(cooldown)
-        if not transient or refresh:
+        if not transient or round_number == rounds:
             break
         log(f"round {round_number}: retrying {len(transient)} names after a pause")
         sleep(cooldown)
@@ -210,6 +251,14 @@ def audit_file(path: Path, entry: Mapping | None, window: tuple[str, str]) -> di
             "last_date": str(days[-1]),
             "rows_in_window": _count_between(days, *window),
             "last_volume_date": str(days[last_traded]) if last_traded >= 0 else None,
+            "stopped_before_window_end": (
+                bool(
+                    days[last_traded]
+                    < np.datetime64(window[1], "D") - np.timedelta64(STOPPED_DAYS, "D")
+                )
+                if last_traded >= 0
+                else None
+            ),
             "stale_tail_rows": rows - 1 - last_traded,
             "zero_volume_rows": int(np.count_nonzero(volume <= 0)),
             "nonpositive_close_rows": int(np.count_nonzero(~(close > 0))),
@@ -217,6 +266,10 @@ def audit_file(path: Path, entry: Mapping | None, window: tuple[str, str]) -> di
             "gaps_over_30_days": int(np.count_nonzero(gaps > GAP_DAYS)),
         }
     )
+    delisted_on = (entry or {}).get("delisted_date")
+    if delisted_on:
+        after = days > np.datetime64(delisted_on, "D") + np.timedelta64(DELIST_SLACK_DAYS, "D")
+        facts["traded_after_delisting_rows"] = int(np.count_nonzero(after & (volume > 0)))
     hidden = (entry or {}).get("tiingo_shadowed") or []
     if hidden:
         served = entry["tiingo_served"]
@@ -252,6 +305,23 @@ def audit_panel(
 # -- summary ---------------------------------------------------------------------------------
 
 
+def _no_rows(manifest: Mapping, symbols: Mapping[str, Mapping]) -> dict:
+    """Names Tiingo answered with no rows: those whose served row lies outside the window
+    (expected) and the rest (listed by Tiingo, no prices behind the listing)."""
+    empty = sorted(s for s, v in manifest["skipped"].items() if v["reason"] == "no rows")
+    expected = [
+        s for s in empty if "tiingo_served_outside_window" in symbols.get(s, {}).get("flags", [])
+    ]
+    other = [s for s in empty if s not in expected]
+    return {
+        "total": len(empty),
+        "served_row_outside_window": len(expected),
+        "no_prices_at_tiingo": len(other),
+        "no_prices_delisted": sum(1 for s in other if symbols.get(s, {}).get("delisted")),
+        "no_prices_examples": other[:20],
+    }
+
+
 def _share(part: int, whole: int) -> float:
     return round(part / whole, 4) if whole else 0.0
 
@@ -278,7 +348,9 @@ def panel_summary(root: Path, universe: Mapping, audit: Mapping | None = None) -
         "requested": {"start": manifest.get("start"), "end": manifest.get("end")},
         "panel_names": len(wanted),
         "stored": len(stored),
-        "not_yet_downloaded": len([s for s in wanted if s not in manifest["symbols"]]),
+        "not_yet_downloaded": len(
+            [s for s in wanted if s not in manifest["symbols"] and s not in manifest["skipped"]]
+        ),
         "skipped": dict(Counter(v["reason"] for v in manifest["skipped"].values()).most_common()),
         "failed": {
             "count": len(manifest["failed"]),
@@ -296,6 +368,7 @@ def panel_summary(root: Path, universe: Mapping, audit: Mapping | None = None) -
             "by_window_end": sum(1 for d in dated if d <= window_end),
             "after_window": sum(1 for d in dated if d > window_end),
         },
+        "no_rows": _no_rows(manifest, symbols),
         "suspect_short_history": sorted(s for s, e in manifest["symbols"].items() if e["suspect"]),
         "rows": sum(e["rows"] for e in manifest["symbols"].values()),
         "gigabytes": round(size / 1e9, 3),
@@ -312,6 +385,12 @@ def panel_summary(root: Path, universe: Mapping, audit: Mapping | None = None) -
             "names_with_gap_over_30_days": sum(
                 1 for f in facts.values() if f.get("gaps_over_30_days", 0)
             ),
+            "stopped_trading_before_window_end": sum(
+                1 for f in facts.values() if f.get("stopped_before_window_end") is True
+            ),
+            "names_traded_after_delisting": sum(
+                1 for f in facts.values() if f.get("traded_after_delisting_rows", 0) > 0
+            ),
             "names_with_nonpositive_close": sum(
                 1 for f in facts.values() if f.get("nonpositive_close_rows", 0)
             ),
@@ -325,6 +404,45 @@ def panel_summary(root: Path, universe: Mapping, audit: Mapping | None = None) -
             },
         }
     return summary
+
+
+def snapshot_bar_coverage(root: Path, universe: Mapping, tolerance_days: int = 10) -> dict:
+    """For each Alpha Vantage snapshot date: the panel names it lists and how many of them
+    have a stored bar within `tolerance_days` of that date.
+
+    This is the practical survivorship check. A name listed on the date but without bars
+    around it is missing from the panel for a stated reason (no prices at Tiingo, or the
+    ticker's earlier holder is hidden behind a later one); `share` is the fraction retrievable.
+    """
+    root = Path(root)
+    manifest = tiingo.load_manifest(root)
+    listed: dict[str, list[str]] = {}
+    for ticker, entry in universe["symbols"].items():
+        if entry["in_panel"]:
+            for stamp in entry["av_snapshots"]:
+                listed.setdefault(stamp, []).append(ticker)
+    slack = np.timedelta64(tolerance_days, "D")
+    with_bars: Counter[str] = Counter()
+    for ticker in sorted({t for names in listed.values() for t in names}):
+        path = root / f"{ticker}.parquet"
+        if ticker not in manifest["symbols"] or not path.exists():
+            continue
+        days = pq.read_table(path, columns=["date"]).column("date").to_numpy()
+        for stamp, names in listed.items():
+            if ticker not in names:
+                continue
+            day = np.datetime64(stamp, "D")
+            first = int(np.searchsorted(days, day - slack))
+            if first < len(days) and days[first] <= day + slack:
+                with_bars[stamp] += 1
+    return {
+        stamp: {
+            "listed": len(names),
+            "with_bars": with_bars[stamp],
+            "share": _share(with_bars[stamp], len(names)),
+        }
+        for stamp, names in sorted(listed.items())
+    }
 
 
 def write_reports(
