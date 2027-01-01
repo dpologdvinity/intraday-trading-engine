@@ -72,3 +72,25 @@ def test_retry_on_429_then_success():
 
 def test_default_series():
     assert len(fred.DEFAULT_SERIES) == 10 and "VIXCLS" in fred.DEFAULT_SERIES
+
+
+def test_key_appears_nowhere_after_retries(tmp_path):
+    """429-then-success and connection-error-then-success leave no key in logs or files."""
+    busy = urllib.error.HTTPError(f"https://x/?api_key={KEY}", 429, "busy", {}, io.BytesIO(b""))
+    down = urllib.error.URLError(f"https://x/?api_key={KEY}")
+    transport = Transport(
+        [busy, _payload(("2020-01-02", "2")), down, _payload(("2020-01-02", "3"))]
+    )
+    client = fred.FredClient(KEY, transport=transport, sleep=lambda s: None)
+    logs: list[str] = []
+    manifest = fred.download_series(client, ["DGS10", "DFF"], tmp_path, log=logs.append)
+    assert sorted(manifest["series"]) == ["DFF", "DGS10"] and logs
+    errors = []
+    for responses in ([busy] * 5, [down] * 5):
+        failing = fred.FredClient(KEY, transport=Transport(responses), sleep=lambda s: None)
+        with pytest.raises(fred.FredError) as raised:
+            failing.observations("DGS10")
+        errors.append(str(raised.value))
+    assert KEY not in "\n".join(logs + errors + [repr(client)])
+    files = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert files and all(KEY.encode() not in p.read_bytes() for p in files)

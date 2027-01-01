@@ -210,6 +210,54 @@ def test_download_writes_schema_manifest_and_is_idempotent(tmp_path):
     assert before == len(transport.calls)
 
 
+def test_token_appears_nowhere_after_retries_and_failures(tmp_path):
+    """429-then-success, connection-error-then-success and a hard failure leak nothing."""
+    known = tiingo.supported_index(_table(SUPPORTED_ROWS))
+    good = json.dumps(_price_rows(["2020-01-02", "2020-01-03"])).encode()
+    client, _, _ = _client(
+        [
+            _http_error(429),
+            good,  # AAPL
+            urllib.error.URLError("connection reset"),
+            good,  # BRK.B
+            _http_error(401, b"bad token"),  # SPY: non-retryable
+        ]
+    )
+    logs: list[str] = []
+    manifest = tiingo.download_daily(
+        client, ["AAPL", "BRK.B", "SPY"], tmp_path, supported=known, log=logs.append
+    )
+    assert sorted(manifest["symbols"]) == ["AAPL", "BRK.B"] and "SPY" in manifest["failed"]
+    assert logs
+    errors = []
+    for responses in ([_http_error(429)] * 5, [urllib.error.URLError("down")] * 5):
+        failing, _, _ = _client(responses)
+        with pytest.raises(tiingo.TiingoError) as raised:
+            failing.get_json("/tiingo/daily/AAPL/prices")
+        errors.append(str(raised.value))
+        assert raised.value.__cause__ is None
+    blob = "\n".join(logs + errors + [repr(client)])
+    assert TOKEN not in blob
+    files = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert files and all(TOKEN.encode() not in p.read_bytes() for p in files)
+
+
+def test_short_history_is_flagged_suspect(tmp_path):
+    known = tiingo.supported_index(_table(SUPPORTED_ROWS))
+    rows = json.dumps(_price_rows(["2025-11-05"])).encode()
+    client, _, _ = _client([rows])
+    manifest = tiingo.download_daily(client, ["LEH"], tmp_path, supported=known)
+    assert manifest["symbols"]["LEH"]["suspect"] is True
+    assert tiingo.MIN_ROWS == 5
+    client, _, _ = _client(
+        [json.dumps(_price_rows([f"2020-01-0{d}" for d in range(1, 6)])).encode()]
+    )
+    manifest = tiingo.download_daily(client, ["AAPL"], tmp_path, supported=known)
+    assert manifest["symbols"]["AAPL"]["suspect"] is False
+    summary = tiingo.coverage(tmp_path)["summary"]["suspect_short_history"]
+    assert summary == {"count": 1, "symbols": ["LEH"], "min_rows": 5}
+
+
 def test_unknown_symbol_skipped_without_a_request_and_locked_is_cache_only(tmp_path):
     known = tiingo.supported_index(_table(SUPPORTED_ROWS))
     client, transport, _ = _client([])
@@ -252,6 +300,7 @@ def test_coverage_against_kaggle(tmp_path):
     assert summary["symbols"] == 2 and summary["in_kaggle"] == 1
     assert summary["history_from_2000_01_or_earlier"] == 1  # BRK-B only
     assert summary["tiingo_starts_earlier"] == 1 and summary["first_date_equal"] == 0
+    assert summary["suspect_short_history"]["symbols"] == ["BRK.B", "LEH"]  # 2 and 1 rows
     assert summary["delisted_resolved"] == 1  # LEH ended 2008, BRK-B is current
     assert report["symbols"]["LEH"]["kaggle"] is None
     assert report["symbols"]["BRK.B"]["kaggle"] == {

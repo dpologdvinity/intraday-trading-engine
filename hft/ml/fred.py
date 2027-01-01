@@ -58,10 +58,20 @@ class FredError(RuntimeError):
         self.status = status
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so the key in the query string is never re-sent to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # the 3xx then surfaces as an HTTPError
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _transport(url: str) -> bytes:
-    """GET `url`; raises `urllib.error.HTTPError` on a non-2xx status."""
+    """GET `url` (no redirects); raises `urllib.error.HTTPError` on a non-2xx status."""
     request = urllib.request.Request(url, headers={"User-Agent": "hft-research"})
-    with urllib.request.urlopen(request, timeout=60) as response:
+    with _OPENER.open(request, timeout=60) as response:
         return response.read()
 
 
@@ -155,7 +165,9 @@ def download_series(
             log(f"{series_id}: failed ({error.status})")
             continue
         root.mkdir(parents=True, exist_ok=True)
-        pq.write_table(table, path)
+        temp = path.with_name(f".{path.name}.tmp")
+        pq.write_table(table, temp)
+        temp.replace(path)
         dated = [
             d
             for d, v in zip(table["date"].to_pylist(), table["value"].to_pylist())

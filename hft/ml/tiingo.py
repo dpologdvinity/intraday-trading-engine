@@ -54,6 +54,7 @@ BACKOFF_FIRST = 5.0  # seconds before the first retry; doubles up to BACKOFF_MAX
 BACKOFF_MAX = 60.0
 RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
 DEFAULT_START = "1998-01-01"
+MIN_ROWS = 5  # a symbol with fewer daily rows than this is a suspect (junk) history
 MANIFEST_EVERY = 25  # symbols between manifest flushes (a final flush always happens)
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9.\-_]{0,14}$")  # also a safe file name
 SUPPORTED_COLUMNS = ("ticker", "exchange", "assetType", "priceCurrency", "startDate", "endDate")
@@ -89,10 +90,20 @@ class TiingoError(RuntimeError):
         self.body = body
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so the Authorization header is never re-sent to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # the 3xx then surfaces as an HTTPError
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _transport(url: str, headers: dict[str, str]) -> bytes:
-    """GET `url` with `headers`; raises `urllib.error.HTTPError` on a non-2xx status."""
+    """GET `url` with `headers` (no redirects); raises `urllib.error.HTTPError` on non-2xx."""
     request = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(request, timeout=60) as response:
+    with _OPENER.open(request, timeout=60) as response:
         body = response.read()
         if response.headers.get("Content-Encoding") == "gzip":
             body = gzip.decompress(body)
@@ -135,10 +146,10 @@ class TiingoClient:
         body = self._fetch(f"https://{API_HOST}{path}{query}", authenticated=True)
         try:
             return json.loads(body)
-        except ValueError as error:
+        except ValueError:
             raise TiingoError(
                 f"undecodable JSON from {path}", 200, body[:120].decode("utf-8", "replace")
-            ) from error
+            ) from None
 
     def get_bytes(self, url: str) -> bytes:
         """Raw body of a public Tiingo URL (no credentials are sent)."""
@@ -168,12 +179,12 @@ class TiingoClient:
                 if error.code not in RETRY_STATUS or last:
                     raise TiingoError(
                         f"Tiingo answered {error.code} for {label}: {body}", error.code, body
-                    ) from error
+                    ) from None
             except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
                 if last:
                     raise TiingoError(
                         f"network error for {label}: {type(error).__name__}"
-                    ) from error
+                    ) from None
             self._sleep(delay)
         raise TiingoError(f"no answer from {label}")  # pragma: no cover - loop always returns
 
@@ -311,6 +322,7 @@ def _entry(table, path: Path, ticker: str, info: dict[str, str] | None) -> dict:
         "ticker": ticker,
         "file": path.name,
         "rows": table.num_rows,
+        "suspect": table.num_rows < MIN_ROWS,
         "first_date": dates[0].as_py().isoformat() if table.num_rows else None,
         "last_date": dates[-1].as_py().isoformat() if table.num_rows else None,
         "sha256": sha256_file(path),
@@ -493,6 +505,7 @@ def coverage(root: Path, kaggle_root: Path | None = None) -> dict:
             row["kaggle"] = kaggle_span(path) if path else None
         per_symbol[symbol] = row
     cutoff = _delisted_cutoff(per_symbol)
+    suspects = sorted(s for s, r in per_symbol.items() if r["tiingo"]["rows"] < MIN_ROWS)
     summary = {
         "symbols": len(per_symbol),
         "skipped": len(manifest["skipped"]),
@@ -500,6 +513,11 @@ def coverage(root: Path, kaggle_root: Path | None = None) -> dict:
         "history_from_2000_01_or_earlier": sum(
             1 for r in per_symbol.values() if (r["tiingo"]["first_date"] or "9") <= "2000-01-31"
         ),
+        "suspect_short_history": {
+            "count": len(suspects),
+            "symbols": suspects,
+            "min_rows": MIN_ROWS,
+        },
         "delisted_resolved": sum(
             1 for r in per_symbol.values() if r["supported_end"] and r["supported_end"] < cutoff
         ),
