@@ -162,13 +162,19 @@ class Market:
     taker_yes: np.ndarray | None = field(default=None, repr=False)
 
 
+def _utc_offset_seconds(timestamp: int) -> float:
+    """New York's UTC offset in seconds at `timestamp` (an aware datetime always has one)."""
+    offset = datetime.fromtimestamp(timestamp, NEW_YORK).utcoffset()
+    if offset is None:
+        raise ValueError("New York time zone returned no UTC offset")
+    return offset.total_seconds()
+
+
 def et_day_and_seconds(ts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """New York calendar-day number and seconds after local midnight of each timestamp."""
     hours = np.floor(ts / 3600.0).astype(np.int64)
     uniq, inverse = np.unique(hours, return_inverse=True)
-    offsets = np.array(
-        [datetime.fromtimestamp(h * 3600, NEW_YORK).utcoffset().total_seconds() for h in uniq]
-    )
+    offsets = np.array([_utc_offset_seconds(int(h) * 3600) for h in uniq])
     local = ts + offsets[inverse]
     day = np.floor(local / 86_400.0)
     return day.astype(np.int64), local - day * 86_400.0
@@ -702,8 +708,9 @@ def load_universe(root: Path, fees: dict, exclude_series: frozenset[str] = froze
             row["reason"] = "no yes/no settlement"
         elif series in exclude_series or ticker.split("-", 1)[0] in exclude_series:
             row["reason"] = "single-name series"
-        if not row["reason"]:
-            row["value"] = float(row["value"])
+        value = row["value"]
+        if not row["reason"] and value is not None:  # the checks above exclude None
+            row["value"] = float(value)
             if row["settle_ts"] is None:
                 row["settle_ts"] = close_ts
     return out
@@ -756,19 +763,22 @@ def load_markets(root: Path, universe: dict, groups: set[str]) -> list[Market]:
 
 def universe_counts(universe: dict) -> dict:
     """Eligible markets and events per category and close year, plus exclusion reasons."""
-    counts: dict = defaultdict(lambda: defaultdict(lambda: [0, set()]))
-    reasons: dict = defaultdict(int)
+    markets: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    events: dict[str, dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
+    reasons: dict[str, int] = defaultdict(int)
     for r in universe.values():
         reasons[r["reason"] or "eligible"] += 1
         if r["reason"]:
             continue
         year = datetime.fromtimestamp(r["close_ts"], UTC).year
-        cell = counts[r["category"] or "(none)"][year]
-        cell[0] += 1
-        cell[1].add(r["event"])
+        category = r["category"] or "(none)"
+        markets[category][year] += 1
+        events[category][year].add(r["event"])
     table = {
-        cat: {str(y): {"markets": c[0], "events": len(c[1])} for y, c in sorted(years.items())}
-        for cat, years in sorted(counts.items())
+        cat: {
+            str(y): {"markets": n, "events": len(events[cat][y])} for y, n in sorted(years.items())
+        }
+        for cat, years in sorted(markets.items())
     }
     return {"categories": table, "reasons": dict(reasons)}
 

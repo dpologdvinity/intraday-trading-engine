@@ -306,6 +306,8 @@ def traded_tickers(root: Path) -> dict[str, tuple[float, float, int]]:
     for day in days():
         for t in read_day(root, day):
             ts = parse_ts(t["created_time"])
+            if ts is None:  # every served trade has a timestamp; skip a malformed row
+                continue
             cur = out.get(t["ticker"])
             if cur is None:
                 out[t["ticker"]] = [ts, ts, 1]
