@@ -211,8 +211,25 @@ value. "On accruals rows" restricts a model to the rows the rule scores.
   (`train-mlp --device cuda`, same code commit, hyperparameters, seeds, panel and walk-forward),
   not on the CPU as the plan said. GPU arithmetic is not bit-identical to CPU, so the MLP scores
   may differ from a CPU run in the last digits. No CPU MLP output was scored or kept.
-- `train-mlp --years` and `merge-mlp` were added to split folds across processes; a test shows the
-  merged parts equal one full walk-forward. The scored run did not use them.
+- `train-mlp --years` and `merge-mlp` were added to split folds across processes. A test shows the
+  merged parts equal one full walk-forward. A merge refuses parts that differ in device, thread
+  count or panel checksum, and it refuses to leave any 2013-2022 row without a score. The scored
+  run did not use them.
+- The MLP's fit rows end before year Y-1, which is kept for early stopping. The scored MLP for
+  year Y therefore never trains on Y-1, one year less than the GBM.
+- The MLP's scaler (winsorising bounds, medians, means and deviations) is fitted on all training
+  rows of the fold, including the Y-1 validation rows. This touches only early stopping, not
+  the test year. It is kept as run and not refitted.
+- The `_pct` columns and `dollar_volume_rank_63` are percentiles over the tradable pool, which
+  includes non-members, mostly later entrants. Ranking among members only would remove that
+  influence. Training rows and picks are members only.
+- The shuffled null permutes targets within each date across members and scored non-members
+  together, then trains on member rows, as the real models do.
+- Targets are missing, and the rows dropped from training, when the exit has no valid trade (no
+  open or cost on the exit day). This is inherited from family J's harness.
+- `run` checks that the panel's member flags equal the point-in-time mask and that every model
+  scores every 2013-2022 row before any trial is scored. A rerun with these checks reproduced
+  the table above exactly.
 - Nothing after 2022-12-30 was read. The holdout and test years stay unread. Ledger rows are
   recorded once by the controller (`summarize --record`), not by this run.
 
