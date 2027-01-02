@@ -684,15 +684,16 @@ universe cache fills). It picks open economics, finance and weather markets thro
 
 Requests are limited to two per second with exponential backoff on 429 and 5xx and 20 s
 timeouts. A lock file stops overlapping cycles. A failed request is logged in the manifest
-and the cycle continues. Known limits: the market list is the open-event list at cycle time,
-so a market that closes between cycles loses its last book, the volume ranking of markets outside the top candidates can be hours old; a market with more than 3,000
-trades in 15 minutes is counted in `trade_page_caps` and its oldest trades are skipped; a
-hard kill between writing trades and saving `state.json` can repeat trades, so analysis must
-dedupe on `trade_id`.
+and the cycle continues; SIGTERM saves the cursors before exiting. Known limits: a market that
+closes between cycles loses its last book; the volume ranking of markets outside the top
+candidates can be hours old; a market with more than 3,000 trades in 15 minutes is counted in
+`trade_page_caps` and its oldest trades are skipped; a hard kill (SIGKILL) between writing
+trades and saving `state.json` can repeat up to 25 markets of trades, so analysis must dedupe
+on `trade_id`.
 
 ```bash
 .venv/bin/python scripts/kalshi_record.py --dry-run     # fetch one market, print shapes
-.venv/bin/python scripts/kalshi_record.py               # one cycle (about 4 minutes)
+.venv/bin/python scripts/kalshi_record.py               # one cycle (5 to 10 minutes)
 tmp/start-kalshi-recorder.sh                            # detached loop, every 15 minutes
 kill -TERM "$(cat tmp/kalshi-recorder.pid)"             # stop the loop
 ```
