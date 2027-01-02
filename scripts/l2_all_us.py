@@ -475,7 +475,9 @@ def targets(args: argparse.Namespace) -> int:
         print("error: commit the coverage tables in the results doc before any return")
         return 2
     bars = read_bars(args.out / "bars.npz")
-    fwd = {h: l2.forward_returns(bars, h) for h in l2.HOLDS}
+    fwd, exits = {}, {}
+    for h in l2.HOLDS:
+        fwd[h], exits[h] = l2.forward_returns_and_exits(bars, h)
     counts = {}
     for universe, code in PANELS:
         panel = read_panel(args.out, universe, code)
@@ -489,6 +491,7 @@ def targets(args: argparse.Namespace) -> int:
                 if ok.any():
                     mean[a:b] = raw[a:b][ok].mean()
             saved[f"fwd{h}"] = raw.astype(np.float32)
+            saved[f"exit{h}"] = exits[h][rows, cols]
             saved[f"ex{h}"] = (raw - mean).astype(np.float32)
             counts[f"{universe}-{code}-h{h}"] = int(np.isfinite(raw).sum())
         np.savez(args.out / f"targets-{universe}-{code}.npz", **saved)
@@ -542,7 +545,9 @@ def train(args: argparse.Namespace) -> int:
                         control: np.full(len(cau["rows"]), np.nan),
                     }
                     for year in l2.TEST_YEARS:
-                        tr = l2.training_rows(lit["rows"], bars_dates, year, hold=hold)
+                        tr = l2.training_rows(
+                            lit["rows"], bars_dates, year, hold=hold, exits=lit[f"exit{hold}"]
+                        )
                         tr = tr[np.isfinite(y[tr])]
                         te_base = np.flatnonzero(years_of[lit["rows"]] == year)
                         te_ctrl = np.flatnonzero(years_of[cau["rows"]] == year)
@@ -659,6 +664,11 @@ def variant_plan() -> list[tuple[str, dict]]:
         tag = f"control-causal-{name}"
         other = UNIVERSE_NAME[CONTROL_UNIVERSE[universe]]
         plan.append((tag, cfg | {"rule": tag, "universe": other, "control": True}))
+        # terminal sensitivity where delistings can fall inside a hold (review finding)
+        for terminal in (-0.55, -1.0):
+            tag = f"control-causal-terminal{int(terminal * 100)}-{name}"
+            extra = {"rule": tag, "universe": other, "terminal": terminal, "control": True}
+            plan.append((tag, cfg | extra))
     return plan
 
 
@@ -762,6 +772,16 @@ def _folds(ctx: Context, net: l2.BookResult, net3: l2.BookResult, bench: l2.Book
     return folds, net.daily, dates
 
 
+def gate_key(config: dict) -> str | None:
+    """The `ic-gate.json` key of a model variant (None for rules and holding): the
+    universe its model was trained on, the prediction key and the tier."""
+    if config["score"] in ("accruals", "momentum", "holding"):
+        return None
+    universe = UNIVERSE_OF[config["universe"]]
+    trained = "amend1" if universe.startswith("amend1") else "literal"
+    return f"{trained}:{config['score']}-{config['tier']}"
+
+
 def run(args: argparse.Namespace) -> int:
     """IC gates, then every trial and control book; writes ic-gate.json and variants."""
     from hft.ml.wave2 import variant_id, write_variant
@@ -823,7 +843,9 @@ def run(args: argparse.Namespace) -> int:
         if gate is not None and not gate["gate_passed"]:
             summary["passed"] = False
             summary["verdict"] = "IC gate fail"
-        summary["names_per_rebalance"] = float(np.mean(net.names)) if net.names else 0.0
+        held = [n for n in net.names if n > 0]
+        summary["names_per_rebalance"] = float(np.mean(held)) if held else 0.0
+        summary["rebalances_with_names"] = len(held)
         summary["turnover_per_rebalance"] = float(np.mean(net.turnover)) if net.turnover else 0.0
         summary["benchmark_net_bp"] = float(bench.daily.mean() * 1e4)
         write_json_atomic(args.out / vid / "summary.json", summary, indent=2)
@@ -879,10 +901,7 @@ def summarize(args: argparse.Namespace) -> int:
             if _model_trial(config):
                 model_ids.append(vid)
     kwargs = {"method": METHOD, "expected": EXPECTED, "pbo_per_session": True}
-    try:
-        result = wave2_summarize(folder, dsr="full", **kwargs)
-    except TypeError:  # conventions v2 (#103) not merged: ledger DSR only
-        result = wave2_summarize(folder, **kwargs)
+    result = wave2_summarize(folder, dsr="full", **kwargs)
     pbo8 = None
     if len(model_ids) == 8:
         matrix = pbo_matrix(folder, model_ids, per_session=True)

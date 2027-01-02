@@ -371,3 +371,97 @@ def test_l2_ledger_rows_use_per_day_units():
     from hft.ml.wave2 import SLEEVE_METHODS
 
     assert "l2_all_us" in SLEEVE_METHODS
+
+
+def test_price_features_at_row_d_ignore_bars_on_and_after_d():
+    rng = np.random.default_rng(4)
+    days, names = 320, 6
+    opens = np.cumprod(1 + rng.normal(0, 0.02, (days, names)), axis=0).astype(np.float32) * 20
+    volume = rng.uniform(1e5, 1e6, (days, names)).astype(np.float32)
+    tier = np.ones((days, names), np.int8)
+    bars = _bars(opens, volume=volume)
+    d = 300
+    changed = opens.copy()
+    changed[d:] *= 3.0  # rows d.. change
+    bars2 = _bars(changed, volume=volume * np.where(np.arange(days)[:, None] >= d, 9, 1))
+    dv1, dv2 = l2.dollar_volume_median(bars), l2.dollar_volume_median(bars2)
+    assert np.allclose(dv1[d], dv2[d], equal_nan=True)
+    one = dict(l2.price_features_iter(bars, tier, dv1))
+    two = dict(l2.price_features_iter(bars2, tier, dv2))
+    for name in l2.PRICE_FEATURES:
+        assert np.allclose(one[name][d], two[name][d], equal_nan=True, rtol=1e-5), name
+
+
+def test_fundamentals_at_row_d_ignore_the_close_of_d():
+    dates = _dates(400, "2015-01-01")
+    year = FiscalYear("2014-12-31", "2015-02-20", "a1", _values(100.0), 90.0)
+    extras = {"a1": {"equity": 50.0, "shares": 10.0, "share_source": "x"}}
+    close = np.full(400, 5.0)
+    split = np.ones(400)
+    d = 200
+    bumped = close.copy()
+    bumped[d:] = 50.0
+    a = l2.fundamentals_columns([year], extras, dates, close, split)
+    b = l2.fundamentals_columns([year], extras, dates, bumped, split)
+    for k in l2.FUNDAMENTALS:
+        assert np.allclose(a[k][d], b[k][d], equal_nan=True), k
+    assert not np.isclose(a["btm"][d + 1], b["btm"][d + 1])
+
+
+def test_book_records_a_trade_that_loses_everything_at_a_100_percent_terminal():
+    opens = np.ones((40, 2)) * np.array([1.0, 2.0])
+    opens[11:, 1] = np.nan
+    bars = _bars(opens, close=opens.copy())
+    marks = l2.mark_returns(bars, -1.0)
+    score = np.tile(np.array([0.0, 1.0]), (40, 1))
+    score[11:, 1] = np.nan
+    costs = np.full((40, 2), 0.001)
+    result = l2.simulate_book(
+        score,
+        np.isfinite(bars.open),
+        marks,
+        costs,
+        np.array([0, 20]),
+        bars.last_row,
+        hold_periods=3,
+        end_row=39,
+        top=1,
+        band=1,
+    )
+    closed = [t for t in result.trades if t[2] == 1]
+    assert len(closed) == 1 and closed[0][3] == pytest.approx(-1.0 - 0.001)
+    assert result.daily[10] == pytest.approx(-1.0)
+
+
+def test_exit_rows_follow_gaps_and_purge_training_labels_reaching_the_test_year():
+    dates = _dates(400, "2014-06-02")
+    opens = np.ones((400, 1))
+    first = int(np.flatnonzero(dates.astype("U4") == "2015")[0])
+    opens[first - 72 : first + 5, 0] = np.nan  # a long gap across the year boundary
+    bars = _bars(opens)
+    fwd, exits = l2.forward_returns_and_exits(bars, 21)
+    entry = 5 * ((first - 80) // 5)  # a training session whose exit falls in the gap
+    assert entry + 63 < first  # inside the purge and embargo, so it would train
+    assert exits[entry, 0] == first + 5 and np.isfinite(fwd[entry, 0])
+    rows = np.arange(0, 400, 5)
+    panel_exits = exits[rows, 0]
+    plain = l2.training_rows(rows, dates, 2015, hold=21, first_year=2014)
+    purged = l2.training_rows(rows, dates, 2015, hold=21, first_year=2014, exits=panel_exits)
+    assert set(purged) < set(plain)
+    assert (panel_exits[purged] < first).all()
+
+
+def test_gate_key_maps_each_model_variant_to_its_training_universe():
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from scripts.l2_all_us import gate_key, variant_plan
+
+    plan = dict(variant_plan())
+    assert gate_key(plan["l2-lightgbm-A-h21"]) == "literal:lightgbm-h21-A"
+    assert gate_key(plan["control-causal-l2-ridge-B-h63-amend1"]) == "amend1:ridge-h63-B"
+    assert gate_key(plan["control-shuffled-ridge-A-h63"]) == "literal:shuffled-ridge-h63-A"
+    assert gate_key(plan["l2-accruals-top25-A-h63"]) is None
+    trials = [n for n, c in variant_plan() if not c.get("control")]
+    assert len(trials) == 18 and trials[:12] == [n for n, c in plan.items()][:12]

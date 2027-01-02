@@ -636,11 +636,21 @@ def forward_returns(bars: PanelBars, hold: int, terminal: float = TERMINAL) -> n
     d up to d + hold (its data ends first), the exit is its last adjusted close x (1 +
     `terminal`). NaN without a bar on d, or when d + hold lies past the calendar.
     """
+    return forward_returns_and_exits(bars, hold, terminal)[0]
+
+
+def forward_returns_and_exits(
+    bars: PanelBars, hold: int, terminal: float = TERMINAL
+) -> tuple[np.ndarray, np.ndarray]:
+    """`forward_returns` and the (D, S) int row whose price each label reads: the exit
+    bar (which a gap can push past d + hold), the last bar for a terminal exit, -1 where
+    the label is NaN. Walk-forward training purges on this row (`training_rows`)."""
     opens = bars.open.astype(float)
     days = opens.shape[0]
     has = np.isfinite(opens)
     nxt = bfill_index(has)
     out = np.full(opens.shape, np.nan)
+    exits = np.full(opens.shape, -1, np.int64)
     rows = np.arange(days - hold)
     exit_row = nxt[rows + hold]  # (n, S)
     cols = np.arange(opens.shape[1])[None, :]
@@ -653,7 +663,9 @@ def forward_returns(bars: PanelBars, hold: int, terminal: float = TERMINAL) -> n
     price = np.where(alive, exit_open, np.where(dead, terminal_px[None, :], np.nan))
     with np.errstate(divide="ignore", invalid="ignore"):
         out[rows] = np.where(has[rows], price / opens[rows] - 1.0, np.nan)
-    return out
+    read = np.where(alive, exit_row, np.where(dead, bars.last_row[None, :], -1))
+    exits[rows] = np.where(np.isfinite(out[rows]), read, -1)
+    return out, exits
 
 
 def date_centred_ranks(values: np.ndarray, rows: np.ndarray) -> np.ndarray:
@@ -860,7 +872,7 @@ def simulate_book(
     for i, t in enumerate(rows):
         cost_today = 0.0
         if t in next_rebalance:
-            held = weights > 0
+            held = (weights > 0) | dead
             finite = np.isfinite(score[t])
             order = np.flatnonzero(finite)
             order = order[np.argsort(-score[t, order], kind="stable")]
@@ -925,45 +937,24 @@ def simulate_book(
             names.append(int((weights > 0).sum()))
             turnover.append(float(change.sum()))
         invested[i] = float(weights[~dead].sum())
-        r = np.where(weights > 0, marks[t], 0.0)
+        held_before = weights > 0
+        r = np.where(held_before, marks[t], 0.0)
         r = np.where(np.isfinite(r), r, 0.0)
         gross = float((weights * r).sum())
         daily[i] = gross - cost_today
         grown = weights * (1.0 + r)
         value = 1.0 + gross  # cash share (1 - sum w) returns 0
         weights = grown / value if value > 0 else grown
-        entry_value = np.where(weights > 0, entry_value * (1.0 + r), entry_value)
+        entry_value = np.where(held_before, entry_value * (1.0 + r), entry_value)
         # a slot whose data ended has jumped to its terminal price and is now cash
-        dead |= (weights > 0) & (last_row == t) & (last_row < days - 1)
-    for s in np.flatnonzero(weights > 0):
+        # (from the weights before the mark, so a -100% slot still closes its trade)
+        dead |= held_before & (last_row == t) & (last_row < days - 1)
+    for s in np.flatnonzero((weights > 0) | dead):
         trades.append((int(entry_row[s]), -1, int(s), entry_value[s] - 1.0 - entry_cost[s]))
     return BookResult(rows, daily, trades, names, turnover, invested)
 
 
 # --- walk-forward rows -------------------------------------------------------------------
-
-
-def _purged_split(entry, start, end, *, label_horizon, embargo_sessions):
-    """`hft.ml.folds.purged_split` (evaluation conventions v2, #103) when present, else the
-    same rule: training rows need `entry + h < start` and `entry + embargo < start`, and the
-    embargo must be at least the label horizon."""
-    try:
-        from hft.ml.folds import purged_split
-    except ImportError:  # the #103 helpers are not merged yet
-        purged_split = None
-    if purged_split is not None:
-        return purged_split(
-            entry, start, end, label_horizon=label_horizon, embargo_sessions=embargo_sessions
-        )
-    if embargo_sessions < label_horizon:
-        raise ValueError(
-            f"embargo of {embargo_sessions} sessions is shorter than the label horizon "
-            f"of {label_horizon} sessions"
-        )
-    entry = np.asarray(entry)
-    test = (entry >= start) & (entry <= end)
-    train = (entry + label_horizon < start) & (entry + embargo_sessions < start)
-    return np.flatnonzero(train), np.flatnonzero(test)
 
 
 def training_rows(
@@ -975,19 +966,27 @@ def training_rows(
     embargo: int = EMBARGO,
     first_year: int = FIRST_TRAIN_YEAR,
     every: int = TRAIN_EVERY,
+    exits: np.ndarray | None = None,
 ) -> np.ndarray:
     """Indices into a panel's `rows` (bar-row entry sessions) that train the model of test
     `year`: dated from `first_year`, on sessions with index % `every` == 0, purged and
-    embargoed against the year's first session (`_purged_split`)."""
+    embargoed against the year's first session (`hft.ml.folds.purged_split`). With
+    `exits` (the label's price row per panel row, `forward_returns_and_exits`), a row whose
+    label reads a bar on or after the year's first session is also purged (a gap can push
+    an exit past entry + hold)."""
     dates = np.asarray(dates).astype("U10")
     years = dates.astype("U4").astype(int)
     block = np.flatnonzero(years == year)
     if not block.size:
         raise ValueError(f"no session of {year}")
-    train, _ = _purged_split(
+    from hft.ml.folds import purged_split
+
+    train, _ = purged_split(
         rows, int(block[0]), int(block[-1]), label_horizon=hold, embargo_sessions=embargo
     )
     keep = (years[rows[train]] >= first_year) & (rows[train] % every == 0)
+    if exits is not None:
+        keep &= np.asarray(exits)[train] < int(block[0])
     return train[keep]
 
 
@@ -997,44 +996,12 @@ IC_T = 3.0  # the pre-registered gate: year-block t >= 3
 
 
 def ic_gate(predictions: np.ndarray, target: np.ndarray, dates: Sequence[str]) -> dict:
-    """Per-year rank IC, year-block t-statistic and the gate (t >= `IC_T`).
+    """`hft.ml.ic_gate.rank_ic_report` (evaluation conventions v2, #103) as a dict, plus
+    `gate_passed`: the pre-registered rule, year-block t >= `IC_T` (the helper's own
+    `passed` uses t > 3)."""
+    from hft.ml.ic_gate import rank_ic_report
 
-    Uses `hft.ml.ic_gate.rank_ic_report` (evaluation conventions v2, #103) when present;
-    otherwise the same computation: per-date Spearman correlation over rows with both
-    values finite (at least 3, neither side constant), yearly means, and `mean / (sd /
-    sqrt(years))` over the yearly means (sample sd).
-    """
-    try:
-        from hft.ml.ic_gate import rank_ic_report
-    except ImportError:
-        rank_ic_report = None
-    if rank_ic_report is not None:
-        report = rank_ic_report(predictions, target, dates).as_dict()
-        t = float(report["t_stat"])
-        report["gate_passed"] = bool(math.isfinite(t) and t >= IC_T)
-        return report
-    p, y = np.asarray(predictions, float), np.asarray(target, float)
-    d = np.asarray(dates).astype("U10")
-    ok = np.isfinite(p) & np.isfinite(y)
-    by_year: dict[str, list[float]] = {}
-    for day in np.unique(d[ok]):
-        sel = ok & (d == day)
-        if sel.sum() < 3:
-            continue
-        a, b = rankdata(p[sel]), rankdata(y[sel])
-        if a.std() == 0 or b.std() == 0:
-            continue
-        by_year.setdefault(day[:4], []).append(float(np.corrcoef(a, b)[0, 1]))
-    means = {k: float(np.mean(v)) for k, v in sorted(by_year.items())}
-    values = np.array(list(means.values()))
-    t = float("nan")
-    if values.size >= 2 and values.std(ddof=1) > 0:
-        t = float(values.mean() / (values.std(ddof=1) / math.sqrt(values.size)))
-    return {
-        "by_year": means,
-        "dates_per_year": {k: len(v) for k, v in sorted(by_year.items())},
-        "mean": float(values.mean()) if values.size else float("nan"),
-        "t_stat": t,
-        "years": int(values.size),
-        "gate_passed": bool(math.isfinite(t) and t >= IC_T),
-    }
+    report = rank_ic_report(predictions, target, dates).as_dict()
+    t = float(report["t_stat"])
+    report["gate_passed"] = bool(math.isfinite(t) and t >= IC_T)
+    return report
