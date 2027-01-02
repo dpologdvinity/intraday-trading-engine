@@ -181,3 +181,33 @@ Of 56,272 traded market tickers, 54,973 are eligible. The rest:
 - Financials here means indices (S&P 500, Nasdaq-100), Treasury yields and FX. Gold and
   oil sit in the separate Commodities category, which the spec does not name, so they are
   out. Financials dominate by count: daily and hourly index and FX range markets.
+
+### Step 0c: trades and requests
+
+| Item | Value |
+| --- | ---: |
+| Historical cutoff (`/historical/cutoff`, trades and settlements) | 2026-11-28T00:00:00Z |
+| UTC days requested | 1,096 (2021-07-01..2024-06-30) |
+| Trades cached, whole exchange | 3,880,306 |
+| Prints on eligible Economics markets | 271,798 |
+| Prints on eligible Financials markets | 2,441,382 |
+| Prints on eligible Climate and Weather markets | 591,487 |
+| Prints on the eligible sports market | 228 |
+| Requests (trades, markets, events, series, cutoff) | 5,122 |
+| Retries (429, 5xx, truncated bodies) | 42 |
+| Wall time of the download | 2 h 18 min |
+
+The estimate before the pull was about 5,000 requests, so no sampling was applied. The
+pull ran at 0.3 to 1 request per second because the forward order-book recorder shares the
+same public rate bucket (600 tokens, 100 per request). One run stopped on a truncated
+response; the client now retries those, and the day resumed from its saved cursor.
+Duplicate trade ids within a day are dropped on write.
+
+Prints per eligible market by category and close year:
+
+| Category | 2021 | 2022 | 2023 | 2024 | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Economics | 13,700 | 115,902 | 88,754 | 53,442 | 271,798 |
+| Financials | 56 | 434,662 | 1,350,216 | 656,448 | 2,441,382 |
+| Climate and Weather | 56,837 | 285,131 | 150,271 | 99,248 | 591,487 |
+| Sports | 0 | 228 | 0 | 0 | 228 |

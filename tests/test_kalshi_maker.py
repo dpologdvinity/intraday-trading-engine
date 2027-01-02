@@ -533,3 +533,13 @@ def test_script_run_summarize_and_idempotent_record(tmp_path):
     rows = [line for line in ledger.read_text().splitlines() if line.startswith("| 20")]
     assert len(rows) == 5  # controls never recorded; a second --record adds nothing
     assert all("| kalshi " in r and "c/contract" in r for r in rows)
+
+
+def test_single_name_series_by_tags():
+    meta = [
+        {"ticker": "KXTESLA", "tags": ["Tesla", "Company metrics"]},
+        {"ticker": "KXINX", "tags": ["S&P 500", "Indices"]},
+        {"ticker": "KXWEALTH", "tags": ["CEOs"]},
+        {"ticker": "KXNONE", "tags": None},
+    ]
+    assert km.single_name_series(meta) == frozenset({"KXTESLA", "KXWEALTH"})
