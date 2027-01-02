@@ -548,9 +548,38 @@ def _allocator_section(allocations):
     latest = allocations[-1]
     lines += ["", f"Reasons of the latest allocation ({latest['session']}):", ""]
     reasons = latest.get("reasons") or {}
-    lines += [f"- {name}: {reasons[name]}" for name in sorted(reasons)] or ["- none recorded"]
+    overrides = latest.get("overrides")
+    overrides = overrides if isinstance(overrides, dict) else {}
+    lines += [_reason_line(name, reasons[name], overrides.get(name)) for name in sorted(reasons)]
+    lines += [] if reasons else ["- none recorded"]
     lines += ["", "Weights are the applied ones, clipped to each sleeve's fraction.", ""]
     return lines
+
+
+def _reason_line(name, reason, override):
+    """One allocator reason as a bullet, with a pinned weight's details when the row has them.
+
+    `override` is the row's `overrides[name]` (`hft.portfolio.allocator.AllocatorLog`): the
+    configured weight and its written reason, whether it was applied, and the tier and weight
+    the sleeve's evidence alone gave. A row without it, like every evidence-only row, prints
+    the bare reason, and so does a malformed entry.
+    """
+    line = f"- {name}: {reason}"
+    if not isinstance(override, dict):
+        return line
+    try:
+        pinned = f"{float(override['weight_override']) * 100:.1f}%"
+        why = str(override["override_reason"])
+    except (KeyError, TypeError, ValueError):
+        return line
+    if override.get("applied") is False:
+        return f"{line} (weight override {pinned} not applied): {why}"
+    try:
+        alone = float(override["evidence_weight"]) * 100
+        alone = f"; evidence alone: {override['evidence_tier']} {alone:.1f}%"
+    except (KeyError, TypeError, ValueError):
+        alone = ""
+    return f"{line} (pinned at {pinned}{alone}): {why}"
 
 
 def _monthly_section(trades, marks):

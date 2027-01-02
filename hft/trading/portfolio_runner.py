@@ -22,8 +22,9 @@ Schedule of a session (New York times from the config):
   the fallback gets the allocator's remainder. A `series` sleeve takes part in the
   allocation but has no live trader, so its weight also stays in cash. A sleeve whose config
   sets `weight_override` gets that weight in place of its evidence tier's (unless it is
-  defunded), and the allocation's `allocator.jsonl` row records the weight and the written
-  reason under `overrides`, with reason `override`.
+  defunded), with reason `override`. The allocation's `allocator.jsonl` row records each
+  configured override under `overrides`: weight, written reason, whether it was applied and the
+  tier and weight the evidence alone gave.
 - `trade_window` (09:31-10:30): once per session the account guard is checked, today's
   open (the latest trade) is appended to the bars (`with_today_open`), each sleeve decides
   and the books are marked; then orders move each trading sleeve's books toward their

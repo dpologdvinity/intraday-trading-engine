@@ -61,7 +61,10 @@ Semantics:
   `allocator.jsonl` row beside it. It is an explicit paper-evidence allocation, not research
   funding (`configs/portfolio-v2.toml`). The weight is in (0, 1], at most the sleeve's own
   `fraction`, and all overrides together are at most the allocator's `cap`, so the fallback
-  keeps at least `1 - cap`. A defunded sleeve still gets 0 (`hft.portfolio.allocator`). The
+  keeps at least `1 - cap`. Together with the probation weight of every other non-fallback
+  sleeve they must also stay within 1, so the allocator never has to scale a pinned weight
+  down and the logged `weight_override` is always the applied weight. A defunded sleeve still
+  gets 0 (`hft.portfolio.allocator`). The
   fallback sleeve cannot carry one (it takes the remainder) and neither can a `series` sleeve
   (its weight would only sit in cash).
 - `symbols_file` (one ticker per line, `hft.ml.universe.read_symbol_file`) is the third way
@@ -289,9 +292,20 @@ class PortfolioConfig:
         others = sum(s.fraction for s in self.sleeves if s.kind != "fallback")
         if others > 1 + FRACTION_TOLERANCE:
             raise ValueError(f"sleeve fractions other than the fallback sum to {others:g} > 1")
-        check_overrides(
-            {s.name: s.override for s in self.sleeves if s.override is not None}, self.allocator
-        )
+        pinned = {s.name: s.override for s in self.sleeves if s.override is not None}
+        check_overrides(pinned, self.allocator)
+        if pinned:
+            # Probation and override weights are never scaled by funded overflow. Only when they
+            # alone exceed 1 does the allocator scale them, and then a row's weight_override
+            # would differ from the weight applied, so such a config is refused.
+            probation = self.allocator.probation
+            others = sum(1 for s in self.sleeves if s.kind != "fallback" and s.override is None)
+            fixed = sum(item.weight for item in pinned.values()) + others * probation
+            if fixed > 1 + FRACTION_TOLERANCE:
+                raise ValueError(
+                    f"weight overrides plus the probation weight of {others} other sleeves can "
+                    f"reach {fixed:g}, above 1: the allocator would scale a pinned weight down"
+                )
         for value in (self.refresh_time, *self.trade_window):
             if not isinstance(value, str) or not CLOCK_TIME.fullmatch(value):
                 raise ValueError(f"times are HH:MM (New York), got {value!r}")

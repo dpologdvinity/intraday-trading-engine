@@ -1607,6 +1607,23 @@ def test_overrides_exactly_at_the_cap_load(tmp_path):
         load_config(path, root=tmp_path)
 
 
+def test_overrides_that_could_push_fixed_weights_above_one_are_rejected(tmp_path):
+    """Probation and override weights are never scaled, so a config may not let them exceed 1."""
+    fits = _toml(WITH_OVERRIDE) + "\n[allocator]\nprobation = 0.4\n"  # 0.4 + one other x 0.4
+    too_many = fits.replace("accruals2 = 0.10", "accruals2 = 0.10\naccruals3 = 0.10") + (
+        '\n[[sleeves]]\nname = "accruals3"\nkind = "accruals"\nfraction = 0.2\n'
+    )  # 0.4 + two others x 0.4 = 1.2
+    path = tmp_path / "p.toml"
+    path.write_text(fits)
+    assert load_config(path, root=tmp_path).allocator.probation == 0.4
+    path.write_text(too_many)
+    with pytest.raises(ValueError, match="scale a pinned weight down"):
+        load_config(path, root=tmp_path)
+    # The same sleeves without a pin load: an evidence-only config is never refused here.
+    path.write_text(too_many.replace(PIN, ""))
+    assert len(load_config(path, root=tmp_path).sleeves) == 4
+
+
 def test_a_weight_override_changes_the_run_identity(tmp_path):
     from hft.trading.command import run_identity
 
@@ -1640,7 +1657,16 @@ def test_a_weight_override_sizes_the_sleeve_and_is_logged(tmp_path):
     run(broker, runner, DAY1.open_ns + 30 * MINUTE)
     (row,) = allocator_rows(tmp_path)
     assert row["weights"]["momentum"] == 0.4 and row["reasons"] == {"momentum": "override"}
-    assert row["overrides"] == {"momentum": {"weight_override": 0.4, "override_reason": REASON}}
+    # The row says what the evidence alone gave: probation, from the positive validation mean.
+    assert row["overrides"] == {
+        "momentum": {
+            "weight_override": 0.4,
+            "override_reason": REASON,
+            "applied": True,
+            "evidence_tier": "probation",
+            "evidence_weight": 0.05,
+        }
+    }
     assert row["evidence"]["applied_weights"] == pytest.approx({"momentum": 0.4, "fallback": 0.6})
     assert broker.extra["portfolio"]["weights"] == pytest.approx({"momentum": 0.4, "fallback": 0.6})
     # Sized from the pinned weight: 0.5 of 0.40 x 1000 (probation would be 0.5 of 0.05 x 1000).
@@ -1747,7 +1773,7 @@ def test_documented_by_hand_close_and_flat_check_call_only_the_described_endpoin
     blocks = re.findall(r"<<'PY'\n(.*?)\n[ \t]*PY\n", section, flags=re.DOTALL)
     assert len(blocks) == 3  # list, close, flat check
     calls = []
-    held = [{"symbol": "AMD", "qty": "0.1"}]
+    held = [{"symbol": "AMD", "qty": "0.1"}, {"symbol": "KO", "qty": "0.2"}]
 
     class Client:
         def __init__(self, mode):
@@ -1761,10 +1787,10 @@ def test_documented_by_hand_close_and_flat_check_call_only_the_described_endpoin
                 return []
             if (method, path) == ("GET", "/v2/account"):
                 return {"cash": "100256.00"}
-            if (method, path) == ("DELETE", "/v2/positions?cancel_orders=true"):
-                closed = [{"symbol": p["symbol"], "status": 200} for p in held]
-                held.clear()
-                return closed
+            if method == "DELETE" and path.startswith("/v2/positions/"):
+                symbol = path.rsplit("/", 1)[1]
+                held[:] = [p for p in held if p["symbol"] != symbol]
+                return {"symbol": symbol, "side": "sell", "type": "market"}  # the closing order
             raise AssertionError((method, path))
 
     monkeypatch.setattr(broker_module, "AlpacaClient", Client)
@@ -1775,11 +1801,110 @@ def test_documented_by_hand_close_and_flat_check_call_only_the_described_endpoin
         runpy.run_path(str(script))  # imports the patched `hft.broker.AlpacaClient`
         outputs.append(capsys.readouterr().out)
     assert calls == [
-        ("GET", "/v2/positions"),  # the list before anything is closed
-        ("DELETE", "/v2/positions?cancel_orders=true"),
-        ("GET", "/v2/positions"),
+        ("GET", "/v2/positions"),  # block 1: the list, before anything is closed
+        ("GET", "/v2/positions"),  # block 2 closes every listed position, one market order each
+        ("DELETE", "/v2/positions/AMD"),
+        ("DELETE", "/v2/positions/KO"),
+        ("GET", "/v2/positions"),  # block 3: the flat check
         ("GET", "/v2/orders?status=open&limit=500"),
         ("GET", "/v2/account"),
     ]
-    assert "[('AMD', '0.1')]" in outputs[0]
+    assert "[('AMD', '0.1'), ('KO', '0.2')]" in outputs[0]
     assert outputs[-1].strip() == "0 positions, 0 open orders, cash 100256.00"
+
+
+# The pinned accruals sleeve after a mid-month start (the portfolio-v2 switch) ------------------
+
+WIDE = ("AAPL", "ABBV", "ADBE", "AMD", "AMZN", "AVGO")  # ML-universe names: spreads are known
+WIDE_PRICE = {"AAPL": 75, "ABBV": 150, "ADBE": 400, "AMD": 400, "AMZN": 200, "AVGO": 150}
+V2_SHAPE = """
+total_budget = 1000
+k = 2.0
+symbols = ["AAPL", "ABBV", "ADBE", "AMD", "AMZN", "AVGO"]
+allocate_weekday = 0
+
+[multiday_drawdown]
+accruals = 0.10
+fallback = 0.10
+
+[[sleeves]]
+name = "fallback"
+kind = "fallback"
+fraction = 1.0
+names = 2
+trend_window = 1000   # longer than the history: the fallback stays in cash
+
+[[sleeves]]
+name = "accruals"
+kind = "accruals"
+fraction = 0.4
+top = 3
+weight_override = 0.4
+override_reason = "forward paper evidence; not research-funded"
+"""
+
+
+def wide_history(through):
+    """Business-day rows from 2024-10-01 through `through` for six flat-priced names."""
+    end = np.datetime64(through) + np.timedelta64(1, "D")
+    days = np.arange(np.datetime64("2024-10-01"), end)
+    days = days[np.is_busday(days)]
+    closes = np.tile([float(WIDE_PRICE[s]) for s in WIDE], (len(days), 1))
+    ones = np.ones_like(closes)
+    return Bars(
+        days.astype(str), closes.copy(), closes.copy(), closes.copy(), closes, ones, WIDE, None
+    )
+
+
+def wide_quotes(symbol, at):
+    return Decimal(WIDE_PRICE[symbol])
+
+
+def test_the_pinned_accruals_sleeve_buys_on_its_first_session_after_a_mid_month_start(
+    tmp_path, monkeypatch
+):
+    """A run started mid-month decides at its first session, from the month's first row.
+
+    Accruals emits targets on a month's first row only and `_decide` looks back `hold + 3`
+    rows, so the January decision is made on 2025-01-06 from the 2025-01-01 row instead of
+    waiting for February. The override pins the weight, so the sleeve trades without
+    research funding: its evidence alone would leave it at weight 0.
+    """
+    from hft.ml.fundamentals import FiscalYear
+    from hft.portfolio.fundamentals_refresh import RefreshReport
+    from hft.trading import portfolio_runner
+
+    def year(accrual):  # accruals = accrual / 100 (assets 100, cfo 0), filed before January
+        values = {"revenue": np.nan, "cogs": np.nan, "gross_profit": np.nan}
+        values |= {"assets": 100.0, "net_income": accrual, "cfo": 0.0}
+        return FiscalYear("2024-09-30", "2024-12-01", "0001", values, 90.0)
+
+    tables = {symbol: [year(float(i))] for i, symbol in enumerate(WIDE)}
+    monkeypatch.setattr(
+        portfolio_runner.FactorSource,
+        "from_cache",
+        staticmethod(lambda root, symbols, ciks: portfolio_runner.FactorSource(tables)),
+    )
+    monkeypatch.setattr(portfolio_runner, "filing_ciks", lambda root: {"AAPL": 320193})
+    monkeypatch.setattr(portfolio_runner, "EARNINGS_ROOT", tmp_path / "earnings")
+    (tmp_path / "portfolio.toml").write_text(V2_SHAPE)
+    clock = Clock(PRE_OPEN)
+    exchange = Exchange(clock, wide_quotes)
+    broker, runner, _ = make(
+        tmp_path,
+        clock,
+        exchange,
+        bars=wide_history,
+        prices=wide_quotes,
+        fundamentals=lambda root, symbols, ciks, *, since, stop: RefreshReport(
+            0, [], [], "2025-01-06"
+        ),
+    )
+    run(broker, runner, DAY1.open_ns + 30 * MINUTE)
+    decision = runner.state["decisions"]["accruals"]
+    # Monday 2025-01-06 is not the month's first session: the decision is from the 01-01 row.
+    assert decision["session"] == "2025-01-06" and decision["date"] == "2025-01-01"
+    assert decision["targets"] == pytest.approx({"AAPL": 1 / 3, "ABBV": 1 / 3, "ADBE": 1 / 3})
+    buys = sorted(symbol for symbol, side, _, _ in exchange.posts if side == "buy")
+    assert buys == ["AAPL", "ABBV", "ADBE"]
+    assert broker.extra["portfolio"]["weights"]["accruals"] == 0.4

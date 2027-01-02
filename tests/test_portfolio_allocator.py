@@ -12,6 +12,7 @@ from hft.portfolio.allocator import (
     Allocation,
     AllocatorConfig,
     AllocatorLog,
+    OverrideOutcome,
     SleeveEvidence,
     WeightOverride,
     allocate,
@@ -243,7 +244,12 @@ def test_override_replaces_the_tier_weight_up_and_down():
     assert allocation.weights == pytest.approx({"weak": 0.10, "negative": 0.10, "strong": 0.10})
     assert set(allocation.reasons.values()) == {"override"}
     assert allocation.fallback == pytest.approx(0.70)
-    assert allocation.overrides == {name: pinned(0.10) for name in items}
+    # Every outcome says what the evidence alone gave (funded: its Kelly weight, before scaling).
+    assert allocation.overrides == {
+        "weak": OverrideOutcome(pinned(0.10), True, "probation", 0.05),
+        "negative": OverrideOutcome(pinned(0.10), True, "unfunded", 0.0),
+        "strong": OverrideOutcome(pinned(0.10), True, "funded", pytest.approx(0.40)),
+    }
     assert_sums_to_one(allocation)
 
 
@@ -252,7 +258,9 @@ def test_override_at_the_cap_leaves_the_fallback_remainder():
     assert allocation.weights == {"accruals": 0.40}
     assert allocation.reasons == {"accruals": "override"}
     assert allocation.fallback == pytest.approx(0.60)
-    assert allocation.overrides == {"accruals": pinned(0.40)}
+    assert allocation.overrides == {
+        "accruals": OverrideOutcome(pinned(0.40), True, "probation", 0.05)
+    }
     assert_sums_to_one(allocation)
 
 
@@ -269,12 +277,14 @@ def test_override_does_not_bypass_the_defund_check():
     allocation = allocate({"a": evidence(STRONG, losing)}, overrides={"a": pinned(0.40)})
     assert allocation.reasons == {"a": "defunded"}
     assert allocation.weights == {"a": 0.0}
-    assert allocation.overrides == {}  # not applied, so not recorded as applied
+    # The configured override is recorded, as not applied.
+    assert allocation.overrides == {"a": OverrideOutcome(pinned(0.40), False, "defunded", 0.0)}
     assert allocation.fallback == pytest.approx(1.0)
     # A recovered shadow record lifts the defund, and the override applies again.
     recovered = np.concatenate([np.full(40, -0.001), np.full(40, 0.002)])
     back = allocate({"a": evidence(WEAK, tracked=recovered)}, overrides={"a": pinned(0.40)})
     assert back.reasons == {"a": "override"} and back.weights == {"a": 0.40}
+    assert back.overrides["a"].applied and back.overrides["a"].evidence_tier == "probation"
 
 
 def test_override_is_never_scaled_down_by_funded_overflow():
@@ -369,18 +379,32 @@ def test_evidence_only_allocations_ignore_an_empty_overrides_argument():
     assert baseline.overrides == {}
 
 
-def test_log_row_carries_the_applied_overrides(tmp_path):
+def test_log_row_carries_each_configured_override(tmp_path):
     log = AllocatorLog(tmp_path / "allocator.jsonl")
     log.append(
         "2027-01-05",
         allocate({"a": evidence(WEAK)}, overrides={"a": pinned(0.40)}),
         {"sleeves": {"a": {"validation_days": 100}}},
     )
-    log.append("2027-01-12", allocate({"a": evidence(WEAK)}), {})
-    first, second = [
+    losing = evidence(STRONG, series(-0.01, 0.005, 40, 6))
+    log.append("2027-01-12", allocate({"a": losing}, overrides={"a": pinned(0.40)}), {})
+    log.append("2027-01-19", allocate({"a": evidence(WEAK)}), {})
+    first, defunded, plain = [
         json.loads(line) for line in (tmp_path / "allocator.jsonl").read_text().splitlines()
     ]
-    assert first["overrides"] == {"a": {"weight_override": 0.4, "override_reason": FORWARD}}
+    assert first["overrides"] == {
+        "a": {
+            "weight_override": 0.4,
+            "override_reason": FORWARD,
+            "applied": True,
+            "evidence_tier": "probation",
+            "evidence_weight": 0.05,
+        }
+    }
     assert first["weights"] == {"a": 0.4} and first["reasons"] == {"a": "override"}
+    # A defunded sleeve's override is recorded as not applied; its weight stays 0.
+    assert defunded["overrides"]["a"]["applied"] is False
+    assert defunded["overrides"]["a"]["evidence_tier"] == "defunded"
+    assert defunded["weights"] == {"a": 0.0} and defunded["reasons"] == {"a": "defunded"}
     # An evidence-only row keeps exactly its original keys.
-    assert set(second) == {"session", "weights", "fallback", "reasons", "evidence"}
+    assert set(plain) == {"session", "weights", "fallback", "reasons", "evidence"}
