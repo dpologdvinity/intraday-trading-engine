@@ -69,3 +69,45 @@ accruals rule remains the baseline; the tier-B accruals result decides whether a
 sleeve is pre-registered. Fail: L5 pretraining proceeds only if any model's rank IC gate passed;
 otherwise the model lever is closed for daily data and the program moves to the Kalshi and
 closed-end fund studies.
+
+## Amendment 1 (2027-01-02): causal universe and series unit
+
+*Timing, stated plainly.* The controller made this ruling with the owner's delegation and
+intended it to apply before any return was computed. It reached the implementer after a first
+full run (2027-01-02 08:10 ET), which scored the pre-registered look-ahead universe as the
+trial set and this causal universe as a control. The plan defined both before any return
+(commit 16c552c, 08:03 ET), so no variant is new. This amendment reclassifies a pre-declared
+control as the trial, and the first run's results were seen before the reclassification.
+The ledger entry carries that disclosure.
+
+1. **Causal universe.** The rule "within 63 sessions of their delisting date are excluded"
+   reads the future delisting date at decision time, so it is look-ahead and is removed from
+   the trial universe. No delisting-date exclusion applies at decision time. A delisting
+   inside a hold is charged the last available price minus 30%, with -55% and -100% as the
+   sensitivity controls. The look-ahead universe is kept only as a disclosed control.
+2. **Series unit.** "Entry-day cohort series" is replaced by the banded book as specified:
+   monthly rebalance, equal weight, buy the top 10%, hold while in the top 30%. After 3
+   monthly periods (hold 63) or 1 period (hold 21), a name stays only if it re-qualifies in
+   the top 10%. The book is simulated as a daily-marked NAV, open to open, with costs
+   charged on rebalance turnover. The excess is measured against the tier equal-weight
+   holding, marked daily and cost-free. Statistics use `hft.ml.wave2.write_variant(hold=1)`
+   on the daily returns (the tranche and combination sleeve convention). Per-trade
+   statistics come from the book's round trips.
+
+## Amendment 2 (2027-01-02): tier-B liquidity floor
+
+Written before any tier-B return was computed; its counts come from the coverage step, which
+computes no returns. Tier B as pre-registered is empty before 2020. The names passing the $3
+price floor and the $5 million 63-session median dollar-volume floor number 1,377
+(2012-06-01), 1,772 (2016-06-01), 1,983 (2020-06-01) and 2,240 (2022-06-01), so tier A takes
+every one of them until 2020. Tier B averages 0 names per session in 2010-2019, 2 in 2020,
+281 in 2021 and 170 in 2022.
+
+Tier A stays exactly as pre-registered, apart from Amendment 1. Tier B becomes the names
+after tier A, up to 3,000, that pass the $3 floor and a $1 million 63-session median
+dollar-volume floor, at the same 20 bp cost model. Nothing else changes. The tier-B trials
+run only under this definition: the pre-registered tier B has no data and is not a result.
+The trial count stays 12.
+
+*Disclosure.* The first run (08:10 ET) also scored tier-B variants under this floor, and
+their results were seen before this amendment was committed.

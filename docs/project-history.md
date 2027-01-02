@@ -823,3 +823,28 @@ on 2026-12-30.
   equals the old one, and the default splits of families G and L1 are unchanged (tested).
 - Decision: families pre-registered from 2027-01-03 onward use conventions v2 (described in
   docs/research/loop-playbook.md). Recorded families keep their conventions.
+
+## 2027-01-02: rankers on the all-US panel (family L2)
+
+- Idea: L2 of the 2027 ML program. Test whether ridge or LightGBM rankers, or the accruals
+  rule, beat holding inside two liquidity tiers of the survivorship-reduced all-US panel.
+- Method: pre-registered (docs/specs/2027-01-02-l2-all-us-ranker-preregistration.md) with
+  two controller amendments.
+  - Amendment 1: the trial universe is causal (the pre-registered delisting-window exclusion
+    read the future delisting date), and the series is a daily-marked monthly banded book.
+  - Amendment 2: the tier-B floor is $1M, because tier B as pre-registered is empty before
+    2020. The rulings arrived after a first run that had treated the look-ahead universes as
+    trials; this is disclosed.
+  - 22 rank-normalised fundamental and price features. Short interest was dropped (FINRA
+    history starts on 2017-12-29).
+  - Walk-forward 2015-2022 with a 63-session purge and embargo, and a rank-IC gate at t >= 3.
+- Result: all 12 trials fail. The best ledger DSR is 0.04 at 446 trials, and the 8-model PBO
+  is 0.78. The IC gate passes for LightGBM tier A h21 (t 3.43) and for three tier-B models
+  (t up to 4.59). Their books fail: the best is LightGBM tier B h21 at +1.53 bp/day excess
+  (interval -0.82 .. +3.97). Most of the IC spread sits in the bottom deciles. The
+  gate-passing models' top decile earns +7 to +69 bp per hold before costs of 12-42 bp per
+  round trip. The tier-B shuffled nulls earn as much as the tier-B models at hold 63.
+  Accruals IC is negative in both tiers.
+- Decision: the ranker lever fails on this panel as a long-only book. The L5 condition (an IC
+  gate passed) is met, but the IC shape does not suit a long-only book, so the controller
+  decides. No small-cap accruals sleeve follows. Results: docs/l2-all-us-ranker-results.md.

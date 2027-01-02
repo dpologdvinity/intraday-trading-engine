@@ -261,8 +261,9 @@ def _variants(out: Path, method: str | None = None, *, controls: bool = False) -
 
 
 # Methods scored on daily (or per-active-day) series: their ledger rows use per-day units.
-# `timing` is family K (hft.ml.index_timing: daily SPY timing rules with cash at zero).
-SLEEVE_METHODS = frozenset({"volmom", "xsec", "combo", "tranche", "timing"})
+# `timing` is family K (hft.ml.index_timing: daily SPY timing rules with cash at zero);
+# `l2_all_us` is family L2 (hft.ml.l2_all_us: monthly banded books marked daily).
+SLEEVE_METHODS = frozenset({"volmom", "xsec", "combo", "tranche", "timing", "l2_all_us"})
 
 
 def _num(value: float, fmt: str, unit: str) -> str:
@@ -314,7 +315,7 @@ def ledger_row(method: str, summary: dict, config: dict, trials: int, day: date)
         excess,
         f"{summary['mean_sharpe']:.2f}",
         _dsr_cell(summary, trials),
-        "pass (wave-2 rule)" if summary["passed"] else "fail (wave-2 rule)",
+        _verdict_cell(summary),
     ]
     return "| " + " | ".join(str(c).replace("|", "\\|") for c in cells) + " |"
 
@@ -359,6 +360,14 @@ def _pooled_active(folder: Path) -> np.ndarray:
     daily = np.load(folder / "oos-daily.npy")
     path = folder / "oos-active.npy"
     return daily[np.load(path)] if path.exists() else daily[np.isfinite(daily)]
+
+
+def _verdict_cell(summary: dict) -> str:
+    """The ledger verdict cell. A variant whose family forced its verdict to "IC gate fail"
+    (family L2: the rank-IC gate failed, so the book's statistics do not count) says so."""
+    if summary.get("verdict") == "IC gate fail":
+        return "fail (IC gate)"
+    return "pass (wave-2 rule)" if summary["passed"] else "fail (wave-2 rule)"
 
 
 def _recorded_hold(folder: Path) -> int:
