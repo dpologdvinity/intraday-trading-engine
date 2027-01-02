@@ -8,11 +8,12 @@ section A. Research only: public GET requests, no key, no account, no orders. Co
 `data/kalshi/` and `artifacts/kalshi-maker/`; neither is committed.
 
 Verdict: all five trials FAIL the pre-registered rule, under every fill model. Resting bids
-one cent below the last print, held to settlement, lost 3.4 to 4.7 cents per contract under
-the base fill model (4.5% to 6.3% of the money paid), with every 98.75% interval below
-zero. The lever is closed, as the spec's fail branch states. The validation and test
-windows were never downloaded. The forward order-book recorder (issue #109) is a separate
-study and is unaffected.
+one cent below the last print, held to settlement, lost 3.7 to 6.1 cents per contract under
+the base fill model (5.0% to 8.2% of the money paid). Every 98.75% interval is below zero.
+The pooled primary trial lost 4.51 cents, with an interval from -5.84 to -3.17. The lever is
+closed, as the spec's fail branch states. The validation and test windows were never
+downloaded. The forward order-book recorder (issue #109) is a separate study and is
+unaffected.
 
 ## Step 0a: fees (read before any return was computed)
 
@@ -106,8 +107,17 @@ admits two readings, the one taken is stated.
   whose last traded price (p for yes, 1 - p for no) is in the band. When both are (p =
   0.50), yes is taken. The bid is one cent below that price, for 10 contracts. For
   `kalshi-maker-mid70` the same test uses the band [0.70, 0.90] on the last traded price.
-- One bid per market. A bid rests from the print after its decision print up to and
-  including the market's next decision print, which can still fill it. It is then
+- Simultaneous prints. 37.5% of the primary-universe prints (1,239,175 of 3,304,667) share
+  their market and microsecond timestamp with another print: one taker order sweeping
+  several levels. The public data gives no sequence within such a sweep, and the served
+  order is not trade order (checked on 4,090 single-side sweeps). So a sweep is treated as
+  one instant.
+  - The decision reads the sweep's final price: the highest yes price for yes-buying takers
+    and the lowest for no-buying takers. A sweep with both taker sides reads its largest
+    print.
+  - This was corrected after review; see Disclosures.
+- One bid per market. A bid can fill only on prints strictly after its decision instant,
+  up to and including every print at the market's next decision instant. It is then
   cancelled at no cost, whether or not a new bid replaces it. The last bid rests to the
   market's last print.
 - Budget. "$500 per market day" is read as placed notional (bid price x 10) of at most $500
@@ -219,88 +229,107 @@ Prints per eligible market by category and close year:
 
 ## Step 1: results
 
-Run: `scripts/kalshi_maker.py run` on the cache above, seed 20270102, 70 s, peak RSS 1.0
-GB. Trials counted for the DSR: 451 (`ledger_trials()` 446 + 5).
+Run: `scripts/kalshi_maker.py run` on the cache above, with seed 20270102. It took 70 s at a
+peak RSS of 1.0 GB. The DSR counts 451 trials (446 in the ledger plus these 5).
 
-Mean net return per contract (cents) by trial and fill model, with the 98.75% event-cluster
-interval. "Per $" is net over money paid. "Stress" charges the taker formula to every
-execution. The last three columns are the calendar blocks of the pass rule:
+The table gives the mean net return per contract in cents, by trial and fill model. The
+interval is the 98.75% event-cluster bootstrap. "Per $" is net over money paid. "Stress"
+charges the taker formula on every execution. The last three columns are the pass rule's
+calendar blocks.
 
 | Trial | Fill model | Lots | Contracts | Events (Kish) | Mean c | 98.75% CI c | Per $ | Stress c | 2021-22 | 2023 | 2024 H1 |
 | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| econ | optimistic | 14,851 | 148,510 | 835 (177) | -3.32 | -5.96 .. -0.75 | -4.47% | -4.38 | -7.43 | +0.19 | -1.21 |
-| econ | base | 14,851 | 144,528 | 835 (176) | -3.40 | -6.06 .. -0.80 | -4.58% | -4.46 | -7.48 | +0.06 | -1.31 |
-| econ | pessimistic | 11,759 | 101,882 | 809 (178) | -5.20 | -7.97 .. -2.66 | -7.09% | -6.28 | -9.07 | -2.15 | -2.62 |
-| fin | optimistic | 18,703 | 187,030 | 3,668 (468) | -3.33 | -4.17 .. -2.52 | -4.22% | -4.37 | -1.71 | -3.03 | -6.21 |
-| fin | base | 18,703 | 183,374 | 3,668 (508) | -3.55 | -4.38 .. -2.73 | -4.51% | -4.60 | -1.80 | -3.32 | -6.47 |
-| fin | pessimistic | 16,586 | 148,088 | 3,628 (1,050) | -5.68 | -6.56 .. -4.78 | -7.30% | -6.77 | -3.45 | -5.63 | -8.90 |
-| weather | optimistic | 14,435 | 144,350 | 3,428 (916) | -4.36 | -5.79 .. -2.89 | -5.85% | -5.58 | -4.58 | -4.25 | -4.24 |
-| weather | base | 14,435 | 141,788 | 3,428 (944) | -4.68 | -6.13 .. -3.16 | -6.29% | -5.91 | -4.99 | -4.52 | -4.54 |
-| weather | pessimistic | 13,255 | 118,329 | 3,378 (1,177) | -7.06 | -8.45 .. -5.61 | -9.58% | -8.31 | -8.41 | -6.40 | -6.32 |
-| all3 (primary) | optimistic | 33,204 | 332,040 | 5,276 (531) | -3.67 | -4.99 .. -2.34 | -4.83% | -4.75 | -5.36 | -1.79 | -4.03 |
-| all3 (primary) | base | 33,204 | 323,836 | 5,276 (547) | -3.87 | -5.21 .. -2.59 | -5.11% | -4.96 | -5.51 | -2.03 | -4.25 |
-| all3 (primary) | pessimistic | 27,831 | 243,396 | 5,149 (723) | -6.09 | -7.35 .. -4.83 | -8.13% | -7.22 | -7.64 | -4.39 | -6.27 |
-| mid70 | optimistic | 24,695 | 246,950 | 6,640 (995) | -3.52 | -4.76 .. -2.33 | -4.40% | -4.56 | -4.22 | -2.64 | -4.11 |
-| mid70 | base | 24,695 | 241,674 | 6,640 (1,038) | -3.69 | -4.94 .. -2.50 | -4.61% | -4.74 | -4.31 | -2.87 | -4.30 |
-| mid70 | pessimistic | 21,533 | 190,618 | 6,486 (1,477) | -5.77 | -6.93 .. -4.60 | -7.24% | -6.84 | -6.45 | -5.04 | -6.14 |
+| econ | optimistic | 14,061 | 140,610 | 833 (175) | -3.62 | -6.20 .. -1.11 | -4.88% | -4.68 | -7.42 | -0.28 | -1.77 |
+| econ | base | 14,061 | 137,354 | 833 (175) | -3.72 | -6.38 .. -1.05 | -5.01% | -4.78 | -7.48 | -0.43 | -1.83 |
+| econ | pessimistic | 11,316 | 99,386 | 806 (174) | -5.66 | -8.36 .. -3.18 | -7.70% | -6.74 | -9.00 | -2.84 | -3.57 |
+| fin | optimistic | 18,261 | 182,610 | 3,644 (472) | -3.74 | -4.61 .. -2.94 | -4.75% | -4.79 | -2.15 | -3.42 | -6.62 |
+| fin | base | 18,261 | 179,396 | 3,644 (504) | -3.96 | -4.78 .. -3.12 | -5.03% | -5.01 | -2.26 | -3.69 | -6.85 |
+| fin | pessimistic | 16,323 | 146,362 | 3,608 (1,034) | -5.96 | -6.84 .. -5.04 | -7.67% | -7.06 | -3.90 | -5.80 | -9.17 |
+| weather | optimistic | 13,413 | 134,130 | 3,381 (912) | -5.78 | -7.31 .. -4.21 | -7.81% | -7.02 | -6.09 | -5.85 | -5.33 |
+| weather | base | 13,413 | 132,186 | 3,381 (935) | -6.06 | -7.54 .. -4.47 | -8.21% | -7.30 | -6.44 | -6.14 | -5.53 |
+| weather | pessimistic | 12,424 | 110,598 | 3,341 (1,130) | -8.54 | -10.03 .. -7.03 | -11.65% | -9.80 | -9.66 | -8.23 | -7.57 |
+| all3 (primary) | optimistic | 31,486 | 314,860 | 5,159 (523) | -4.31 | -5.64 .. -3.02 | -5.70% | -5.40 | -5.92 | -2.39 | -4.88 |
+| all3 (primary) | base | 31,486 | 308,199 | 5,159 (535) | -4.51 | -5.84 .. -3.17 | -5.96% | -5.60 | -6.07 | -2.64 | -5.06 |
+| all3 (primary) | pessimistic | 26,734 | 235,818 | 5,064 (699) | -6.77 | -8.06 .. -5.51 | -9.05% | -7.90 | -8.17 | -5.01 | -7.24 |
+| mid70 | optimistic | 23,275 | 232,750 | 6,482 (985) | -4.28 | -5.56 .. -3.06 | -5.34% | -5.32 | -5.09 | -3.33 | -4.82 |
+| mid70 | base | 23,275 | 228,476 | 6,482 (1,020) | -4.45 | -5.73 .. -3.28 | -5.56% | -5.49 | -5.17 | -3.58 | -4.98 |
+| mid70 | pessimistic | 20,486 | 182,511 | 6,353 (1,427) | -6.47 | -7.66 .. -5.27 | -8.11% | -7.53 | -7.10 | -5.66 | -6.98 |
 
-Pass rule and gates (base fill model; DSR on monthly returns at 451 trials):
+The pass rule and gates use the base fill model and monthly returns, with the DSR at 451
+trials:
 
 | Trial | Base CI low > 0 | Pessimistic mean > 0 | Blocks positive | Monthly Sharpe | Active months | DSR full | DSR normal | Verdict |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| kalshi-maker-econ | no | no | 1 of 3 | -1.40 | 36 | 0.00 | 0.00 | fail |
-| kalshi-maker-fin | no | no | 0 of 3 | -2.33 | 30 | 0.00 | 0.00 | fail |
-| kalshi-maker-weather | no | no | 0 of 3 | -2.07 | 36 | 0.00 | 0.00 | fail |
-| kalshi-maker-all3 | no | no | 0 of 3 | -3.06 | 36 | 0.00 | 0.00 | fail |
-| kalshi-maker-mid70 | no | no | 0 of 3 | -2.57 | 36 | 0.00 | 0.00 | fail |
+| kalshi-maker-econ | no | no | 0 of 3 | -1.53 | 36 | 0.00 | 0.00 | fail |
+| kalshi-maker-fin | no | no | 0 of 3 | -4.66 | 29 | 0.00 | 0.00 | fail |
+| kalshi-maker-weather | no | no | 0 of 3 | -2.51 | 36 | 0.00 | 0.00 | fail |
+| kalshi-maker-all3 | no | no | 0 of 3 | -3.25 | 36 | 0.00 | 0.00 | fail |
+| kalshi-maker-mid70 | no | no | 0 of 3 | -3.13 | 36 | 0.00 | 0.00 | fail |
 
-CSCV PBO across the five trials: 0.42 (12 blocks of three months). It is below 0.5 only
-because the trials are near-copies of one another; no trial is a candidate.
+CSCV PBO across the five trials is 0.15, with 12 blocks of three months. It carries no
+information here, because every trial is negative in every block. No trial is a candidate.
 
-Where the loss comes from. Gross of fees the pooled trial lost 3.79 cents per contract
-(base model); maker fees added only 0.08 cents, because most of these series carry no
-maker fee and weather carries none. The fills are adverse: a bid one cent below the last
-print is reached only when the price falls, and held to settlement the fall tends to
-continue. The weather trial, with no fees at all, loses the most.
+**Where the loss comes from.** Before fees, the pooled trial lost 4.43 cents per contract
+under the base model. Maker fees added only 0.08 cents, because most of these series carry
+no maker fee. Weather carries none, and it loses the most.
 
-Effective sample. The power note asked for about 2,400 independent contracts. The pooled
-base run has 5,276 events with a fill; weighting by contracts per event, the Kish effective
-count is 547, because a few events (daily index and FX ranges, many strikes at once) carry
-most contracts. The intervals already use the event clusters, and they exclude zero by a
-wide margin, so the verdict does not depend on the power.
+The fills are adverse. A bid one cent below the last print fills only when the price
+falls, and held to settlement the fall tends to continue.
+
+**Effective sample.** The power note's 2,400 counts independent contracts; the counts here
+are events, a different unit.
+
+- The pooled base run has 5,159 events with a fill.
+- Weighted by contracts per event, the Kish effective count is 535. A few events carry most
+  of the contracts: daily index and FX ranges with many strikes at once.
+- The intervals already resample whole events, and they exclude zero by a wide margin. The
+  verdict does not rest on the power note.
+
+**Budget.** The $500 daily cap binds in the pooled trials: it admits 53,437 of 76,696
+candidate bids. The $5,000 resting cap never binds. Even with fills ignored, peak resting
+notional was $2,160 pooled, $1,657 economics, $814 financials and $663 weather. Admission
+with the total cap removed gives identical sets. So the listing-order admission within a
+day, which checks the total cap only against bids already admitted, changes nothing.
 
 ## Controls
 
 | Trial | Fill model | Takers opposite our fills, c (CI) | Random bids, literal, c (CI; lots) | Random bids, price-matched, c (CI; lots) | 2021-22 half | 2023-24 half |
 | --- | --- | --- | --- | --- | ---: | ---: |
-| econ | base | +2.04 (-0.53 .. +4.76) | -42.93 (-45.03 .. -40.56; 6,386) | -4.46 (-7.22 .. -1.55; 6,178) | -7.48 | -0.49 |
-| fin | base | +2.47 (+1.65 .. +3.27) | -50.44 (-53.18 .. -48.15; 8,622) | -2.50 (-4.23 .. -0.60; 2,912) | -1.80 | -4.24 |
-| weather | base | +3.45 (+1.98 .. +4.87) | -41.19 (-43.36 .. -39.16; 7,885) | -5.90 (-9.14 .. -2.63; 2,247) | -4.99 | -4.53 |
-| all3 | base | +2.63 (+1.36 .. +3.92) | -45.05 (-46.62 .. -43.52; 13,729) | -5.41 (-7.79 .. -2.98; 6,762) | -5.51 | -2.91 |
-| all3 | optimistic | +2.43 (+1.15 .. +3.74) | -44.93 (-46.49 .. -43.36; 13,945) | -5.11 (-7.51 .. -2.69; 6,817) | -5.36 | -2.67 |
-| all3 | pessimistic | +4.81 (+3.53 .. +6.12) | -45.69 (-47.62 .. -43.90; 13,751) | -7.38 (-10.13 .. -4.69; 5,750) | -7.64 | -5.14 |
-| mid70 | base | +2.55 (+1.37 .. +3.79) | -47.65 (-49.56 .. -46.06; 9,205) | -4.92 (-8.05 .. -2.14; 4,380) | -4.31 | -3.39 |
+| econ | base | +2.35 (-0.20 .. +5.06) | -42.27 (-44.62 .. -39.73; 6,364) | -4.06 (-7.53 .. -0.47; 6,351) | -7.48 | -1.00 |
+| fin | base | +2.87 (+2.04 .. +3.67) | -50.75 (-53.83 .. -48.04; 8,646) | -2.13 (-3.96 .. -0.04; 2,996) | -2.26 | -4.63 |
+| weather | base | +4.82 (+3.26 .. +6.30) | -42.60 (-44.84 .. -40.48; 7,842) | -7.40 (-10.44 .. -4.28; 2,321) | -6.44 | -5.87 |
+| all3 | base | +3.27 (+1.94 .. +4.58) | -45.00 (-46.70 .. -43.48; 14,000) | -4.60 (-6.91 .. -2.29; 6,927) | -6.07 | -3.60 |
+| all3 | optimistic | +3.07 (+1.75 .. +4.41) | -44.84 (-46.55 .. -43.23; 13,794) | -5.38 (-8.02 .. -2.96; 6,917) | -5.92 | -3.37 |
+| all3 | pessimistic | +5.49 (+4.22 .. +6.76) | -45.84 (-47.65 .. -44.11; 13,713) | -6.62 (-8.93 .. -4.36; 5,914) | -8.17 | -5.90 |
+| mid70 | base | +3.30 (+2.12 .. +4.55) | -47.53 (-49.50 .. -45.82; 9,235) | -3.34 (-5.91 .. -0.81; 4,465) | -5.17 | -4.08 |
 
 Every fill model of every trial is in `artifacts/kalshi-maker/summary.json` and the
 `summarize` output.
 
-- Takers. The takers on the other side of these fills gained 2 to 5 cents per contract
-  after the taker fee. In this replay the passive side is the losing side.
-- Random bids, literal (pre-registered reading): the original bid price on a random open
-  market and a random side. This mostly bids far above a market that trades lower and pays
-  for it (about -45 cents). It shows only that the price level matters, so a second version
-  was added after the first run and is disclosed as post hoc.
-- Random bids, price-matched (post hoc): a random open market whose side last traded within
-  2 cents of the original reference price, bid one cent below that print, same start and
-  lifetime. It loses about as much as the policy (-5.41 against -3.87 cents pooled). The
-  policy's choice of markets adds little; the loss belongs to resting one cent below the
-  last print and holding. Draws with no qualifying market within 256 tries were skipped
-  (30,896 of 53,370 admitted pooled bids), so this control covers fewer lots.
-- Taker-fee stress: charging round-up(0.07 x C x P x (1 - P)) on every execution adds about
-  1.1 cents per contract (pooled base -4.96 against -3.87).
-- Halves: both halves lose in every trial (pooled base -5.51 in 2021-22, -2.91 in 2023-24).
-- Sports: one market in the window (16 lots, +7.25 cents). It carries no information and
-  has no interval.
+- **Takers.** Across all trials and models, the takers on the other side of these fills
+  gained +2.25 to +7.27 cents per contract after the taker fee. The economics interval
+  includes zero under the optimistic and base models. In this replay the passive side is the
+  losing side.
+- **Random bids, literal.** This is the pre-registered reading: the original bid price on a
+  random open market and a random side. It mostly bids far above a market that trades
+  lower, and pays for it (about -45 cents). It shows only that the price level matters, so
+  a second version was added after the first run. That version is disclosed as post hoc.
+- **Random bids, price-matched (post hoc).** This draws a random open market whose side last
+  traded within 2 cents of the original reference price. It bids one cent below that print,
+  with the same start and lifetime.
+  - It loses about as much as the policy: -4.60 against -4.51 cents pooled under the base
+    model.
+  - The two numbers come from different samples. Draws with no qualifying market within 256
+    tries were skipped (30,828 of 53,437 admitted pooled bids), so the control has 6,927
+    lots against the policy's 31,486.
+  - Read loosely, picking markets by the policy adds nothing. The loss comes from resting one
+    cent below the last print and holding.
+- **Taker-fee stress.** Charging round-up(0.07 x C x P x (1 - P)) on every execution adds
+  about 1.1 cents per contract (pooled base -5.60 against -4.51).
+- **Halves.** Both halves lose in every trial. Pooled base is -6.07 in 2021-22 and -3.60 in
+  2023-24.
+- **Sports.** One market falls in the window (16 lots, +7.25 cents). It carries no
+  information and has no interval.
 
 ## What cannot be simulated
 
@@ -317,12 +346,23 @@ Every fill model of every trial is in `artifacts/kalshi-maker/summary.json` and 
 
 ## Disclosures
 
-- Post hoc: the price-matched random control was added after the first run showed the
-  literal control to be uninformative. The five trials' numbers are identical across both
-  runs; only the control tables changed.
-- The policy readings (decision times, budget per calendar day, side tie-break, bid
-  lifetime, fractional fills, fee per execution) are fixed in the Step 1 section above and
-  in `hft/ml/kalshi_maker.py`; they were written before any return.
+- **Correction after review.** The first two runs sorted prints that share a timestamp by
+  yes price. That let the rest of a decision print's own sweep fill the new bid: 17% of
+  pooled base contracts filled at the decision instant, all on no-side bids. The reviewer
+  caught it, and it was fixed with a regression test. The fix treats a sweep as one instant
+  and reads its final price (see "Simultaneous prints").
+  - The numbers above are from the corrected run, and every trial got worse. Pooled base
+    went from -3.87 cents (interval -5.21 to -2.59) to -4.51 cents.
+  - The verdict did not change.
+- **Post hoc control.** The price-matched random control was added after the first run
+  showed the literal control to be uninformative. Adding it changed no trial number.
+- **Fee rounding.** The PDF rounds "fee + position cost" up to a centicent. The code rounds
+  the fee alone for each execution, and with fractional fills the two can differ by under
+  one centicent per execution. The effect is negligible next to the losses.
+- The policy readings are fixed in the Step 1 section above and in `hft/ml/kalshi_maker.py`:
+  decision times, the daily budget, the side tie-break, bid lifetime, fractional fills and
+  the fee per execution. They were written before any return, except the handling of
+  simultaneous prints, which the correction above changed.
 - Cluster bootstrap: written in `hft/ml/kalshi_maker.py` because `hft/ml/wave2.py` and
   `hft/ml/rule_tests.py` bootstrap daily cohorts or plain clusters; the DSR uses
   `hft.ml.evaluate.deflated_sharpe_full` with 12 periods a year (the normal form sets skew
