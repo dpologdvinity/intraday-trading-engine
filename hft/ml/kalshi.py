@@ -24,6 +24,7 @@ floats rounded to four decimals in the parsed records.
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -44,8 +45,10 @@ ELIGIBLE_CATEGORIES = frozenset({"Economics", "Financials", "Climate and Weather
 # under other categories today but could move.
 EXCLUDED_TEXT = ("mention",)
 # Market statuses that carry a final outcome.
-SETTLED_STATUSES = frozenset({"determined", "finalized", "settled"})
+SETTLED_STATUSES = frozenset({"determined", "finalized", "settled", "amended"})
 BOOK_DEPTH = 5
+# Stop a cycle's requests after this many consecutive requests that exhausted their retries.
+MAX_CONSECUTIVE_GIVE_UPS = 3
 
 
 class KalshiError(RuntimeError):
@@ -74,6 +77,9 @@ class KalshiClient:
     requests: int = 0
     retries: int = 0
     errors: list[str] = field(default_factory=list)
+    # `clock()` value after which every request is refused (a cycle's wall-time budget).
+    deadline: float | None = None
+    consecutive_give_ups: int = 0
     _last: float | None = field(default=None, repr=False)
 
     def _throttle(self) -> None:
@@ -84,12 +90,23 @@ class KalshiClient:
                 self.sleep(wait)
         self._last = self.clock()
 
+    @property
+    def aborted(self) -> str:
+        """Why further requests are refused ("" while the client is usable)."""
+        if self.deadline is not None and self.clock() > self.deadline:
+            return "cycle deadline"
+        if self.consecutive_give_ups >= MAX_CONSECUTIVE_GIVE_UPS:
+            return f"{self.consecutive_give_ups} consecutive failed requests"
+        return ""
+
     def get_json(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Decoded JSON object of `GET base_url + path` with retries; raises `KalshiError`."""
         query = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
         url = self.base_url + path + ("?" + urllib.parse.urlencode(query) if query else "")
         headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         last_error = ""
+        if reason := self.aborted:
+            raise KalshiError(f"aborted: {reason}")
         for attempt in range(self.max_retries + 1):
             self._throttle()
             self.requests += 1
@@ -99,6 +116,7 @@ class KalshiClient:
                 payload = json.loads(body)
                 if not isinstance(payload, dict):
                     raise KalshiError(f"{path}: expected a JSON object")
+                self.consecutive_give_ups = 0
                 return payload
             except urllib.error.HTTPError as err:
                 last_error = f"HTTP {err.code} {path}"
@@ -106,7 +124,12 @@ class KalshiClient:
                     self.errors.append(last_error)
                     raise KalshiError(last_error) from err
                 retry_after = _retry_after(err)
-            except (urllib.error.URLError, TimeoutError, OSError) as err:
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,
+                TimeoutError,
+                OSError,
+            ) as err:
                 last_error = f"{type(err).__name__} {path}"
             except ValueError as err:
                 self.errors.append(f"bad JSON {path}")
@@ -114,6 +137,7 @@ class KalshiClient:
             if attempt < self.max_retries:
                 self.retries += 1
                 self.sleep(min(max(self.backoff_base**attempt, retry_after), self.backoff_cap))
+        self.consecutive_give_ups += 1
         self.errors.append(f"gave up: {last_error}")
         raise KalshiError(f"gave up after {self.max_retries + 1} attempts: {last_error}")
 
@@ -132,8 +156,12 @@ def paginate(
     key: str,
     params: dict[str, Any] | None = None,
     max_pages: int = 100,
+    info: dict[str, Any] | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Yield the items under `key` page by page, following the response `cursor`."""
+    """Yield the items under `key` page by page, following the response `cursor`.
+
+    If `max_pages` ends the walk while a cursor is still pending, `info["truncated"]` is set.
+    """
     cursor = ""
     for _ in range(max_pages):
         page = client.get_json(path, {**(params or {}), "cursor": cursor})
@@ -141,6 +169,8 @@ def paginate(
         cursor = page.get("cursor") or ""
         if not cursor:
             return
+    if info is not None:
+        info["truncated"] = True
 
 
 def is_eligible_event(event: dict[str, Any]) -> bool:
@@ -176,7 +206,9 @@ def market_record(market: dict[str, Any], event: dict[str, Any]) -> dict[str, An
     }
 
 
-def list_eligible_events(client: KalshiClient, max_pages: int = 400) -> dict[str, dict[str, Any]]:
+def list_eligible_events(
+    client: KalshiClient, max_pages: int = 400, info: dict[str, Any] | None = None
+) -> dict[str, dict[str, Any]]:
     """Open events in the eligible categories, by event ticker (no nested markets).
 
     Listing every open event takes about 100 cheap pages; nesting the markets instead makes
@@ -184,7 +216,7 @@ def list_eligible_events(client: KalshiClient, max_pages: int = 400) -> dict[str
     """
     events: dict[str, dict[str, Any]] = {}
     params = {"status": "open", "limit": 200}
-    for event in paginate(client, "/events", "events", params, max_pages):
+    for event in paginate(client, "/events", "events", params, max_pages, info):
         if is_eligible_event(event) and event.get("event_ticker"):
             events[event["event_ticker"]] = {
                 "event_ticker": event["event_ticker"],
@@ -217,15 +249,24 @@ def new_universe() -> dict[str, Any]:
 
 
 def refresh_event_list(client: KalshiClient, universe: dict[str, Any], now_ts: int) -> None:
-    """Re-list eligible events; new events go first in the refresh order, gone ones drop."""
-    events = list_eligible_events(client)
+    """Re-list eligible events; new events are queued at the rotation's next slot.
+
+    New events take the next slots (not the front of the list) so an hourly re-list cannot
+    restart the rotation and starve the tail. Events that are gone drop out together with
+    their markets. `universe["events_truncated"]` says whether the page limit cut the list.
+    """
+    info: dict[str, Any] = {}
+    events = list_eligible_events(client, info=info)
     known = set(universe["order"])
     fresh = [e for e in sorted(events) if e not in known]
     kept = [e for e in universe["order"] if e in events]
-    universe["order"] = fresh + kept
-    universe["next"] = 0 if fresh else min(universe["next"], len(universe["order"]))
+    removed_before = sum(1 for e in universe["order"][: universe["next"]] if e not in events)
+    position = max(0, universe["next"] - removed_before)
+    universe["order"] = kept[:position] + fresh + kept[position:]
+    universe["next"] = position if universe["order"] else 0
     universe["events"] = events
     universe["events_ts"] = now_ts
+    universe["events_truncated"] = bool(info.get("truncated"))
     universe["markets"] = {t: m for t, m in universe["markets"].items() if m["event"] in events}
 
 
@@ -243,6 +284,9 @@ def refresh_markets(
         return 0, errors
     done = 0
     for _ in range(min(count, len(order))):
+        if client.aborted:
+            errors.append(f"event refresh stopped: {client.aborted}")
+            break
         position = universe["next"] % len(order)
         event_ticker = order[position]
         universe["next"] = position + 1
@@ -282,9 +326,12 @@ def select_markets(
     pool = [t for t, _ in cached[: max_markets + max_markets // 2]]
     fresh = fetch_markets(client, pool)
     rows: list[dict[str, Any]] = []
+    universe["missing_on_lookup"] = 0
     for ticker in pool:
         market = fresh.get(ticker)
         if market is None or market.get("status") != "active":
+            # A ticker absent from one lookup is dropped until its event is refreshed.
+            universe["missing_on_lookup"] += market is None
             universe["markets"].pop(ticker, None)
             continue
         event_ticker = universe["markets"][ticker]["event"]
@@ -347,6 +394,7 @@ def trade_record(trade: dict[str, Any]) -> dict[str, Any]:
         "no_price": round(num(trade.get("no_price_dollars")), 4),
         "count": num(trade.get("count_fp")),
         "taker_side": trade.get("taker_side"),
+        "taker_book_side": trade.get("taker_book_side"),
         "is_block_trade": bool(trade.get("is_block_trade")),
     }
 
@@ -356,14 +404,15 @@ def fetch_trades(
     ticker: str,
     min_ts: int | None = None,
     max_pages: int = 3,
+    max_ts: int | None = None,
     page_limit: int = 1000,
 ) -> list[dict[str, Any]]:
-    """Trades of one market at or after `min_ts` (unix seconds), newest first.
+    """Trades of one market between `min_ts` and `max_ts` (unix seconds), newest first.
 
     Follows the cursor for up to `max_pages` pages of `page_limit` trades. Rows are
     normalized by `trade_record`; callers dedupe on `trade_id`.
     """
-    params = {"ticker": ticker, "min_ts": min_ts, "limit": page_limit}
+    params = {"ticker": ticker, "min_ts": min_ts, "max_ts": max_ts, "limit": page_limit}
     rows = paginate(client, "/markets/trades", "trades", params, max_pages)
     return [trade_record(t) for t in rows if t.get("trade_id")]
 

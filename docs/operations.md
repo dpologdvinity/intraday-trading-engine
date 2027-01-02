@@ -684,12 +684,21 @@ universe cache fills). It picks open economics, finance and weather markets thro
 
 Requests are limited to two per second with exponential backoff on 429 and 5xx and 20 s
 timeouts. A lock file stops overlapping cycles. A failed request is logged in the manifest
-and the cycle continues; SIGTERM saves the cursors before exiting. Known limits: a market that
-closes between cycles loses its last book; the volume ranking of markets outside the top
-candidates can be hours old; a market with more than 3,000 trades in 15 minutes is counted in
-`trade_page_caps` and its oldest trades are skipped; a hard kill (SIGKILL) between writing
-trades and saving `state.json` can repeat up to 25 markets of trades, so analysis must dedupe
-on `trade_id`.
+and the cycle continues. SIGTERM saves the cursors before exiting; writes and cursor updates
+are not interruptible by it. A cycle has a 13 minute budget, and three consecutive requests that
+exhaust their retries end it early (the manifest records `aborted`), so an outage cannot hold
+the lock. The event list is re-listed hourly; `events_truncated` in the manifest flags a list
+cut by the page limit.
+
+Trades: a market with more than 3,000 new trades in one cycle keeps the newest and records the
+skipped time span as a gap in `state.json`; later cycles backfill gaps (`open_gaps`,
+`trades_backfilled`, `gaps_abandoned` in the manifest). A market seen settled gets a final
+trade fetch. Known limits: a market that closes between cycles loses its last book; the volume
+ranking of markets outside the top candidates can be hours old; a market missing from one
+volume lookup is dropped from the cache until its event is refreshed (`missing_on_lookup`); a
+market missing from five settlement lookups in a row is dropped from the pending list; a
+SIGKILL between writing trades and saving `state.json` can repeat one market's trades, so
+analysis must dedupe on `trade_id`.
 
 ```bash
 .venv/bin/python scripts/kalshi_record.py --dry-run     # fetch one market, print shapes

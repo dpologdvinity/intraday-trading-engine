@@ -5,9 +5,12 @@ All HTTP is synthetic: a routing fake replaces the transport, so no test touches
 
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import io
 import json
+import os
+import signal
 import urllib.error
 import urllib.parse
 from datetime import UTC, datetime
@@ -65,6 +68,13 @@ def trade(trade_id: str, ticker: str, created: str, price: str = "0.40") -> dict
     }
 
 
+def epoch_of(text: str) -> float | None:
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
 class FakeKalshi:
     """Routes `fetch(url, headers, timeout=)` calls to synthetic JSON, with a request log."""
 
@@ -84,7 +94,11 @@ class FakeKalshi:
         path = parsed.path.removeprefix("/trade-api/v2")
         for key, errors in self.fail.items():
             if path.startswith(key) and errors:
-                raise errors.pop(0)
+                failure = errors.pop(0)
+                if callable(failure):
+                    failure()
+                else:
+                    raise failure
         if path == "/events":
             index = int(query.get("cursor") or 0)
             cursor = str(index + 1) if index + 1 < len(self.event_pages) else ""
@@ -98,8 +112,12 @@ class FakeKalshi:
         elif path == "/markets/trades":
             rows = self.trades.get(query["ticker"], [])
             min_ts = int(query.get("min_ts") or 0)
+            max_ts = int(query.get("max_ts") or 10**12)
             rows = [
-                r for r in rows if datetime.fromisoformat(r["created_time"]).timestamp() >= min_ts
+                r
+                for r in rows
+                if epoch_of(r["created_time"]) is None
+                or min_ts <= epoch_of(r["created_time"]) <= max_ts
             ]
             rows.sort(key=lambda r: r["created_time"], reverse=True)
             limit = int(query["limit"])
@@ -499,3 +517,183 @@ def test_lock_refuses_a_second_cycle(script, tmp_path):
     with script.locked(root), pytest.raises(SystemExit) as caught, script.locked(root):
         pass
     assert caught.value.code == 75
+
+
+# --- second review round: robustness ---
+
+
+def one_market_fake(trades: list[dict], ticker: str = "KXCPI-T1") -> FakeKalshi:
+    fake = FakeKalshi()
+    fake.event_pages = [[event("KXCPI-27JAN", "Economics", [market(ticker, "50")])]]
+    fake.books[ticker] = {"yes_dollars": [["0.4000", "1.00"]], "no_dollars": [["0.5000", "1.00"]]}
+    fake.trades[ticker] = trades
+    return fake
+
+
+def all_trade_ids(root: Path) -> list[str]:
+    return sorted(r["trade_id"] for p in (root / "trades").glob("*.jsonl") for r in read_lines(p))
+
+
+def test_sigterm_saves_cursors_and_never_duplicates_trades(script, tmp_path):
+    root = tmp_path / "data" / "kalshi"
+    fake = seeded_fake()
+    fake.trades["KXINX-T1"] = [trade("x", "KXINX-T1", "2027-01-02T00:15:00Z")]
+    fake.fail["/markets/KXCPI-T1/orderbook"] = [lambda: os.kill(os.getpid(), signal.SIGTERM)]
+    previous = signal.getsignal(signal.SIGTERM)
+    script.install_sigterm_handler()
+    try:
+        with pytest.raises(SystemExit) as caught:
+            script.run_cycle(client_for(fake), root, max_markets=10, now=NOW)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert caught.value.code == 143
+    assert json.loads((root / "state.json").read_text())["markets"]["KXINX-T1"]["last_trade_ids"]
+    again = script.run_cycle(client_for(fake), root, max_markets=10, now=NOW)
+    assert all_trade_ids(root) == ["a", "b", "c", "x"] and again["trades"] == 3
+
+
+def test_cursor_never_moves_backwards_and_bad_dates_cannot_escape_the_root(
+    script, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "data" / "kalshi"
+    fake = one_market_fake([trade("a", "KXCPI-T1", "2027-01-02T00:20:00Z")])
+    script.run_cycle(client_for(fake), root, max_markets=5, now=NOW)
+    before = json.loads((root / "state.json").read_text())["markets"]["KXCPI-T1"]
+    fake.trades["KXCPI-T1"] += [
+        trade("bad", "KXCPI-T1", "garbage"),
+        trade("evil", "KXCPI-T1", "../../../evil-xyz"),
+    ]
+    script.run_cycle(client_for(fake), root, max_markets=5, now=NOW)
+    after = json.loads((root / "state.json").read_text())["markets"]["KXCPI-T1"]
+    assert after["last_trade_ts"] == before["last_trade_ts"]
+    assert after["last_trade_ids"] == before["last_trade_ids"]
+    assert all_trade_ids(root) == ["a", "bad", "evil"]
+    assert all(root in p.parents for p in tmp_path.rglob("*") if p.is_file())
+
+
+def test_page_cap_gaps_are_recorded_and_backfilled_without_duplicates(
+    script, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(script, "TRADE_PAGES", 1)
+    monkeypatch.setattr(script, "TRADE_PAGE_LIMIT", 3)
+    root = tmp_path / "data" / "kalshi"
+    rows = [trade(f"t{n}", "KXCPI-T1", f"2027-01-02T00:10:0{n}Z") for n in range(1, 6)]
+    fake = one_market_fake(rows)
+    first = script.run_cycle(client_for(fake), root, max_markets=5, now=NOW)
+    assert first["trade_page_caps"] == 1 and first["trades"] == 3
+    assert first["trades_backfilled"] == 1 and first["open_gaps"] == 1
+    for _ in range(5):
+        last = script.run_cycle(client_for(fake), root, max_markets=5, now=NOW)
+    assert all_trade_ids(root) == ["t1", "t2", "t3", "t4", "t5"]
+    assert last["open_gaps"] == 0
+
+
+def test_http_exception_is_retried():
+    fake = FakeKalshi()
+    fake.event_pages = [[]]
+    fake.fail["/events"] = [http.client.IncompleteRead(b"")]
+    client = client_for(fake)
+    assert client.get_json("/events")["events"] == []
+    assert client.retries == 1
+
+
+def test_client_aborts_after_consecutive_give_ups_and_after_the_deadline():
+    fake = FakeKalshi()
+    fake.fail["/events"] = [http_error(500)] * 20
+    client = client_for(fake, max_retries=0)
+    for _ in range(kalshi.MAX_CONSECUTIVE_GIVE_UPS):
+        with pytest.raises(kalshi.KalshiError, match="gave up"):
+            client.get_json("/events")
+    with pytest.raises(kalshi.KalshiError, match="aborted: 3 consecutive"):
+        client.get_json("/events")
+    assert client.requests == 3
+    late = client_for(FakeKalshi())
+    late.deadline = late.clock() - 1
+    with pytest.raises(kalshi.KalshiError, match="cycle deadline"):
+        late.get_json("/events")
+    assert late.requests == 0
+
+
+def test_outage_cycle_stops_early_and_still_writes_a_manifest(script, tmp_path):
+    root = tmp_path / "data" / "kalshi"
+    fake = FakeKalshi()
+    fake.event_pages = [
+        [event("KXCPI-27JAN", "Economics", [market(f"M{n}", str(n)) for n in range(8)])]
+    ]
+    fake.fail["/markets/"] = [http_error(500)] * 200
+    manifest = script.run_cycle(client_for(fake, max_retries=0), root, max_markets=8, now=NOW)
+    assert "consecutive" in manifest["aborted"] and manifest["snapshots"] == 0
+    assert manifest["requests"] < 20 and manifest["errors_total"] >= 3
+    assert len(read_lines(root / "manifest.jsonl")) == 1
+
+
+def test_event_list_truncation_is_flagged():
+    fake = FakeKalshi()
+    fake.event_pages = [
+        [event("KXA-1", "Economics", [market("A")])],
+        [event("KXB-1", "Economics", [market("B")])],
+    ]
+    info: dict = {}
+    events = kalshi.list_eligible_events(client_for(fake), max_pages=1, info=info)
+    assert list(events) == ["KXA-1"] and info["truncated"] is True
+    info = {}
+    kalshi.list_eligible_events(client_for(fake), max_pages=5, info=info)
+    assert "truncated" not in info
+
+
+def test_event_relist_queues_new_events_at_the_next_rotation_slot():
+    fake = FakeKalshi()
+    names = ["KXA-1", "KXB-1", "KXC-1", "KXD-1", "KXNEW-1"]
+    fake.event_pages = [[event(n, "Economics", [market(n)]) for n in names]]
+    universe = kalshi.new_universe()
+    universe["order"] = ["KXA-1", "KXB-1", "KXC-1", "KXD-1"]
+    universe["next"] = 2
+    kalshi.refresh_event_list(client_for(fake), universe, 5_000)
+    assert universe["order"] == ["KXA-1", "KXB-1", "KXNEW-1", "KXC-1", "KXD-1"]
+    assert universe["next"] == 2 and universe["events_truncated"] is False
+
+
+def test_amended_counts_as_settled_and_a_failed_batch_loses_only_itself(script, tmp_path):
+    root = tmp_path / "data" / "kalshi"
+    tickers = [f"T{n:03d}" for n in range(101)]
+    state = {"version": 1, "markets": {t: {} for t in tickers}}
+    fake = FakeKalshi()
+    fake.markets = {
+        "T100": market("T100", status="amended", result="yes", settlement_ts="2027-01-03T02:00:00Z")
+    }
+    fake.fail["/markets"] = [http_error(404)]  # the first batch of 100
+    manifest: dict = {"errors": []}
+    written, checked = script.record_settlements(client_for(fake), root, state, NOW, manifest)
+    assert (written, checked) == (1, 1) and len(manifest["errors"]) == 1
+    assert state["markets"]["T100"]["settled"] is True
+    assert "settled" not in state["markets"]["T000"]
+
+
+def test_markets_missing_from_lookups_are_dropped_after_repeated_misses(script, tmp_path):
+    root = tmp_path / "data" / "kalshi"
+    state = {"version": 1, "markets": {"GONE": {}}}
+    manifest: dict = {"errors": []}
+    for _ in range(script.SETTLEMENT_MISS_LIMIT):
+        script.record_settlements(client_for(FakeKalshi()), root, state, NOW, manifest)
+    assert state["markets"]["GONE"]["settled"] and state["markets"]["GONE"]["dropped"]
+    assert manifest["settlement_dropped"] == 1  # the fifth lookup dropped it
+    script.record_settlements(client_for(FakeKalshi()), root, state, NOW, manifest)
+    assert manifest["settlement_dropped"] == 0
+
+
+def test_settled_market_gets_a_final_trade_fetch(script, tmp_path):
+    root = tmp_path / "data" / "kalshi"
+    fake = one_market_fake([trade("a", "KXCPI-T1", "2027-01-02T00:10:00Z")])
+    script.run_cycle(client_for(fake), root, max_markets=5, now=NOW)
+    fake.trades["KXCPI-T1"].append(trade("z", "KXCPI-T1", "2027-01-02T00:28:00Z"))
+    fake.event_pages = [[]]  # closed and settled: gone from the open list
+    fake.markets = {
+        "KXCPI-T1": market(
+            "KXCPI-T1", status="finalized", result="yes", settlement_ts="2027-01-02T00:29:00Z"
+        )
+    }
+    script.save_universe(root, kalshi.new_universe())
+    later = script.run_cycle(client_for(fake), root, max_markets=5, now=NOW)
+    assert later["settlements"] == 1
+    assert all_trade_ids(root) == ["a", "z"]
