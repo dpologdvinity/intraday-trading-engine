@@ -312,10 +312,10 @@ def test_scaler_uses_training_statistics_and_adds_missing_indicators():
 # small end-to-end fits --------------------------------------------------------------------
 
 
-def _signal_panel(seed: int = 0) -> tuple[rx.Panel, dict[int, int]]:
+def _signal_panel(seed: int = 0, end: str = "2014-01-01") -> tuple[rx.Panel, dict[int, int]]:
     """A panel whose hold-1 target is driven by feature 0 (ranks should be learnable)."""
     rng = np.random.default_rng(seed)
-    dates = np.arange("2010-01-04", "2014-01-01", dtype="datetime64[D]")
+    dates = np.arange("2010-01-04", end, dtype="datetime64[D]")
     dates = dates[np.is_busday(dates)][::2].astype(str)  # about 126 dates a year
     names = 60
     rows = np.repeat(np.arange(len(dates)), names)
@@ -408,3 +408,44 @@ def test_panel_roundtrip(tmp_path):
         np.testing.assert_array_equal(a, b)
     for h in rx.HOLDS:
         np.testing.assert_array_equal(panel.excess[h], back.excess[h])
+
+
+def test_mlp_parts_merge_to_the_single_process_walk_forward():
+    """`train-mlp --years` parts joined by `merge-mlp` equal one full walk-forward."""
+    pytest.importorskip("torch")
+    panel, firsts = _signal_panel(2, end="2015-01-01")
+    years = (2013, 2014)
+    target = panel.excess[1]
+    full, full_logs = rx.mlp_walk_forward(
+        panel, rx.walk_forward_splits(panel, firsts, 1, years=years), target, firsts, 1, seeds=(1,)
+    )
+    parts = []
+    for year in years:
+        split = rx.walk_forward_splits(panel, firsts, 1, years=(year,))
+        preds, logs = rx.mlp_walk_forward(panel, split, target, firsts, 1, seeds=(1,))
+        parts.append((preds, {"years": [year], "logs": logs, "seconds": 1.0, "hold": 1}))
+    merged, report = script.merge_mlp_parts(parts[::-1], years)
+    np.testing.assert_array_equal(merged, full)
+    assert report["years"] == [2013, 2014] and list(report["logs"]) == ["2013", "2014"]
+    assert report["logs"] == full_logs and report["parts"] == [[2014, 2014], [2013, 2013]]
+
+
+def test_mlp_merge_rejects_missing_or_overlapping_parts():
+    one = np.array([1.0, np.nan, np.nan])
+    two = np.array([np.nan, 2.0, np.nan])
+    report = {"logs": {}, "seconds": 1.0}
+    with pytest.raises(ValueError, match="cover years"):
+        script.merge_mlp_parts([(one, report | {"years": [2013]})], (2013, 2014))
+    with pytest.raises(ValueError, match="cover years"):
+        script.merge_mlp_parts(
+            [(one, report | {"years": [2013]}), (two, report | {"years": [2013, 2014]})],
+            (2013, 2014),
+        )
+    with pytest.raises(ValueError, match="same rows"):
+        script.merge_mlp_parts(
+            [(one, report | {"years": [2013]}), (one, report | {"years": [2014]})], (2013, 2014)
+        )
+    merged, _ = script.merge_mlp_parts(
+        [(one, report | {"years": [2013]}), (two, report | {"years": [2014]})], (2013, 2014)
+    )
+    np.testing.assert_array_equal(merged, [1.0, 2.0, np.nan])

@@ -14,6 +14,8 @@ FSDS fiscal tables in `artifacts/accruals-ext/amendment-1/`, and its point-in-ti
 * `train-gbm --model gbm-h63|gbm-h21|shuffled-h63`: the lambdarank walk-forward (the null
   trains on targets permuted within date); `predictions-<model>.npy`, `<model>.json`.
 * `train-mlp`: the MLP walk-forward at hold 63; `predictions-mlp-h63.npy`, `mlp-h63.json`.
+  `--years` trains only some test years into `mlp-h63.part-*` files so folds can run in
+  parallel processes; `merge-mlp` joins the parts (each year exactly once).
 * `run`: the reproduction check (family J Amendment 1 hold-63 rule on 2010-2022 against its
   recorded summary), the 4 trials and the controls on 2013-2022, and `models.json` (rank IC
   per year, names a day).
@@ -319,19 +321,34 @@ def train_gbm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mlp_part_name(years: list[int]) -> str:
+    """File stem of the partial MLP output for `years` (see `train-mlp --years`)."""
+    return f"mlp-h63.part-{years[0]}-{years[-1]}"
+
+
 def train_mlp(args: argparse.Namespace) -> int:
-    """The MLP walk-forward at hold 63 (CPU)."""
+    """The MLP walk-forward at hold 63 (CPU).
+
+    With `--years`, only those test years are trained and the output goes to
+    `mlp-h63.part-<first>-<last>.{npy,json}`; `merge-mlp` joins the parts into the canonical
+    files. Each fold trains from scratch with fixed seeds, so the split does not change any
+    prediction; it only lets folds run in parallel processes.
+    """
     import torch
 
     torch.set_num_threads(args.threads)
     start = time.time()
     panel, firsts = _training_inputs(args)
     hold = 63
-    splits = walk_forward_splits(panel, firsts, hold)
+    years = sorted(args.years) if args.years else list(TEST_YEARS)
+    if not set(years) <= set(TEST_YEARS):
+        raise SystemExit(f"error: --years must be within {TEST_YEARS[0]}-{TEST_YEARS[-1]}")
+    splits = walk_forward_splits(panel, firsts, hold, years=years)
     predictions, logs = mlp_walk_forward(
         panel, splits, panel.excess[hold], firsts, hold, device="cpu", log=_log
     )
-    np.save(args.out / "predictions-mlp-h63.npy", predictions)
+    stem = "mlp-h63" if years == list(TEST_YEARS) else _mlp_part_name(years)
+    np.save(args.out / f"predictions-{stem}.npy", predictions)
     report = {
         "model": "mlp-h63",
         "hold": hold,
@@ -339,14 +356,68 @@ def train_mlp(args: argparse.Namespace) -> int:
         "hidden": list(MLP_HIDDEN),
         "batch": MLP_BATCH,
         "seeds": list(MLP_SEEDS),
+        "years": years,
         "rank_ic": rank_ic_by_year(
             predictions, panel.excess[hold], panel.rows, panel.dates, panel.member
         ),
         "logs": logs,
         "seconds": round(time.time() - start, 1),
     }
+    write_json_atomic(args.out / f"{stem}.json", report, indent=2)
+    _log(f"{stem} rank IC {report['rank_ic']}")
+    return 0
+
+
+def merge_mlp_parts(
+    parts: list[tuple[np.ndarray, dict]], years: list[int] | tuple[int, ...] = TEST_YEARS
+) -> tuple[np.ndarray, dict]:
+    """Join partial MLP walk-forwards into one prediction vector and report.
+
+    Every year of `years` must come from exactly one part, and no row may be predicted by
+    two parts; a gap or overlap raises ValueError. Rank IC is left to the caller (it needs
+    the panel), the logs and the seconds are combined.
+    """
+    if not parts:
+        raise ValueError("no MLP parts to merge")
+    seen: list[int] = []
+    for _, report in parts:
+        seen.extend(report["years"])
+    if sorted(seen) != sorted(years):
+        raise ValueError(f"MLP parts cover years {sorted(seen)}, expected {sorted(years)}")
+    merged = np.full(parts[0][0].shape, np.nan)
+    logs: dict[str, list[dict]] = {}
+    for predictions, report in parts:
+        done = np.isfinite(predictions)
+        if (done & np.isfinite(merged)).any():
+            raise ValueError("two MLP parts predict the same rows")
+        merged[done] = predictions[done]
+        logs.update(report["logs"])
+    report = {k: v for k, v in parts[0][1].items() if k not in ("years", "rank_ic", "logs")}
+    report["years"] = sorted(seen)
+    report["logs"] = {y: logs[y] for y in sorted(logs)}
+    report["seconds"] = round(sum(r["seconds"] for _, r in parts), 1)
+    report["parts"] = [[r["years"][0], r["years"][-1]] for _, r in parts]
+    return merged, report
+
+
+def merge_mlp(args: argparse.Namespace) -> int:
+    """Merge `mlp-h63.part-*` outputs into `predictions-mlp-h63.npy` and `mlp-h63.json`."""
+    stems = sorted(p.stem for p in args.out.glob("mlp-h63.part-*.json"))
+    parts = [
+        (
+            np.load(args.out / f"predictions-{stem}.npy"),
+            json.loads((args.out / f"{stem}.json").read_text()),
+        )
+        for stem in stems
+    ]
+    predictions, report = merge_mlp_parts(parts)
+    panel, _ = _training_inputs(args)
+    report["rank_ic"] = rank_ic_by_year(
+        predictions, panel.excess[63], panel.rows, panel.dates, panel.member
+    )
+    np.save(args.out / "predictions-mlp-h63.npy", predictions)
     write_json_atomic(args.out / "mlp-h63.json", report, indent=2)
-    _log(f"mlp-h63 rank IC {report['rank_ic']}")
+    _log(f"mlp-h63 merged {report['parts']} rank IC {report['rank_ic']}")
     return 0
 
 
@@ -588,7 +659,7 @@ def summarize(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Argument parser with features, train-gbm, train-mlp, run and summarize."""
+    """Argument parser with features, train-gbm, train-mlp, merge-mlp, run and summarize."""
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     out = Path("artifacts/l1-ranker")
@@ -596,6 +667,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("features", features_cmd),
         ("train-gbm", train_gbm),
         ("train-mlp", train_mlp),
+        ("merge-mlp", merge_mlp),
         ("run", run),
     )
     for name, handler in handlers:
@@ -613,6 +685,10 @@ def build_parser() -> argparse.ArgumentParser:
         cmd.add_argument("--threads", type=int, default=8)
         if name == "train-gbm":
             cmd.add_argument("--model", choices=sorted(GBM_MODELS), required=True)
+        if name == "train-mlp":
+            cmd.add_argument(
+                "--years", type=int, nargs="+", help="train only these test years (a part)"
+            )
     summ = sub.add_parser("summarize")
     summ.set_defaults(handler=summarize)
     summ.add_argument("--out", type=Path, default=out)
