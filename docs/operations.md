@@ -659,3 +659,58 @@ Fractional limit order acceptance and fee/settlement behavior still need a real
 paper-account integration run. Broker rules and entitlements are checked through
 account/API responses; the code does not embed an obsolete universal $25,000
 intraday-trading assumption.
+
+## Kalshi public recorder
+
+`scripts/kalshi_record.py` records public Kalshi market data for the maker-side study
+(`docs/research/2027-01-02-kalshi-cef-feasibility.md`, section A). It is read-only: no
+account, no API key and no orders. Order books are not historical on Kalshi, so a forward
+recorder is the only way to get them; trades and settlements are also kept so one data set
+answers the study's questions.
+
+One invocation is one cycle (about 5 to 10 minutes; the first cycles are longer while the
+universe cache fills). It picks open economics, finance and weather markets through
+`hft/ml/kalshi.py`, keeps the 200 most traded (cached event universe, see the script docstring), and writes under `data/kalshi/` (git-ignored):
+
+| Path | Content |
+| --- | --- |
+| `snapshots/YYYY-MM-DD.jsonl` | Top 5 yes and no bid levels, best bid and implied ask, level counts, 24 h volume. |
+| `trades/YYYY-MM-DD.jsonl` | Trades by trade day, deduplicated on `trade_id` across cycles. |
+| `settlements/YYYY-MM-DD.jsonl` | Outcomes of markets seen before, by settlement day. |
+| `markets/YYYY-MM-DD.jsonl` | Metadata written once when a market is first seen. |
+| `manifest.jsonl` | One line per cycle: counts, request and retry counts, errors. |
+| `state.json` | Per-market trade cursor and settlement flag. |
+| `universe.json` | Cache of eligible events (re-listed daily) and their markets (a slice refreshed per cycle). |
+
+Requests are limited to two per second with exponential backoff on 429 and 5xx and 20 s
+timeouts. A lock file stops overlapping cycles. A failed request is logged in the manifest
+and the cycle continues. SIGTERM saves the cursors before exiting; writes and cursor updates
+are not interruptible by it. A cycle has a 13 minute budget, and three consecutive requests that
+exhaust their retries end it early (the manifest records `aborted`), so an outage cannot hold
+the lock. The event list is re-listed hourly; `events_truncated` in the manifest flags a list
+cut by the page limit.
+
+Trades: a market with more than 3,000 new trades in one cycle keeps the newest and records the
+skipped time span as a gap in `state.json`; later cycles backfill gaps (`open_gaps`,
+`trades_backfilled`, `gaps_abandoned` in the manifest). A market seen settled gets a final
+trade fetch. Known limits: a market that closes between cycles loses its last book; the volume
+ranking of markets outside the top candidates can be hours old; a market missing from one
+volume lookup is dropped from the cache until its event is refreshed (`missing_on_lookup`); a
+market missing from five settlement lookups in a row is dropped from the pending list; a
+SIGKILL between writing trades and saving `state.json` can repeat one market's trades, so
+analysis must dedupe on `trade_id`.
+
+```bash
+.venv/bin/python scripts/kalshi_record.py --dry-run     # fetch one market, print shapes
+.venv/bin/python scripts/kalshi_record.py               # one cycle (5 to 10 minutes)
+tmp/start-kalshi-recorder.sh                            # detached loop, every 15 minutes
+kill -TERM "$(cat tmp/kalshi-recorder.pid)"             # stop the loop
+```
+
+Cron line for the owner (not installed by the agent), equivalent to the loop:
+
+```cron
+*/15 * * * * cd ~/git/hft && .venv/bin/python scripts/kalshi_record.py >> tmp/kalshi-recorder.out 2>&1
+```
+
+Use either the loop or the cron line, not both.
