@@ -20,6 +20,9 @@ stores the response untouched (one parquet per symbol) and records provenance.
   repo convention, e.g. `BRK.B`) plus `root/manifest.json`; idempotent.
 * `coverage`: per-symbol first/last date and row counts of Tiingo versus the Kaggle price
   archive (counts and dates only; never prices).
+* `fetch_metadata`: the per-ticker metadata (`GET /tiingo/daily/<ticker>`: ticker, name,
+  exchange, start and end date) cached in one JSON file; the company name identifies the
+  entity behind a ticker's bars (family J identity checks). No prices.
 """
 
 from __future__ import annotations
@@ -448,6 +451,63 @@ def download_daily(
 def _flush(root: Path, manifest: dict) -> None:
     manifest["updated_at"] = _now()
     write_json_atomic(Path(root) / "manifest.json", manifest, indent=1, sort_keys=True)
+
+
+# -- metadata ------------------------------------------------------------------------------
+
+META_FIELDS = ("ticker", "name", "exchangeCode", "startDate", "endDate")
+
+
+def fetch_metadata(
+    client: TiingoClient,
+    symbols: Iterable[str],
+    path: Path,
+    *,
+    supported: dict[str, dict[str, str]] | None = None,
+    refresh: bool = False,
+    log: Callable[[str], None] = lambda message: None,
+) -> dict:
+    """Metadata of OUR `symbols` from `/tiingo/daily/<ticker>`, cached in `path` (JSON).
+
+    The cache is `{"symbols": {symbol: {META_FIELDS..., "fetched_at"}}, "failed": {...}}`;
+    the long `description` field is not kept. A cached symbol is not requested again unless
+    `refresh`. A symbol absent from `supported` (when given) or answered with an error goes
+    to `failed` with the reason or status and is retried on the next run. The file is
+    flushed every `MANIFEST_EVERY` symbols and at the end (also on an abort).
+    """
+    path = Path(path)
+    cache = json.loads(path.read_text()) if path.exists() else {}
+    cache.setdefault("symbols", {})
+    cache.setdefault("failed", {})
+    done = 0
+    try:
+        for symbol in dict.fromkeys(s.strip().upper() for s in symbols):
+            if symbol in cache["symbols"] and not refresh:
+                continue
+            ticker = tiingo_ticker(symbol, supported)
+            if ticker is None:
+                cache["failed"][symbol] = {"reason": "not in supported_tickers"}
+                continue
+            try:
+                payload = client.get_json(f"/tiingo/daily/{urllib.parse.quote(ticker)}")
+            except TiingoError as error:
+                cache["failed"][symbol] = {"status": error.status, "ticker": ticker}
+                log(f"{symbol}: {error.status or 'error'}")
+                continue
+            if not isinstance(payload, dict) or not payload.get("name"):
+                cache["failed"][symbol] = {"reason": "no name in the answer", "ticker": ticker}
+                continue
+            cache["symbols"][symbol] = {k: payload.get(k) for k in META_FIELDS} | {
+                "fetched_at": _now()
+            }
+            cache["failed"].pop(symbol, None)
+            done += 1
+            if done % MANIFEST_EVERY == 0:
+                write_json_atomic(path, cache, indent=1, sort_keys=True)
+    finally:
+        if done or not path.exists():
+            write_json_atomic(path, cache, indent=1, sort_keys=True)
+    return cache
 
 
 # -- universe ------------------------------------------------------------------------------

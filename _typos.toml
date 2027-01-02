@@ -26,3 +26,10 @@ extend-exclude = [
 "abd" = "abd"
 # DuPont / DowDuPont (company names in the point-in-time membership overrides).
 "pont" = "pont"
+# WestRock's ticker WRK (a Tiingo suspect history in the family-J extended panel).
+"wrk" = "wrk"
+# "ein" (Employer Identification Number) is a column of the SEC FSDS sub.txt table.
+"ein" = "ein"
+# Tickers in the family-J results: SIE (Siemens, missing from Tiingo) and TAK (Takeda).
+"sie" = "sie"
+"tak" = "tak"
