@@ -7,8 +7,11 @@
 Each invocation is one cycle, meant to run every 15 minutes from cron or
 `tmp/start-kalshi-recorder.sh`:
 
-1. List open economics, finance and weather markets (`hft.ml.kalshi`), keep the
-   `--max-markets` most traded ones.
+1. Pick the `--max-markets` most traded open economics, finance and weather markets
+   (`hft.ml.kalshi`). Listing every market each cycle is too slow (the open-event list has
+   tens of thousands of markets), so `universe.json` caches the eligible events (re-listed
+   daily) and their markets, refreshed a slice of events per cycle; the chosen candidates
+   get fresh volumes each cycle.
 2. Append a top-5 order-book snapshot per market to `snapshots/YYYY-MM-DD.jsonl`.
 3. Append trades newer than the per-market cursor to `trades/YYYY-MM-DD.jsonl` (by trade
    day), deduplicated on `trade_id`, so re-running a cycle never repeats a trade.
@@ -16,7 +19,8 @@ Each invocation is one cycle, meant to run every 15 minutes from cron or
    `settlements/YYYY-MM-DD.jsonl`.
 5. Append one line to `manifest.jsonl` (counts, request counts, errors).
 
-Everything lives under `data/kalshi/` (git-ignored); `state.json` there holds the cursors.
+Everything lives under `data/kalshi/` (git-ignored); `state.json` holds the cursors and
+`universe.json` the market cache. SIGTERM saves both before exiting.
 A lock file stops overlapping cycles. A failed request is recorded in the manifest and the
 cycle carries on; nothing is ever written outside the root.
 """
@@ -26,6 +30,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import signal
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -48,6 +53,13 @@ TRADE_PAGES = 3
 # Market lookups for settlement, at most this many requests per cycle, least recently
 # checked first.
 SETTLEMENT_REQUESTS = 20
+# Eligible events are re-listed when the cached list is older than this (seconds).
+EVENTS_TTL = 86400
+# Events whose markets are re-fetched per cycle: a big slice until one full rotation is done.
+COLD_BATCH = 300
+WARM_BATCH = 100
+# State is saved every this many markets so a killed cycle repeats little.
+SAVE_EVERY = 25
 # Trades are kept from this long before the first sighting of a market (seconds).
 FIRST_SEEN_LOOKBACK = 3600
 
@@ -98,12 +110,62 @@ def load_state(root: Path) -> dict[str, Any]:
     return {"version": STATE_VERSION, "markets": {}}
 
 
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically replace a JSON file."""
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True), encoding="utf-8")
+    tmp.replace(path)
+
+
 def save_state(root: Path, state: dict[str, Any]) -> None:
     """Atomically replace `state.json`."""
-    path = root / "state.json"
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, separators=(",", ":"), sort_keys=True), encoding="utf-8")
-    tmp.replace(path)
+    _write_json(root / "state.json", state)
+
+
+def load_universe(root: Path) -> dict[str, Any]:
+    """Cached eligible events and markets (`universe.json`), empty when absent."""
+    path = root / "universe.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return kalshi.new_universe()
+
+
+def save_universe(root: Path, universe: dict[str, Any]) -> None:
+    """Atomically replace `universe.json`."""
+    _write_json(root / "universe.json", universe)
+
+
+def choose_markets(
+    client: kalshi.KalshiClient,
+    universe: dict[str, Any],
+    max_markets: int,
+    now: datetime,
+    manifest: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Refresh the cached universe as needed and return this cycle's markets.
+
+    A failure at any step is recorded in `manifest["errors"]` and the cycle uses whatever
+    the cache still holds.
+    """
+    now_ts = int(now.timestamp())
+    try:
+        if now_ts - universe["events_ts"] > EVENTS_TTL:
+            kalshi.refresh_event_list(client, universe, now_ts)
+            manifest["events_relisted"] = True
+    except kalshi.KalshiError as err:
+        manifest["errors"].append(f"event list: {err}")
+    count = COLD_BATCH if universe["passes"] == 0 else WARM_BATCH
+    refreshed, errors = kalshi.refresh_markets(client, universe, now_ts, count)
+    manifest["errors"].extend(errors[:10])
+    manifest["events_refreshed"] = refreshed
+    manifest["eligible_events"] = len(universe["events"])
+    manifest["universe_markets"] = len(universe["markets"])
+    manifest["universe_passes"] = universe["passes"]
+    try:
+        return kalshi.select_markets(client, universe, max_markets, now_ts)
+    except kalshi.KalshiError as err:
+        manifest["errors"].append(f"market selection: {err}")
+        return []
 
 
 @contextmanager
@@ -189,20 +251,32 @@ def run_cycle(
     root.mkdir(parents=True, exist_ok=True)
     started = _iso(now)
     state = load_state(root)
+    universe = load_universe(root)
+    tracked_before = len(state["markets"])
     manifest: dict[str, Any] = {"started": started, "errors": []}
     snapshots = trades_written = capped = 0
+    settled = checked = 0
+    new_meta: list[dict[str, Any]] = []
+    snap_rows: list[dict[str, Any]] = []
+    markets: list[dict[str, Any]] = []
+
+    def flush() -> None:
+        """Write buffered metadata and snapshots, then the cursors (safe to call often)."""
+        _append(root, "markets", _day(started, now), new_meta)
+        by_day: dict[str, list[dict[str, Any]]] = {}
+        for row in snap_rows:
+            by_day.setdefault(_day(row["ts"], now), []).append(row)
+        for day, rows in by_day.items():
+            _append(root, "snapshots", day, rows)
+        new_meta.clear()
+        snap_rows.clear()
+        save_state(root, state)
+
     try:
-        everything = kalshi.all_eligible_markets(client)
-        markets = everything[: max(0, max_markets)]
-    except kalshi.KalshiError as err:
-        markets, everything = [], []
-        manifest["errors"].append(f"market list: {err}")
-    manifest["eligible_total"] = len(everything)
-    manifest["eligible_markets"] = len(markets)
-    new_meta = []
-    snap_rows = []
-    try:
-        for market in markets:
+        markets = choose_markets(client, universe, max_markets, now, manifest)
+        save_universe(root, universe)
+        manifest["eligible_markets"] = len(markets)
+        for index, market in enumerate(markets):
             ticker = market["ticker"]
             entry = state["markets"].get(ticker)
             if entry is None:
@@ -228,20 +302,21 @@ def run_cycle(
                 capped += int(hit_cap)
             except kalshi.KalshiError as err:
                 manifest["errors"].append(f"trades {ticker}: {err}")
-        _append(root, "markets", _day(started, now), new_meta)
-        _append(root, "snapshots", _day(started, now), snap_rows)
+            if (index + 1) % SAVE_EVERY == 0:
+                flush()
+        flush()
         try:
             settled, checked = record_settlements(client, root, state, now)
         except kalshi.KalshiError as err:
             settled = checked = 0
             manifest["errors"].append(f"settlements: {err}")
     finally:
-        save_state(root, state)
+        flush()
     manifest.update(
         {
             "finished": _iso(_now()),
             "snapshots": snapshots,
-            "new_markets": len(new_meta),
+            "new_markets": len(state["markets"]) - tracked_before,
             "trades": trades_written,
             "trade_page_caps": capped,
             "settlements": settled,
@@ -258,14 +333,26 @@ def run_cycle(
 
 def dry_run(client: kalshi.KalshiClient) -> None:
     """Fetch one eligible market, its book and trades; print the shapes, write nothing."""
-    markets = kalshi.eligible_markets(client, 1, max_pages=3)
-    if not markets:
+    cursor = ""
+    market: dict[str, Any] | None = None
+    event: dict[str, Any] = {}
+    for _ in range(5):
+        page = client.get_json("/events", {"status": "open", "limit": 200, "cursor": cursor})
+        for candidate in page.get("events") or []:
+            if kalshi.is_eligible_event(candidate):
+                markets = kalshi.fetch_event_markets(client, candidate["event_ticker"])
+                if markets:
+                    market, event = markets[0], candidate
+                    break
+        cursor = page.get("cursor") or ""
+        if market or not cursor:
+            break
+    if market is None:
         print("no eligible open market found in the first pages")
         return
-    market = markets[0]
     ticker = market["ticker"]
-    print("market", ticker, market["_event"].get("category"), sorted(market)[:12], "...")
-    print("metadata", json.dumps(kalshi.market_record(market, market["_event"]))[:400])
+    print("market", ticker, event.get("category"), sorted(market)[:12], "...")
+    print("metadata", json.dumps(kalshi.market_record(market, event))[:400])
     print("book", json.dumps(kalshi.fetch_orderbook(client, ticker)))
     trades = kalshi.fetch_trades(client, ticker, max_pages=1, page_limit=3)
     print("trades", json.dumps(trades[:2]))
@@ -282,6 +369,8 @@ def main(argv: list[str] | None = None, client: kalshi.KalshiClient | None = Non
     if args.dry_run:
         dry_run(client)
         return 0
+    # Turn SIGTERM (for example from `timeout`) into a normal exit so state is saved.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with locked(args.root):
         manifest = run_cycle(client, args.root, args.max_markets)
     errors = manifest["errors"]

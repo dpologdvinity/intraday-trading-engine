@@ -88,7 +88,10 @@ class FakeKalshi:
         if path == "/events":
             index = int(query.get("cursor") or 0)
             cursor = str(index + 1) if index + 1 < len(self.event_pages) else ""
-            body = {"events": self.event_pages[index], "cursor": cursor}
+            events = [
+                {k: v for k, v in e.items() if k != "markets"} for e in self.event_pages[index]
+            ]
+            body = {"events": events, "cursor": cursor}
         elif path.endswith("/orderbook"):
             ticker = path.split("/")[2]
             body = {"orderbook_fp": self.books.get(ticker, {})}
@@ -104,9 +107,21 @@ class FakeKalshi:
             page = rows[start : start + limit]
             more = start + limit < len(rows)
             body = {"trades": page, "cursor": str(start + limit) if more else ""}
+        elif path == "/markets" and "event_ticker" in query:
+            found = [
+                m
+                for page in self.event_pages
+                for e in page
+                if e["event_ticker"] == query["event_ticker"]
+                for m in e["markets"]
+                if m["status"] == "active"
+            ]
+            body = {"markets": found, "cursor": ""}
         elif path == "/markets":
+            known = {m["ticker"]: m for p in self.event_pages for e in p for m in e["markets"]}
+            known.update(self.markets)
             wanted = query["tickers"].split(",")
-            body = {"markets": [self.markets[t] for t in wanted if t in self.markets]}
+            body = {"markets": [known[t] for t in wanted if t in known]}
         else:
             raise AssertionError(f"unexpected {url}")
         return json.dumps(body).encode()
@@ -125,6 +140,14 @@ def http_error(code: int, retry_after: str | None = None) -> urllib.error.HTTPEr
 # --- client ---
 
 
+def fresh_universe(fake: FakeKalshi, events_batch: int = 100) -> tuple[dict, kalshi.KalshiClient]:
+    client = client_for(fake)
+    universe = kalshi.new_universe()
+    kalshi.refresh_event_list(client, universe, 1_000)
+    kalshi.refresh_markets(client, universe, 1_000, events_batch)
+    return universe, client
+
+
 def test_category_filter_keeps_economics_finance_weather_only():
     fake = FakeKalshi()
     fake.event_pages = [
@@ -138,13 +161,17 @@ def test_category_filter_keeps_economics_finance_weather_only():
             event("KXMENTION-27JAN", "Economics", [market("KXMENTION-T1", "999")], "Fed mentions"),
         ]
     ]
-    markets = kalshi.eligible_markets(client_for(fake), max_markets=10)
-    assert [m["ticker"] for m in markets] == ["KXINX-27JAN-T1", "KXHIGHNY-T1", "KXCPI-27JAN-T1"]
-    assert markets[0]["_event"]["category"] == "Financials"
-    assert "markets" not in markets[0]["_event"]
+    events = kalshi.list_eligible_events(client_for(fake))
+    assert sorted(events) == ["KXCPI-27JAN", "KXHIGHNY-27JAN", "KXINX-27JAN"]
+    assert events["KXINX-27JAN"]["category"] == "Financials"
+    assert "markets" not in events["KXINX-27JAN"]
+    universe, client = fresh_universe(fake)
+    rows = kalshi.select_markets(client, universe, 10, 1_000)
+    assert [m["ticker"] for m in rows] == ["KXINX-27JAN-T1", "KXHIGHNY-T1", "KXCPI-27JAN-T1"]
+    assert rows[0]["_event"]["category"] == "Financials"
 
 
-def test_eligible_markets_skips_inactive_and_honours_cap():
+def test_select_markets_skips_inactive_and_honours_cap():
     fake = FakeKalshi()
     fake.event_pages = [
         [
@@ -160,11 +187,26 @@ def test_eligible_markets_skips_inactive_and_honours_cap():
             )
         ]
     ]
-    markets = kalshi.eligible_markets(client_for(fake), max_markets=2)
-    assert [m["ticker"] for m in markets] == ["B", "C"]
+    universe, client = fresh_universe(fake)
+    assert sorted(universe["markets"]) == ["A", "B", "C"]
+    rows = kalshi.select_markets(client, universe, 2, 1_000)
+    assert [m["ticker"] for m in rows] == ["B", "C"]
 
 
-def test_event_pagination_follows_cursor():
+def test_select_markets_rereads_volumes_and_drops_closed_markets():
+    fake = FakeKalshi()
+    fake.event_pages = [
+        [event("KXCPI-27JAN", "Economics", [market("A", "5"), market("B", "4"), market("C", "1")])]
+    ]
+    universe, client = fresh_universe(fake)
+    fake.markets = {"B": market("B", "50"), "A": market("A", "5", status="closed")}
+    rows = kalshi.select_markets(client, universe, 2, 2_000)
+    assert [m["ticker"] for m in rows] == ["B", "C"]
+    assert "A" not in universe["markets"]
+    assert universe["markets"]["B"]["volume_24h"] == 50.0
+
+
+def test_event_list_pagination_follows_cursor():
     fake = FakeKalshi()
     fake.event_pages = [
         [event("KXA-1", "Economics", [market("A")])],
@@ -172,9 +214,35 @@ def test_event_pagination_follows_cursor():
         [event("KXC-1", "Economics", [market("C")])],
     ]
     client = client_for(fake)
-    markets = kalshi.eligible_markets(client, max_markets=10)
-    assert sorted(m["ticker"] for m in markets) == ["A", "B", "C"]
+    assert sorted(kalshi.list_eligible_events(client)) == ["KXA-1", "KXB-1", "KXC-1"]
     assert client.requests == 3
+
+
+def test_market_refresh_rotates_through_events_in_slices():
+    fake = FakeKalshi()
+    fake.event_pages = [
+        [event(f"KXE{n}-1", "Economics", [market(f"M{n}", str(n))]) for n in range(5)]
+    ]
+    universe, client = fresh_universe(fake, events_batch=2)
+    assert len(universe["markets"]) == 2 and universe["passes"] == 0
+    kalshi.refresh_markets(client, universe, 1_100, 2)
+    assert len(universe["markets"]) == 4 and universe["passes"] == 0
+    kalshi.refresh_markets(client, universe, 1_200, 2)  # wraps: one event twice
+    assert len(universe["markets"]) == 5 and universe["passes"] == 1
+
+
+def test_event_relist_drops_gone_events_and_queues_new_ones_first():
+    fake = FakeKalshi()
+    fake.event_pages = [
+        [event("KXA-1", "Economics", [market("A")]), event("KXB-1", "Economics", [market("B")])]
+    ]
+    universe, client = fresh_universe(fake)
+    fake.event_pages = [
+        [event("KXB-1", "Economics", [market("B")]), event("KXC-1", "Economics", [market("C")])]
+    ]
+    kalshi.refresh_event_list(client, universe, 2_000)
+    assert universe["order"] == ["KXC-1", "KXB-1"] and universe["next"] == 0
+    assert sorted(universe["markets"]) == ["B"]
 
 
 def test_orderbook_snapshot_shape_implied_asks_and_depth():
@@ -306,7 +374,8 @@ def test_cycle_writes_snapshots_trades_metadata_and_manifest(script, tmp_path):
     root = tmp_path / "data" / "kalshi"
     fake = seeded_fake()
     manifest = script.run_cycle(client_for(fake), root, max_markets=10, now=NOW)
-    assert manifest["eligible_markets"] == 2 and manifest["eligible_total"] == 2
+    assert manifest["eligible_markets"] == 2 and manifest["universe_markets"] == 2
+    assert manifest["eligible_events"] == 2 and manifest["events_refreshed"] == 2
     assert manifest["snapshots"] == 2
     assert manifest["trades"] == 3 and manifest["errors"] == []
     snaps = read_lines(next((root / "snapshots").glob("*.jsonl")))
@@ -368,6 +437,7 @@ def test_settlements_recorded_once_for_markets_seen_before(script, tmp_path):
         settlement_value_dollars="0.0000",
     )
     fake.event_pages = [[]]  # the settled market has left the open list
+    script.save_universe(root, kalshi.new_universe())
     second = script.run_cycle(client_for(fake), root, max_markets=10, now=NOW)
     third = script.run_cycle(client_for(fake), root, max_markets=10, now=NOW)
     assert second["settlements"] == 1 and third["settlements"] == 0
@@ -390,7 +460,20 @@ def test_market_list_failure_is_recorded_not_raised(script, tmp_path):
     fake = seeded_fake()
     fake.fail["/events"] = [http_error(404)]
     manifest = script.run_cycle(client_for(fake), root, max_markets=10, now=NOW)
-    assert manifest["eligible_markets"] == 0 and "market list" in manifest["errors"][0]
+    assert manifest["eligible_markets"] == 0 and "event list" in manifest["errors"][0]
+
+
+def test_interrupted_cycle_keeps_written_trades_and_cursors(script, tmp_path):
+    root = tmp_path / "data" / "kalshi"
+    fake = seeded_fake()
+    fake.trades["KXINX-T1"] = [trade("x", "KXINX-T1", "2027-01-02T00:15:00Z")]
+    fake.fail["/markets/KXCPI-T1/orderbook"] = [KeyboardInterrupt()]  # second market
+    with pytest.raises(KeyboardInterrupt):
+        script.run_cycle(client_for(fake), root, max_markets=10, now=NOW)
+    again = script.run_cycle(client_for(fake), root, max_markets=10, now=NOW)
+    ids = [r["trade_id"] for p in (root / "trades").glob("*.jsonl") for r in read_lines(p)]
+    assert sorted(ids) == ["a", "b", "c", "x"] and again["trades"] == 3
+    assert len(read_lines(next((root / "snapshots").glob("*.jsonl")))) == 3
 
 
 def test_cycle_writes_nothing_outside_its_root(script, tmp_path, monkeypatch):
@@ -407,7 +490,7 @@ def test_main_dry_run_writes_nothing(script, tmp_path, capsys):
     fake = seeded_fake()
     assert script.main(["--dry-run", "--root", str(tmp_path / "out")], client_for(fake)) == 0
     out = capsys.readouterr().out
-    assert "KXINX-T1" in out and "book" in out and "trades" in out
+    assert "KXCPI-T1" in out and "book" in out and "trades" in out
     assert not (tmp_path / "out").exists()
 
 

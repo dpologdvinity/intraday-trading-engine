@@ -8,8 +8,9 @@ against the public endpoints: no account, no key, no orders, no real money.
 
 Endpoints used (all under `BASE_URL`):
 
-* `GET /events?status=open&with_nested_markets=true` - events carry the category; markets do
-  not. Paged with a cursor.
+* `GET /events?status=open` - events carry the category; markets do not. Paged with a
+  cursor (about 100 pages of 200 events). Nesting the markets makes each page ten times
+  slower, so markets come from `GET /markets?event_ticker=...&status=open` per event.
 * `GET /markets/{ticker}/orderbook` - current book only: a yes bid ladder and a no bid
   ladder, ascending by price (`orderbook_fp.yes_dollars` / `no_dollars`, `[price, size]`).
 * `GET /markets/trades?ticker=&min_ts=&limit=&cursor=` - newest first, cursor paging.
@@ -175,33 +176,124 @@ def market_record(market: dict[str, Any], event: dict[str, Any]) -> dict[str, An
     }
 
 
-def all_eligible_markets(client: KalshiClient, max_pages: int = 100) -> list[dict[str, Any]]:
-    """Every active, eligible open market, most traded first.
+def list_eligible_events(client: KalshiClient, max_pages: int = 400) -> dict[str, dict[str, Any]]:
+    """Open events in the eligible categories, by event ticker (no nested markets).
 
-    Each row is a market dict with its event under `_event`. Ranking is 24 h volume then
-    open interest then ticker, so the order is deterministic and favours markets where a
-    maker would actually be filled.
+    Listing every open event takes about 100 cheap pages; nesting the markets instead makes
+    each page about ten times slower, so markets are fetched per event later.
     """
-    found: list[dict[str, Any]] = []
-    params = {"status": "open", "with_nested_markets": "true", "limit": 200}
+    events: dict[str, dict[str, Any]] = {}
+    params = {"status": "open", "limit": 200}
     for event in paginate(client, "/events", "events", params, max_pages):
-        if not is_eligible_event(event):
+        if is_eligible_event(event) and event.get("event_ticker"):
+            events[event["event_ticker"]] = {
+                "event_ticker": event["event_ticker"],
+                "series_ticker": event.get("series_ticker"),
+                "category": event.get("category"),
+                "title": event.get("title"),
+            }
+    return events
+
+
+def fetch_event_markets(client: KalshiClient, event_ticker: str) -> list[dict[str, Any]]:
+    """Active open markets of one event."""
+    params = {"event_ticker": event_ticker, "status": "open", "limit": 1000}
+    rows = paginate(client, "/markets", "markets", params, max_pages=10)
+    return [m for m in rows if m.get("status") == "active" and m.get("ticker")]
+
+
+def _market_stats(market: dict[str, Any], event_ticker: str, now_ts: int) -> dict[str, Any]:
+    return {
+        "event": event_ticker,
+        "volume_24h": num(market.get("volume_24h_fp")),
+        "open_interest": num(market.get("open_interest_fp")),
+        "ts": now_ts,
+    }
+
+
+def new_universe() -> dict[str, Any]:
+    """Empty cached universe of eligible events and their markets."""
+    return {"events_ts": 0, "events": {}, "order": [], "next": 0, "passes": 0, "markets": {}}
+
+
+def refresh_event_list(client: KalshiClient, universe: dict[str, Any], now_ts: int) -> None:
+    """Re-list eligible events; new events go first in the refresh order, gone ones drop."""
+    events = list_eligible_events(client)
+    known = set(universe["order"])
+    fresh = [e for e in sorted(events) if e not in known]
+    kept = [e for e in universe["order"] if e in events]
+    universe["order"] = fresh + kept
+    universe["next"] = 0 if fresh else min(universe["next"], len(universe["order"]))
+    universe["events"] = events
+    universe["events_ts"] = now_ts
+    universe["markets"] = {t: m for t, m in universe["markets"].items() if m["event"] in events}
+
+
+def refresh_markets(
+    client: KalshiClient, universe: dict[str, Any], now_ts: int, count: int
+) -> tuple[int, list[str]]:
+    """Re-fetch the markets of the next `count` events in the rotation.
+
+    Returns (events refreshed, errors). A full rotation increments `passes`. A failed event
+    keeps its previous markets and is skipped until the next rotation.
+    """
+    order = universe["order"]
+    errors: list[str] = []
+    if not order:
+        return 0, errors
+    done = 0
+    for _ in range(min(count, len(order))):
+        position = universe["next"] % len(order)
+        event_ticker = order[position]
+        universe["next"] = position + 1
+        if universe["next"] >= len(order):
+            universe["next"] = 0
+            universe["passes"] += 1
+        try:
+            markets = fetch_event_markets(client, event_ticker)
+        except KalshiError as err:
+            errors.append(f"event {event_ticker}: {err}")
             continue
-        for market in event.get("markets") or []:
-            if market.get("status") == "active" and market.get("ticker"):
-                meta = {k: v for k, v in event.items() if k != "markets"}
-                found.append({**market, "_event": meta})
-    found.sort(
+        stale = [t for t, m in universe["markets"].items() if m["event"] == event_ticker]
+        for ticker in stale:
+            del universe["markets"][ticker]
+        for market in markets:
+            universe["markets"][market["ticker"]] = _market_stats(market, event_ticker, now_ts)
+        done += 1
+    return done, errors
+
+
+def select_markets(
+    client: KalshiClient, universe: dict[str, Any], max_markets: int, now_ts: int
+) -> list[dict[str, Any]]:
+    """The `max_markets` most traded active markets, with volumes re-read just now.
+
+    The cached volumes can be hours old, so the top 1.5x candidates are looked up again in
+    batches, inactive ones dropped and the survivors re-ranked by 24 h volume, open
+    interest, ticker (deterministic). Each row is a market dict with its event under
+    `_event`.
+    """
+    if max_markets <= 0:
+        return []
+    cached = sorted(
+        universe["markets"].items(),
+        key=lambda kv: (-kv[1]["volume_24h"], -kv[1]["open_interest"], kv[0]),
+    )
+    pool = [t for t, _ in cached[: max_markets + max_markets // 2]]
+    fresh = fetch_markets(client, pool)
+    rows: list[dict[str, Any]] = []
+    for ticker in pool:
+        market = fresh.get(ticker)
+        if market is None or market.get("status") != "active":
+            universe["markets"].pop(ticker, None)
+            continue
+        event_ticker = universe["markets"][ticker]["event"]
+        universe["markets"][ticker] = _market_stats(market, event_ticker, now_ts)
+        rows.append({**market, "_event": universe["events"].get(event_ticker, {})})
+    rows.sort(
         key=lambda m: (-num(m.get("volume_24h_fp")), -num(m.get("open_interest_fp")), m["ticker"])
     )
-    return found
-
-
-def eligible_markets(
-    client: KalshiClient, max_markets: int, max_pages: int = 100
-) -> list[dict[str, Any]]:
-    """The `max_markets` most traded markets of `all_eligible_markets`."""
-    return all_eligible_markets(client, max_pages)[: max(0, max_markets)]
+    return rows[:max_markets]
 
 
 def _levels(raw: Any, depth: int) -> list[list[float]]:

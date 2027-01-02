@@ -668,8 +668,9 @@ account, no API key and no orders. Order books are not historical on Kalshi, so 
 recorder is the only way to get them; trades and settlements are also kept so one data set
 answers the study's questions.
 
-One invocation is one cycle. It lists open economics, finance and weather markets through
-`hft/ml/kalshi.py`, keeps the 200 most traded, and writes under `data/kalshi/` (git-ignored):
+One invocation is one cycle (about 5 to 10 minutes; the first cycles are longer while the
+universe cache fills). It picks open economics, finance and weather markets through
+`hft/ml/kalshi.py`, keeps the 200 most traded (cached event universe, see the script docstring), and writes under `data/kalshi/` (git-ignored):
 
 | Path | Content |
 | --- | --- |
@@ -678,12 +679,13 @@ One invocation is one cycle. It lists open economics, finance and weather market
 | `settlements/YYYY-MM-DD.jsonl` | Outcomes of markets seen before, by settlement day. |
 | `markets/YYYY-MM-DD.jsonl` | Metadata written once when a market is first seen. |
 | `manifest.jsonl` | One line per cycle: counts, request and retry counts, errors. |
-| `state.json` | Per-market trade cursor and settlement flag (the only state). |
+| `state.json` | Per-market trade cursor and settlement flag. |
+| `universe.json` | Cache of eligible events (re-listed daily) and their markets (a slice refreshed per cycle). |
 
 Requests are limited to two per second with exponential backoff on 429 and 5xx and 20 s
 timeouts. A lock file stops overlapping cycles. A failed request is logged in the manifest
 and the cycle continues. Known limits: the market list is the open-event list at cycle time,
-so a market that closes between cycles loses its last book; a market with more than 3,000
+so a market that closes between cycles loses its last book, the volume ranking of markets outside the top candidates can be hours old; a market with more than 3,000
 trades in 15 minutes is counted in `trade_page_caps` and its oldest trades are skipped; a
 hard kill between writing trades and saving `state.json` can repeat trades, so analysis must
 dedupe on `trade_id`.
