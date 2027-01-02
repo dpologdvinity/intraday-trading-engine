@@ -1,0 +1,124 @@
+{
+  "account_id": "paper-1",
+  "books": {
+    "AAPL": {
+      "account": {
+        "cash": "200",
+        "cash_flows": [],
+        "costs": {
+          "commission": 0,
+          "slippage_bps": 0
+        },
+        "entry_fees": "0",
+        "entry_price": "0",
+        "execution_ids": [],
+        "fills": [],
+        "income": [],
+        "initial_cash": "200",
+        "opened": 0,
+        "opening_notional": "0",
+        "position": "0",
+        "realized_pnl": "0",
+        "roundtrip_pnl": "0",
+        "session_start_equity": "200",
+        "splits": [],
+        "trades": []
+      },
+      "pending": null,
+      "risk": {
+        "breaker_until": 0,
+        "day": null,
+        "day_start": null,
+        "halted": null,
+        "last_session_open": -1,
+        "order_times": [],
+        "peak": null,
+        "permanent_halt": false
+      }
+    },
+    "NVDA": {
+      "account": {
+        "cash": "145.229200",
+        "cash_flows": [],
+        "costs": {
+          "commission": 0,
+          "slippage_bps": 0
+        },
+        "entry_fees": "0",
+        "entry_price": "12.5",
+        "execution_ids": [
+          "local-0"
+        ],
+        "fills": [
+          {
+            "client_order_id": "local",
+            "execution_id": "local-0",
+            "fee": "0",
+            "price": "100",
+            "signed_quantity": "1.547708",
+            "timestamp_ns": 1735830000000000000
+          }
+        ],
+        "income": [],
+        "initial_cash": "300",
+        "opened": 1735830000000000000,
+        "opening_notional": "154.770800",
+        "position": "12.381664",
+        "realized_pnl": "0",
+        "roundtrip_pnl": "0",
+        "session_start_equity": "300",
+        "splits": [
+          {
+            "denominator": "1",
+            "numerator": "8",
+            "source": "SPLIT:20261130000000000::s1-remove",
+            "timestamp_ns": 1735830000000000000
+          }
+        ],
+        "trades": []
+      },
+      "pending": null,
+      "risk": {
+        "breaker_until": 0,
+        "day": null,
+        "day_start": null,
+        "halted": null,
+        "last_session_open": -1,
+        "order_times": [],
+        "peak": null,
+        "permanent_halt": false
+      }
+    }
+  },
+  "cash_anchor": {
+    "broker": "845.229200",
+    "fills": 1,
+    "ledger": "345.229200"
+  },
+  "extra": {
+    "guard": {
+      "day_start": "500",
+      "halted": null,
+      "latched": null,
+      "peak": "500"
+    },
+    "guard_session": {
+      "reason": null,
+      "session": "2025-01-02"
+    },
+    "momentum": {
+      "month": "2025-01",
+      "symbols": [
+        "NVDA"
+      ]
+    }
+  },
+  "identity": "run-a",
+  "income_ids": [],
+  "mode": "broker-paper",
+  "remote_initial_cash": "1000",
+  "split_ids": [
+    "20261130000000000::s1-add",
+    "20261130000000000::s1-remove"
+  ]
+}

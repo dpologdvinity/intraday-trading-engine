@@ -30,6 +30,7 @@ from .fills import SLIPPAGE_BPS, half_spread_bps, simulate_day
 from .models import MINUTE_MODELS, DailyMLP, fit_torch, train_lightgbm
 from .news import read_news
 from .news_features import NEWS_FEATURES, SENTIMENT_FEATURES, news_features, sentiment_features
+from .prices import minute_session_factors, session_factors
 from .universe import UNIVERSE
 
 DEFAULT = {
@@ -324,12 +325,26 @@ class Inputs:
     costs_bp: np.ndarray
     trainable: np.ndarray
     data_hash: str
+    # (D, S) DAILY-basis adjustment factors on `frame.dates` (`hft.ml.prices.session_factors`):
+    # a `1Day` price of session d times factors[d, s] is the traded price per-share costs
+    # are measured on (RL Track B's daily opens). All 1.0 without `1DayRaw`.
+    factors: np.ndarray
+    # symbol -> (n,) MINUTE-basis factors on `store[symbol]`'s rows
+    # (`hft.ml.prices.minute_session_factors`): a minute price of row r times
+    # minute_factors[symbol][r] is the traded price. Separate from `factors` because `1Min`
+    # is not on `1Day`'s adjustment basis (SNDK's minute prices are about 8x its daily ones).
+    minute_factors: dict
     news_x: np.ndarray | None = None  # (D, S, news features), when news was downloaded
     sentiment_x: np.ndarray | None = None  # (D, S, sentiment features), when scored
 
 
 def load_inputs(data_root, symbols=None) -> Inputs:
-    """Daily features and minute arrays, loaded once and shared by many variants."""
+    """Daily features and minute arrays, loaded once and shared by many variants.
+
+    Also the per-session adjustment factors on both bases (daily and minute), so the tick
+    floor is taken at traded prices; sessions without a `1DayRaw` factor are counted on
+    stderr, and a symbol whose minute bars are on another basis than `1Day` is warned once.
+    """
     root = Path(data_root)
     trade_only = {s.ticker for s in UNIVERSE if s.trade_only}
     symbols = list(symbols or [s.ticker for s in UNIVERSE if not s.trade_only])
@@ -362,6 +377,8 @@ def load_inputs(data_root, symbols=None) -> Inputs:
         _costs(symbols),
         np.array([s not in trade_only for s in symbols]),
         data_fingerprint(root),
+        session_factors(root, symbols, frame.dates),
+        {symbol: minute_session_factors(root, symbol, store[symbol]) for symbol in symbols},
         news_x,
         sentiment_x,
     )
@@ -465,7 +482,9 @@ def run_variant(
                 continue
             data = store[symbol]
             prices = data.open[row][data.valid[row]]
-            spread = half_spread_bps(costs_bp[s], float(prices[0])) if len(prices) else costs_bp[s]
+            # The tick floor at the day's first price, traded via the minute-basis factor.
+            first = float(prices[0]) * inputs.minute_factors[symbol][row] if len(prices) else None
+            spread = half_spread_bps(costs_bp[s], first) if first is not None else costs_bp[s]
             if minute_model is None:
                 signal = np.full(390, np.inf)
                 enter = 0.0

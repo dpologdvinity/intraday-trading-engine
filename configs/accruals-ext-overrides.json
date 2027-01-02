@@ -1,0 +1,175 @@
+{
+  "about": "Family J manual identity and CIK decisions (hft.ml.cik_map.load_overrides). Names and SEC registrant data only, decided before any return from the identity-failure and unmatched lists ranked by snapshot weight. identity: the ticker's Tiingo bars belong to the member in these years; cik: the member's SEC registrant in these years; exclude: force an identity failure. Every entry needs a reason.",
+  "identity": [
+    {
+      "ticker": "GOOGL",
+      "years": [
+        2010,
+        2014
+      ],
+      "reason": "Alphabet Inc. is Google's October 2015 holding-company successor (1:1 share exchange); Tiingo's GOOGL history starts at Google's 2004 listing (Google Inc. CIK 1288776, Alphabet CIK 1652044)"
+    },
+    {
+      "ticker": "SLB",
+      "years": [
+        2010,
+        2015
+      ],
+      "reason": "Schlumberger Limited renamed SLB; same registrant CIK 87347 (FSDS names SCHLUMBERGER LIMITED/NV)"
+    },
+    {
+      "ticker": "APA",
+      "years": [
+        2010,
+        2015
+      ],
+      "reason": "APA Corporation became Apache Corporation's holding company in 2021 (1:1 exchange); Tiingo's APA history continues Apache's (Apache CIK 6769)"
+    },
+    {
+      "ticker": "PNC",
+      "years": [
+        2010,
+        2010
+      ],
+      "reason": "the 2010 snapshot name lacks a space ('ServicesGroup'); PNC Financial Services Group, CIK 713676"
+    },
+    {
+      "ticker": "LUMN",
+      "years": [
+        2010,
+        2010
+      ],
+      "reason": "CenturyLink renamed Lumen Technologies in 2020; same registrant CIK 18926 (FSDS CENTURYLINK, INC, former CENTURYTEL INC)"
+    },
+    {
+      "ticker": "ELV",
+      "years": [
+        2015,
+        2015
+      ],
+      "reason": "Anthem renamed Elevance Health in 2022; same registrant CIK 1156039 (the new name first appears on a 2023 10-K, outside FSDS 2009-2022)"
+    },
+    {
+      "ticker": "BXP",
+      "years": [
+        2010,
+        2015
+      ],
+      "reason": "Boston Properties renamed BXP, Inc.; same registrant CIK 1037540"
+    },
+    {
+      "ticker": "GEN",
+      "years": [
+        2010,
+        2015
+      ],
+      "reason": "Symantec renamed NortonLifeLock (2019) and Gen Digital (2022); same registrant CIK 849399"
+    },
+    {
+      "ticker": "BFH",
+      "years": [
+        2014,
+        2015
+      ],
+      "reason": "Alliance Data Systems renamed Bread Financial Holdings in 2022; same registrant CIK 1101215"
+    },
+    {
+      "ticker": "ATI",
+      "years": [
+        2010,
+        2014
+      ],
+      "reason": "Allegheny Technologies renamed ATI Inc.; same registrant CIK 1018963 (the Allegheny Energy row under ATI is a successor-ticker artefact of the snapshot data)"
+    },
+    {
+      "ticker": "CPPRQ",
+      "years": [
+        2010,
+        2013
+      ],
+      "reason": "J.C. Penney renamed Old Copper Company in its 2020 bankruptcy; same registrant CIK 1166126, Tiingo's CPPRQ history is J.C. Penney's"
+    },
+    {
+      "ticker": "RVTY",
+      "years": [
+        2010,
+        2015
+      ],
+      "reason": "PerkinElmer renamed Revvity in 2023; same registrant CIK 31791"
+    },
+    {
+      "ticker": "WBA",
+      "years": [
+        2010,
+        2014
+      ],
+      "reason": "Amendment 1: Walgreens Boots Alliance became Walgreen Co.'s holding company on 2014-12-31 (1:1 share exchange); Tiingo's WBA history continues Walgreen's. The registrant check separates Walgreen (CIK 104207) from WBA (CIK 1618921), as for Google/Alphabet"
+    }
+  ],
+  "cik": [
+    {
+      "ticker": "PNC",
+      "years": [
+        2010,
+        2010
+      ],
+      "cik": 713676,
+      "reason": "the glued snapshot name fails the name match; PNC Financial Services Group"
+    },
+    {
+      "ticker": "LUMN",
+      "years": [
+        2010,
+        2010
+      ],
+      "cik": 18926,
+      "reason": "CenturyLink (CENTURYTEL INC before its 2010 rename); a former-name prefix otherwise matched Bank of Hawaii"
+    },
+    {
+      "ticker": "ATI",
+      "years": [
+        2010,
+        2014
+      ],
+      "cik": 1018963,
+      "reason": "Allegheny Technologies; the Allegheny Energy row under the same ticker ties the name search"
+    },
+    {
+      "ticker": "WBD",
+      "years": [
+        2010,
+        2015
+      ],
+      "cik": 1437107,
+      "reason": "Tiingo's WBD history is Discovery Communications'; the Time Warner rows under WBD are successor-ticker artefacts and tie the name search"
+    },
+    {
+      "ticker": "CTRA",
+      "years": [
+        2014,
+        2015
+      ],
+      "cik": 858470,
+      "reason": "Tiingo's CTRA history is Cabot Oil & Gas (renamed Coterra 2021); the Cimarex row under CTRA is a successor-ticker artefact"
+    },
+    {
+      "ticker": "NLSN",
+      "years": [
+        2013,
+        2014
+      ],
+      "cik": 1492633,
+      "reason": "Nielsen Holdings N.V.; its subsidiary Nielsen Co B.V. files the same 10-K and ties the name search"
+    },
+    {
+      "ticker": "APA",
+      "years": [
+        2016,
+        2021
+      ],
+      "cik": 6769,
+      "reason": "Apache Corporation filed the 10-Ks for the APA stock until APA Corporation's first 10-K (FY2021, filed 2022); the current name 'APA Corporation' otherwise matches only APA Optics (Clearfield)"
+    }
+  ],
+  "exclude": []
+}
