@@ -659,3 +659,46 @@ Fractional limit order acceptance and fee/settlement behavior still need a real
 paper-account integration run. Broker rules and entitlements are checked through
 account/API responses; the code does not embed an obsolete universal $25,000
 intraday-trading assumption.
+
+## Kalshi public recorder
+
+`scripts/kalshi_record.py` records public Kalshi market data for the maker-side study
+(`docs/research/2027-01-02-kalshi-cef-feasibility.md`, section A). It is read-only: no
+account, no API key and no orders. Order books are not historical on Kalshi, so a forward
+recorder is the only way to get them; trades and settlements are also kept so one data set
+answers the study's questions.
+
+One invocation is one cycle. It lists open economics, finance and weather markets through
+`hft/ml/kalshi.py`, keeps the 200 most traded, and writes under `data/kalshi/` (git-ignored):
+
+| Path | Content |
+| --- | --- |
+| `snapshots/YYYY-MM-DD.jsonl` | Top 5 yes and no bid levels, best bid and implied ask, level counts, 24 h volume. |
+| `trades/YYYY-MM-DD.jsonl` | Trades by trade day, deduplicated on `trade_id` across cycles. |
+| `settlements/YYYY-MM-DD.jsonl` | Outcomes of markets seen before, by settlement day. |
+| `markets/YYYY-MM-DD.jsonl` | Metadata written once when a market is first seen. |
+| `manifest.jsonl` | One line per cycle: counts, request and retry counts, errors. |
+| `state.json` | Per-market trade cursor and settlement flag (the only state). |
+
+Requests are limited to two per second with exponential backoff on 429 and 5xx and 20 s
+timeouts. A lock file stops overlapping cycles. A failed request is logged in the manifest
+and the cycle continues. Known limits: the market list is the open-event list at cycle time,
+so a market that closes between cycles loses its last book; a market with more than 3,000
+trades in 15 minutes is counted in `trade_page_caps` and its oldest trades are skipped; a
+hard kill between writing trades and saving `state.json` can repeat trades, so analysis must
+dedupe on `trade_id`.
+
+```bash
+.venv/bin/python scripts/kalshi_record.py --dry-run     # fetch one market, print shapes
+.venv/bin/python scripts/kalshi_record.py               # one cycle (about 4 minutes)
+tmp/start-kalshi-recorder.sh                            # detached loop, every 15 minutes
+kill -TERM "$(cat tmp/kalshi-recorder.pid)"             # stop the loop
+```
+
+Cron line for the owner (not installed by the agent), equivalent to the loop:
+
+```cron
+*/15 * * * * cd ~/git/hft && .venv/bin/python scripts/kalshi_record.py >> tmp/kalshi-recorder.out 2>&1
+```
+
+Use either the loop or the cron line, not both.
