@@ -790,3 +790,22 @@ on 2026-12-30.
   tiers reported separately, at most 40 slow rank-normalised features, ridge and shallow LightGBM,
   a 63-session purge and embargo and capped trials; the review's estimated probability of an L2
   candidate at the gate is about 7% (3-12%), recorded before the family runs.
+
+## 2027-01-02: ML ranker on the extended panel (family L1)
+
+- Idea: the owner asked for machine learning; L1 of the 2027 ML program tests whether a learned
+  ranker beats the accruals rule on family J's survivorship-reduced S&P panel.
+- Method: pre-registered (docs/specs/2027-01-02-ml-ranker-extended-panel-preregistration.md):
+  LightGBM lambdarank (400 trees, depth 6, learning rate 0.03) and a 128-64 MLP on 14
+  fundamental and price features, walk-forward by calendar year 2013-2022 (train from 2010,
+  never refit inside a year), top 25 of the Amendment 1 tradable pool, daily entries, 3x costs,
+  98.75% block bootstrap, DSR at 434 trials, CSCV PBO over 4 trials. Controls: the Amendment 1
+  accruals rule on the same dates, a shuffled-target GBM, point-in-time holding. The MLP was
+  trained on a Colab T4 GPU after the host was CPU-starved (disclosed).
+- Result: all 4 trials fail. Best: ensemble h63 +142.5 bp excess per trade (interval -38.3 to
+  +371.1, DSR 0.37) and GBM h63 +137.0 (-51.2 to +331.3, DSR 0.39); PBO 0.28. The accruals rule
+  on the same dates earns +227.8 (interval +46.1 to +437.7). Pooled rank IC +0.016 to +0.027 for
+  the models against +0.011 for the rule, but the shuffled-target GBM reaches +0.019.
+- Decision: per the pre-registration, the model lever on this data tier stays closed; L2
+  (all-US panel) uses the accruals rule, not a learner, as its baseline. Ledger rows are recorded
+  once by the controller. Results: docs/ml-ranker-extended-panel-results.md.

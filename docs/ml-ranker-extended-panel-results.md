@@ -7,8 +7,13 @@ fundamentals loaders are family J's (`scripts/accruals_extended.py`), the MLP is
 (`hft/ml/ranker.py`). Data (`data/tiingo-long/`, `data/fsds/`) and artifacts
 (`artifacts/l1-ranker/`) stay local.
 
-**Verdict: pending.** The panel, feature and coverage sections below were committed before any
-model was trained. The four trials and the controls run after that commit.
+**Verdict: fail.** All four pre-registered trials fail the ledger rule: every 98.75% interval
+includes zero, and no DSR exceeds 0.39 at 434 trials. PBO across the four is 0.28. The family J
+Amendment 1 accruals rule, scored on the same dates with the same pick construction, beats every
+learner (+227.8 bp excess per trade, interval +46.1 to +437.7). The GBM's rank IC is no better
+than its own shuffled-target null. Per the pre-registration, the model lever on this data tier
+stays closed and L2 uses the rule, not a learner, as its baseline. The panel, feature and
+coverage sections below were committed (f3cb527) before any model was trained.
 
 ## Panel and features
 
@@ -132,18 +137,93 @@ session, and is never refitted inside the year.
 
 ## Results
 
-Pending: the trials and controls run after this commit.
+Entry-day cohorts 2013-2022, top 25 of the tradable pool then the point-in-time mask, 3x costs with
+the half-cent floor on raw prices, 98.75% block-bootstrap interval of the excess per trade, DSR at
+ledger trials + 4 = 434. Excess is the net return per trade minus the point-in-time equal-weight
+holding return over the same window. Net, excess, interval and 3x are basis points per trade.
 
-| row | trades | net | excess | CI low | CI high | 3x | Sharpe | DSR | ledger rule |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| trial `l1-gbm-top25-h63` | pending | | | | | | | | |
-| trial `l1-gbm-top25-h21` | pending | | | | | | | | |
-| trial `l1-mlp-top25-h63` | pending | | | | | | | | |
-| trial `l1-ensemble-top25-h63` | pending | | | | | | | | |
-| control: Amendment 1 accruals rule, hold 63 | pending | | | | | | | | |
-| control: Amendment 1 accruals rule, hold 21 | pending | | | | | | | | |
-| control: shuffled-target GBM, hold 63 | pending | | | | | | | | |
-| control: point-in-time holding, hold 63 | pending | | | | | | | | |
-| control: point-in-time holding, hold 21 | pending | | | | | | | | |
+| row | trades | names a day | net | excess | CI low | CI high | 3x | Sharpe | DSR | ledger rule |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| trial `l1-gbm-top25-h63` | 34,056 | 14.0 | +493.4 | +137.0 | -51.2 | +331.3 | +439.4 | 0.87 | 0.39 | fail |
+| trial `l1-gbm-top25-h21` | 31,709 | 12.8 | +175.1 | +50.0 | -17.9 | +122.7 | +150.8 | 0.81 | 0.32 | fail |
+| trial `l1-mlp-top25-h63` | 33,928 | 14.0 | +450.9 | +94.5 | -83.9 | +310.0 | +404.1 | 0.79 | 0.30 | fail |
+| trial `l1-ensemble-top25-h63` | 33,867 | 13.9 | +498.9 | +142.5 | -38.3 | +371.1 | +448.7 | 0.86 | 0.37 | fail |
+| control: Amendment 1 accruals rule, hold 63 | 37,368 | 15.2 | +584.2 | +227.8 | +46.1 | +437.7 | +539.8 | 1.08 | 0.63 | pass |
+| control: Amendment 1 accruals rule, hold 21 | 38,026 | 15.2 | +187.2 | +62.1 | -4.4 | +132.6 | +163.4 | 0.97 | 0.52 | fail |
+| control: shuffled-target GBM, hold 63 | 35,519 | 14.6 | +401.3 | +44.9 | -80.6 | +185.8 | +352.8 | 0.81 | 0.32 | fail |
+| control: point-in-time holding, hold 63 | 933,633 | 383.5 | +345.3 | -11.2 | -11.2 | -11.2 | +307.7 | 0.98 | 0.52 | fail |
+| control: point-in-time holding, hold 21 | 954,999 | 383.5 | +113.9 | -11.2 | -11.2 | -11.2 | +90.1 | 0.84 | 0.36 | fail |
 
-Rank IC per year, PBO and the verdict: pending.
+PBO (CSCV, per session, the four trials only): 0.28. Controls are not trials and are not in the
+PBO or the trial count. The holding control's excess is its own entry and exit cost against the
+gross holding benchmark, so its interval is a single point. A day holds fewer than 25 names
+because non-members that rank high are removed by the mask, as in Amendment 1.
+
+Reproduction check, run before any trial was scored: the Amendment 1 hold-63 rule on 2010-2022
+reproduced its recorded summary exactly (51,961 trades, +183.8 bp excess, interval +42.2 to
++358.7, 3x +515.3, Sharpe 1.03).
+
+Excess per trade by test year (bp):
+
+| trial | 2013 | 2014 | 2015 | 2016 | 2017 | 2018 | 2019 | 2020 | 2021 | 2022 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `l1-gbm-top25-h63` | +132 | +0 | -286 | +435 | +203 | -152 | +128 | +728 | +529 | -515 |
+| `l1-gbm-top25-h21` | +34 | +46 | -39 | +175 | +1 | -39 | +111 | +207 | +79 | -89 |
+| `l1-mlp-top25-h63` | -259 | +77 | -317 | +412 | -57 | +101 | +202 | +905 | +57 | -274 |
+| `l1-ensemble-top25-h63` | -176 | +87 | -308 | +513 | +74 | +104 | +207 | +920 | +232 | -359 |
+
+### Rank IC per year
+
+Mean per-date Spearman correlation of the score with the hold's excess target over member rows of
+the test year. The accruals rule's score is one minus its accruals percentile, on rows with a
+value. "On accruals rows" restricts a model to the rows the rule scores.
+
+| score | 2013 | 2014 | 2015 | 2016 | 2017 | 2018 | 2019 | 2020 | 2021 | 2022 | all |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GBM h63 | -0.053 | +0.014 | -0.022 | +0.065 | +0.020 | +0.054 | +0.023 | +0.168 | +0.028 | -0.062 | +0.026 |
+| GBM h63, accruals rows | -0.055 | +0.009 | -0.033 | +0.065 | +0.016 | +0.053 | +0.030 | +0.170 | +0.031 | -0.065 | +0.024 |
+| GBM h21 | -0.010 | +0.003 | -0.040 | +0.052 | +0.002 | +0.033 | +0.042 | +0.087 | +0.036 | -0.054 | +0.016 |
+| MLP h63 | -0.100 | +0.072 | -0.032 | +0.017 | -0.026 | +0.078 | +0.020 | +0.099 | +0.044 | +0.036 | +0.021 |
+| ensemble h63 | -0.089 | +0.054 | -0.029 | +0.046 | -0.008 | +0.078 | +0.026 | +0.153 | +0.045 | -0.016 | +0.027 |
+| shuffled-target GBM h63 | +0.040 | -0.027 | -0.043 | +0.080 | +0.020 | +0.007 | +0.007 | +0.131 | -0.014 | -0.027 | +0.019 |
+| accruals rule h63 | -0.001 | +0.035 | -0.005 | -0.039 | -0.004 | +0.081 | -0.006 | +0.030 | +0.006 | +0.009 | +0.011 |
+| accruals rule h21 | -0.007 | +0.033 | -0.014 | -0.015 | +0.000 | +0.039 | +0.004 | +0.015 | +0.001 | +0.010 | +0.007 |
+
+- The models' pooled IC (+0.016 to +0.027) is above the accruals rule's (+0.011), but the GBM trained
+  on labels permuted within each date reaches +0.019. A function of these features fitted to noise
+  already correlates with the target, mostly in 2016 and 2020. The learned part of the GBM's IC
+  is about +0.007, inside year-to-year noise.
+- Higher IC over the whole member cross-section does not translate into better top-25 picks: the
+  rule's top names earn +227.8 bp excess, the best learner +142.5.
+- The GBM's largest gain shares are dollar-volume rank (15%) and 63-day volatility (14%), then the
+  gross-profit and accruals percentiles (10% and 9%). The h21 GBM leads with volatility (14%).
+- The MLP's best epoch is the second (index 1) in 27 of 30 fits and the third in the other
+  three: validation error rises after one or two passes, so the network learns little beyond a
+  near-linear fit.
+
+### Disclosures
+
+- The first training run was killed by a session restart while the MLP was in its 2019 fold. The
+  GBM h63, GBM h21 and shuffled runs had finished and were kept. The MLP writes nothing until all
+  folds finish, so it was rerun from scratch.
+- The MLP reruns on this host were starved of CPU by unrelated jobs (load near 40 on 10 cores;
+  OpenMP threads made it worse). The scored MLP was trained on a Colab T4 GPU
+  (`train-mlp --device cuda`, same code commit, hyperparameters, seeds, panel and walk-forward),
+  not on the CPU as the plan said. GPU arithmetic is not bit-identical to CPU, so the MLP scores
+  may differ from a CPU run in the last digits. No CPU MLP output was scored or kept.
+- `train-mlp --years` and `merge-mlp` were added to split folds across processes; a test shows the
+  merged parts equal one full walk-forward. The scored run did not use them.
+- Nothing after 2022-12-30 was read. The holdout and test years stay unread. Ledger rows are
+  recorded once by the controller (`summarize --record`), not by this run.
+
+## Reproduce
+
+```bash
+taskset -c 0-3,6-9 .venv/bin/python scripts/ml_ranker_extended.py features
+taskset -c 0-3,6-9 .venv/bin/python scripts/ml_ranker_extended.py train-gbm --model gbm-h63
+taskset -c 0-3,6-9 .venv/bin/python scripts/ml_ranker_extended.py train-gbm --model gbm-h21
+taskset -c 0-3,6-9 .venv/bin/python scripts/ml_ranker_extended.py train-gbm --model shuffled-h63
+.venv/bin/python scripts/ml_ranker_extended.py train-mlp --device cuda   # or --threads 1 on CPU
+taskset -c 0-3,6-9 .venv/bin/python scripts/ml_ranker_extended.py run
+.venv/bin/python scripts/ml_ranker_extended.py summarize --expected 4
+```
