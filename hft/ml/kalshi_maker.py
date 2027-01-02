@@ -513,13 +513,24 @@ def random_fills(
     """
     opens = np.array([m.open_ts + FIRST_HOUR for m in markets])
     lasts = np.array([m.ts[-1] if len(m.ts) else -np.inf for m in markets])
+    by_open = np.argsort(opens, kind="stable")
+    sorted_opens = opens[by_open]
     pseudo, fills = [], []
     for i in picks:
         b = bids[i]
-        pool = np.nonzero((opens <= b.start_ts) & (lasts > b.start_ts))[0]
-        if not len(pool):
+        prefix = int(np.searchsorted(sorted_opens, b.start_ts, side="right"))
+        if not prefix:
             continue
-        mi = int(rng.choice(pool))
+        # rejection sampling from the markets already open; exact uniform over the pool
+        draws = by_open[rng.integers(0, prefix, size=256)]
+        ok = draws[lasts[draws] > b.start_ts]
+        if len(ok):
+            mi = int(ok[0])
+        else:
+            pool = by_open[:prefix][lasts[by_open[:prefix]] > b.start_ts]
+            if not len(pool):
+                continue
+            mi = int(rng.choice(pool))
         m = markets[mi]
         side = 1 if rng.random() < 0.5 else -1
         lo = int(np.searchsorted(m.ts, b.start_ts, side="right"))
