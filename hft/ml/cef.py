@@ -595,7 +595,9 @@ def _implied_nav_growth(
     """NAV total-return growth implied by the price: adjusted price growth divided by the
     growth of the raw price/NAV ratio. Raw prices and raw NAVs split together, so the result
     is split-free; Tiingo's adjusted NAV is not (it ignores the 2020 reverse splits of
-    several MLP funds)."""
+    several MLP funds). Approximation: distributions are reinvested at the price, not at
+    NAV, so for a fund at a discount d the NAV return is overstated by about the
+    distribution yield times |d| / (1 + d)."""
     with np.errstate(divide="ignore", invalid="ignore"):
         price = filled["adj"][exit_, cols] / filled["adj"][entry, cols]
         ratio_in = filled["close"][entry, cols] / filled["nav"][entry, cols]

@@ -361,3 +361,40 @@ def test_nav_return_is_split_free_and_splits_into_discount_change():
     assert cef.nav_returns(panel, trade)[0] == pytest.approx(0.0, abs=1e-12)
     sig = _signals(np.full((days, 1), -0.5))
     assert cef.basket_returns(panel, sig, trade, nav=True)[0] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_signals_do_not_change_when_the_panel_is_truncated(monkeypatch):
+    monkeypatch.setattr(cef, "MIN_NAV_SESSIONS", 20)
+    rng = np.random.default_rng(7)
+    days, names = 200, 3
+    nav = 10 * np.exp(np.cumsum(rng.normal(0, 0.005, (days, names)), axis=0))
+    close = nav * (1 - 0.08 + 0.02 * rng.standard_normal((days, names)))
+    volume = rng.uniform(1e3, 1e6, (days, names))
+    full = cef.panel_signals(_panel(close, nav, volume=volume), window=20)
+    cut = 120
+    part = cef.panel_signals(_panel(close[:cut], nav[:cut], volume=volume[:cut]), window=20)
+    for name in ("z", "relative", "eligible", "half_spread_bp"):
+        np.testing.assert_array_equal(getattr(part, name), getattr(full, name)[:cut])
+
+
+def test_exit_cost_uses_the_tier_of_the_day_before_the_exit():
+    days = 30
+    close = np.full((days, 1), 10.0)
+    panel = _panel(close, close * 1.1)
+    sig = _signals(np.full((days, 1), -0.5))
+    sig.half_spread_bp[:, 0] = 15.0
+    sig.half_spread_bp[19, 0] = 25.0  # the tier known on the day before the exit row 20
+    net = cef.trade_returns(panel, sig, [cef.Trade(4, 5, 20, 0, "z")])
+    assert net[0] == pytest.approx(-(15e-4 + 25e-4))
+
+
+def test_basket_keeps_a_delisted_funds_last_close():
+    days = 30
+    close = np.full((days, 2), 10.0)
+    close[10, 1] = 8.0  # fund 1 falls 20% and stops trading after row 10
+    close[11:, 1] = np.nan
+    close[20:, 0] = 11.0
+    panel = _panel(close, np.full((days, 2), 11.0))
+    sig = _signals(np.full((days, 2), -0.5), last_row=[days - 1, 10])
+    basket = cef.basket_returns(panel, sig, [cef.Trade(4, 5, 25, 0, "z")])
+    assert basket[0] == pytest.approx((0.10 - 0.20) / 2)

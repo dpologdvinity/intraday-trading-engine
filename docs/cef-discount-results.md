@@ -223,14 +223,17 @@ covers the tail.
 - Discount d(t) = raw close / raw NAV - 1, with the day rules above.
 - z(t) = (d(t) - mean) / standard deviation of the valid d over the 252 sessions ending at t,
   ddof 1.
-- Eligible on t: at least 252 valid NAVs so far, at most 10% of the trailing 252 sessions
-  missing, and d(t) valid.
+- Eligible on t: at least 252 positive NAV rows so far (stale and spike days count toward this
+  history), at most 10% of the trailing 252 sessions missing, and d(t) valid.
 - Execution: a signal on t fills at the close of t+1, because NAVs post after midnight. The
   fill needs a positive close and positive volume; a zero-volume exit waits for the next traded
   close. A fund that stops trading leaves at its last close.
 - Costs per side: 15 bp, or 25 bp when the trailing 63-session dollar volume through t is below
   $20 million (a sum over 63 sessions, about $317,000 a day). Each side is raised to half a
-  cent at the traded price. No slippage is added; the spec lists none.
+  cent at the traded price. No slippage is added; the spec lists none. Read as a 63-session
+  average instead, the $20 million test would put 99.97% of eligible fund-days in the 25 bp
+  tier, against about 22% under the sum. Costs would be higher; the 3x check already exceeds
+  that tier.
 - Returns use Tiingo's adjusted close, so distributions are reinvested.
 - Rules 1-3 (threshold): at most 10 open funds and at most 3 per sector group. Candidates are
   taken most negative z first. Exit at the close after the first day with z >= 0, or at the
@@ -246,7 +249,8 @@ covers the tail.
   dropped and counted.
 - Statistics: hold = the rule's maximum hold for annualisation and the bootstrap block. The
   98.75% moving-block bootstrap runs on the pooled difference to the basket. The 3x check is
-  the pooled mean net at 3x costs (`per_fold_3x=False`, as the spec's "3x > 0"). Deflated
+  the harness's `net_bp_3x`, the mean of the per-year 3x means (`per_fold_3x=False`, as the
+  spec's "3x > 0"). Deflated
   Sharpe at ledger trials + 4, in the ledger form and the full form. CSCV PBO runs across the 4
   trials on the per-session basis, because the holds differ.
 - Pass: interval low > 0, 3x > 0 and excess over the basket > 0. Candidate: pass, ledger-form
@@ -329,7 +333,11 @@ without rescoring the trials.
 | cef-rank-top10-h63 | +172.7 | +69.9 | +143.9 | +135.6 | +28.9 | -65.7 | +94.6 |
 
 The excess comes from the discount closing, as the spec requires, not from NAV drift: the
-funds bought at wide discounts have weaker NAVs than the basket. Costs of about 34 bp per round
+funds bought at wide discounts have weaker NAVs than the basket. The implied NAV return is an
+approximation. Distributions are reinvested at the price, not at NAV, so for a fund bought at
+a discount it overstates the NAV return by roughly the distribution yield times
+|discount| / (1 + discount). The NAV excess is therefore if anything too high and the
+discount change too low, which strengthens this reading. Costs of about 34 bp per round
 trip take most of the gross excess of 29 to 89 bp.
 
 **Random entries matched by date, count and hold** (20 seeded draws; per-trade excess after
@@ -356,8 +364,12 @@ because a 63-day block does not fit one year):
 | cef-z15-h63 | 35 | -79.4 | +197.0 | +50.8 to +319.1 | 11 |
 | cef-rank-top10-h63 | 9 | -557.7 | +38.9 | -15.8 to +77.8 | 3 |
 
-In 2022 the threshold rules lost less than the basket. These intervals come from 9 to 35
-clustered entry days and are information only.
+In 2022 every rule beat the basket. Two threshold rules lost money and cef-z2-h126 gained.
+These intervals come from 9 to 35 clustered entry days and are information only. The run drops
+the positions still open on 2022-12-30 (10, 10, 10 and 30). A review check valued them at
+that day's close. Their excess was +479, +190, +112 and -36 bp per trade, so dropping them
+does not flatter the trials. It does move the 2022 figures: cef-z2-h63 per-trade excess goes
+from +176 to +242 bp, and cef-z2-h126 from +418 to +337 bp.
 
 **Activist campaigns:** not run. No free list of activist campaigns against closed-end funds
 was found; the spec allows this to be disclosed instead.
