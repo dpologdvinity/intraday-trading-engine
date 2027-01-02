@@ -267,19 +267,19 @@ def fit_gbm(x: np.ndarray, y: np.ndarray, seed: int, *, threads: int = 1):
     return lgb.train(params, data, num_boost_round=GBM_PARAMS["num_boost_round"])
 
 
-def _mlp(inputs: int):
-    """The fixed two-layer MLP (64, 64) with dropout 0.2."""
+def _mlp(inputs: int, hidden: Sequence[int] = (MLP_HIDDEN, MLP_HIDDEN)):
+    """The fixed MLP: ReLU hidden layers of `hidden` widths, dropout 0.2 after each.
+
+    The default (64, 64) is family G's network; family L1 passes (128, 64).
+    """
     from torch import nn
 
-    return nn.Sequential(
-        nn.Linear(inputs, MLP_HIDDEN),
-        nn.ReLU(),
-        nn.Dropout(MLP_DROPOUT),
-        nn.Linear(MLP_HIDDEN, MLP_HIDDEN),
-        nn.ReLU(),
-        nn.Dropout(MLP_DROPOUT),
-        nn.Linear(MLP_HIDDEN, 1),
-    )
+    layers: list = []
+    width = inputs
+    for size in hidden:
+        layers += [nn.Linear(width, size), nn.ReLU(), nn.Dropout(MLP_DROPOUT)]
+        width = size
+    return nn.Sequential(*layers, nn.Linear(width, 1))
 
 
 def fit_mlp(
@@ -290,17 +290,20 @@ def fit_mlp(
     seed: int,
     *,
     device: str = "cpu",
+    hidden: Sequence[int] = (MLP_HIDDEN, MLP_HIDDEN),
+    batch_size: int = MLP_BATCH,
 ) -> tuple[object, dict]:
     """Train the MLP on (x, y) with MSE and Adam for up to `MLP_EPOCHS` epochs.
 
     Early stopping: the weights of the epoch with the lowest validation MSE on
     (x_val, y_val) (the last training year) are kept. Returns the model and a log.
+    `hidden` and `batch_size` default to family G's fixed (64, 64) and 256.
     """
     import torch
 
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
-    model = _mlp(x.shape[1]).to(device)
+    model = _mlp(x.shape[1], hidden).to(device)
     optimiser = torch.optim.Adam(model.parameters(), lr=MLP_LR)
     xt = torch.as_tensor(x, dtype=torch.float32, device=device)
     yt = torch.as_tensor(y, dtype=torch.float32, device=device)
@@ -310,8 +313,8 @@ def fit_mlp(
     for epoch in range(MLP_EPOCHS):
         model.train()
         order = rng.permutation(len(x))
-        for start in range(0, len(order), MLP_BATCH):
-            batch = torch.as_tensor(order[start : start + MLP_BATCH], device=device)
+        for start in range(0, len(order), batch_size):
+            batch = torch.as_tensor(order[start : start + batch_size], device=device)
             optimiser.zero_grad()
             loss = torch.mean((model(xt[batch]).squeeze(-1) - yt[batch]) ** 2)
             loss.backward()
