@@ -466,8 +466,10 @@ def test_summarize_full_dsr_reports_both_numbers_and_gates_on_the_full_one(tmp_p
     assert s["deflated_sharpe"] == pytest.approx(
         deflated_sharpe(s["mean_sharpe"], count, s["days"])
     )
+    # Hold 21: per-cohort Sharpe and moments, 252/21 periods a year, days/21 observations.
+    assert s["hold"] == 21
     assert s["deflated_sharpe_full"] == pytest.approx(
-        deflated_sharpe_full(s["mean_sharpe"], s["days"], skew, kurt, count)
+        deflated_sharpe_full(s["mean_sharpe"], s["days"] / 21, skew, kurt, count, 252 / 21)
     )
     assert s["dsr_basis"] == "full"
     (row,) = parse_ledger(ledger)
@@ -491,3 +493,73 @@ def test_summarize_full_dsr_reports_both_numbers_and_gates_on_the_full_one(tmp_p
 def test_summarize_rejects_an_unknown_dsr_mode(tmp_path):
     with pytest.raises(ValueError, match="dsr"):
         wave2_summarize(tmp_path, method="rank", expected=1, ledger=tmp_path / "l.md", dsr="x")
+
+
+def _shaped(out, name, values, hold):
+    """One fold per year of `values` (already shaped), holding 0, trades = values."""
+    folds, dates = {}, []
+    for k, year in enumerate((2019, 2020)):
+        part = values[k * len(values) // 2 : (k + 1) * len(values) // 2]
+        folds[year] = FoldResult(part, np.zeros_like(part), part, part)
+        dates += [f"{year}-{1 + i // 28 % 12:02d}-{1 + i % 28:02d}" for i in range(len(part))]
+    config = {"method": "rank", "name": name}
+    write_variant(out, name, config, folds, values, np.array(dates), hold=hold)
+
+
+def test_full_dsr_penalises_fat_left_tails_on_a_hold_21_cohort_series(tmp_path, monkeypatch):
+    from hft.ml.evaluate import deflated_sharpe_full
+
+    monkeypatch.setattr(wave2, "ledger_trials", lambda path: 0)
+    rng = np.random.default_rng(7)
+    normal = rng.normal(size=1000)
+    fat = -rng.standard_t(3, size=1000) - rng.exponential(1.0, 1000)  # left-skewed, fat
+    full = {}
+    for name, raw in (("normal", normal), ("fat", fat)):
+        z = (raw - raw.mean()) / raw.std(ddof=1)
+        values = 0.004 + 0.02 * z  # identical mean and sd -> identical Sharpe
+        out = tmp_path / name
+        _shaped(out, name, values, hold=21)
+        (s,) = wave2_summarize(out, method="rank", expected=1, dsr="full")["variants"].values()
+        full[name] = s
+    assert full["normal"]["mean_sharpe"] == pytest.approx(full["fat"]["mean_sharpe"])
+    assert full["fat"]["skew"] < -0.5 and full["fat"]["kurtosis"] > 6
+    assert full["normal"]["deflated_sharpe_full"] > 0.5
+    gap = full["normal"]["deflated_sharpe_full"] - full["fat"]["deflated_sharpe_full"]
+    # The per-day basis (Sharpe / sqrt(252) over every overlapping day) hides most of it.
+    f, n = full["fat"], full["normal"]
+    per_day = deflated_sharpe_full(
+        n["mean_sharpe"], n["days"], n["skew"], n["kurtosis"], 1
+    ) - deflated_sharpe_full(f["mean_sharpe"], f["days"], f["skew"], f["kurtosis"], 1)
+    assert gap > 0.02 and gap > 2 * per_day
+
+
+def test_full_dsr_hold_1_is_the_plain_function_and_normal_moments_track_the_old_dsr():
+    from hft.ml.evaluate import deflated_sharpe, deflated_sharpe_full
+
+    assert wave2.full_dsr(1.2, 800, 1, -0.4, 6.0, 50) == pytest.approx(
+        deflated_sharpe_full(1.2, 800, -0.4, 6.0, 50)
+    )
+    for sharpe, days, trials in ((1.0, 1000, 430), (1.3, 1500, 430), (0.8, 800, 100)):
+        assert wave2.full_dsr(sharpe, days, 21, 0.0, 3.0, trials) == pytest.approx(
+            deflated_sharpe(sharpe, trials, days), abs=0.02
+        )
+    assert wave2.full_dsr(1.0, 30, 21, 0.0, 3.0, 10) == 0.0  # < 2 effective observations
+
+
+def test_full_dsr_meta_control_gain_uses_the_full_basis(tmp_path, monkeypatch):
+    from hft.ml.evaluate import return_moments
+
+    _write(tmp_path, "meta-a", {"method": "meta", "k": 1}, 0.002, 3)
+    (vid,) = [d.name for d in tmp_path.iterdir() if d.is_dir()]
+    path = tmp_path / vid / "summary.json"
+    summary = json.loads(path.read_text())
+    summary |= {"control_sharpe": 0.5, "control_days": 200, "base_passed": True}
+    path.write_text(json.dumps(summary))
+    result = wave2_summarize(
+        tmp_path, method="meta", expected=1, ledger=tmp_path / "l.md", dsr="full"
+    )
+    s = result["variants"][vid]
+    skew, kurt = return_moments(wave2._pooled_active(tmp_path / vid))
+    control = wave2.full_dsr(0.5, 200, 21, skew, kurt, result["trials"])
+    assert s["control_moments"] == "variant"
+    assert s["control_dsr_gain"] == pytest.approx(s["deflated_sharpe_full"] - control)

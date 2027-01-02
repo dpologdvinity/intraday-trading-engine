@@ -40,8 +40,9 @@ ACTIVE days (at least one entry), exactly like the harness's `_daily_means` seri
   PBO < 0.5 over the complete variant set;
 - `wave2_summarize(dsr="full")` (evaluation conventions v2, families pre-registered from
   2027-01-03): each variant also gets `skew`, `kurtosis` (Pearson) of its pooled active-day
-  series and `deflated_sharpe_full` (`hft.ml.evaluate.deflated_sharpe_full`, same trials,
-  days and 252-day annualisation as `deflated_sharpe`); the candidate gate and the ledger
+  series and `deflated_sharpe_full` (`full_dsr`: per-cohort Sharpe and moments, periods per year
+  252 / hold, effective observations days / hold for overlapping cohorts; the meta
+  control's gain uses the same basis); the candidate gate and the ledger
   row's DSR cell use the full value, and the cell also prints the normal one. The default
   `dsr="normal"` writes exactly what earlier families wrote.
 """
@@ -331,8 +332,30 @@ def _dsr_cell(summary: dict, trials: int) -> str:
     return f"{summary['deflated_sharpe']:.2f} ({trials} trials)"
 
 
+def full_dsr(sharpe: float, days: int, hold: int, skew: float, kurt: float, trials: int) -> float:
+    """Full deflated Sharpe of a pooled cohort series, on the cohort's own period basis.
+
+    `sharpe` is `cohort_sharpe` (annualised by `sqrt(252 / hold)`) and `skew`/`kurt` are
+    moments of the same per-cohort values, so the per-period Sharpe is the per-cohort one
+    (`periods_per_year = 252 / hold`). Cohorts entered on consecutive days overlap by
+    `hold - 1` sessions, so the observation count is the effective `days / hold`
+    (non-overlapping cohorts), not `days`. For `hold = 1` this is exactly
+    `deflated_sharpe_full(sharpe, days, skew, kurt, trials)`; with normal moments and
+    `hold > 1` it stays within about 0.01 of `deflated_sharpe` (which deflates the
+    per-day Sharpe `sharpe / sqrt(252)` over `days`). 0.0 below two effective observations.
+    """
+    n_eff = days / max(hold, 1)
+    if n_eff < 2:
+        return 0.0
+    return deflated_sharpe_full(sharpe, n_eff, skew, kurt, trials, TRADING_DAYS / max(hold, 1))
+
+
 def _pooled_active(folder: Path) -> np.ndarray:
-    """The variant's pooled out-of-sample values on active days (the DSR's series)."""
+    """The variant's pooled out-of-sample values on active days (the DSR's series).
+
+    Older artifacts without `oos-active.npy` fall back to every finite value: their idle
+    days (value 0) then count as observations, which shrinks the moments' tails a little.
+    """
     daily = np.load(folder / "oos-daily.npy")
     path = folder / "oos-active.npy"
     return daily[np.load(path)] if path.exists() else daily[np.isfinite(daily)]
@@ -420,23 +443,30 @@ def wave2_summarize(
         )
     for v, s in summaries.items():
         s["deflated_sharpe"] = deflated_sharpe(s["mean_sharpe"], count, s["days"])
-        if "control_sharpe" in s:  # meta: the control gain at the final trial count
-            s["control_dsr_gain"] = s["deflated_sharpe"] - deflated_sharpe(
-                s["control_sharpe"], count, s["control_days"]
-            )
-            s["control_passed_gate"] = bool(s["control_dsr_gain"] > 0)
-            s["passed"] = bool(s.get("base_passed", s["passed"]) and s["control_passed_gate"])
         gate_value = s["deflated_sharpe"]
         if dsr == "full":
+            hold = int(s.get("hold", HOLD))
             skew, kurt = return_moments(_pooled_active(out / v))
             s["skew"], s["kurtosis"] = skew, kurt
-            s["deflated_sharpe_full"] = (
-                deflated_sharpe_full(s["mean_sharpe"], s["days"], skew, kurt, count)
-                if s["days"] >= 2
-                else 0.0
+            s["deflated_sharpe_full"] = full_dsr(
+                s["mean_sharpe"], s["days"], hold, skew, kurt, count
             )
             s["dsr_basis"] = "full"
             gate_value = s["deflated_sharpe_full"]
+        if "control_sharpe" in s:  # meta: the control gain at the final trial count
+            if dsr == "full":
+                # The control series is not stored; its moments default to the variant's.
+                c_skew = s.get("control_skew", s["skew"])
+                c_kurt = s.get("control_kurtosis", s["kurtosis"])
+                s["control_moments"] = "control" if "control_skew" in s else "variant"
+                control = full_dsr(
+                    s["control_sharpe"], s["control_days"], hold, c_skew, c_kurt, count
+                )
+            else:
+                control = deflated_sharpe(s["control_sharpe"], count, s["control_days"])
+            s["control_dsr_gain"] = gate_value - control
+            s["control_passed_gate"] = bool(s["control_dsr_gain"] > 0)
+            s["passed"] = bool(s.get("base_passed", s["passed"]) and s["control_passed_gate"])
         s["candidate"] = bool(
             s["passed"] and gate_value >= DSR_GATE and value is not None and value < PBO_LIMIT
         )

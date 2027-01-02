@@ -79,7 +79,7 @@ def expected_max_sharpe(trials: int, variance: float) -> float:
 
 def deflated_sharpe_full(
     sharpe: float,
-    n_obs: int,
+    n_obs: float,
     skew: float,
     kurt: float,
     trials: int,
@@ -90,7 +90,9 @@ def deflated_sharpe_full(
     """Full deflated Sharpe ratio (Bailey and Lopez de Prado 2014, equation 2).
 
     `sharpe` is annualised; the per-period Sharpe is `sr = sharpe / sqrt(periods_per_year)`.
-    `n_obs` is the number of return observations, `skew` their skewness and `kurt` their
+    `n_obs` is the number of independent return observations (an effective, possibly
+    fractional, count for overlapping returns; see `hft.ml.wave2.full_dsr`), `skew` their
+    skewness and `kurt` their
     Pearson kurtosis (3 for normal returns, NOT excess kurtosis); see `return_moments`.
     The result is
 
