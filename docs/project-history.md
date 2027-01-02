@@ -839,9 +839,10 @@ on 2026-12-30.
   tier A unchanged) was fixed before any return and is run next to the literal set.
 - Result: all 12 trials fail in both sets. The best ledger DSR is 0.07 at 446 trials, and
   the 8-model PBO is 0.47 (literal) and 0.72 (amend1). The IC gate passes for LightGBM tier
-  A h21 (t 3.10) and for three Amendment 1 tier-B models (t up to 4.07). The IC lives in the
-  bottom deciles, and a long-only top decile earns +4 to +43 bp per hold before costs.
-  Accruals IC is negative in both tiers.
+  A h21 (t 3.10) and for three Amendment 1 tier-B models (t up to 4.12). Most of the IC
+  spread sits in the bottom deciles. The gate-passing models' top decile earns +4 bp (tier A)
+  to +43 bp (tier B) per hold before costs of 12-42 bp per round trip. Accruals IC is
+  negative in both tiers.
 - Decision: the model lever fails on this panel as a long-only book. The L5 condition (an IC
   gate passed) is met only narrowly and goes to the controller. No small-cap accruals sleeve
   follows. Results: docs/l2-all-us-ranker-results.md.

@@ -9,8 +9,8 @@ Artifacts: `artifacts/l2-all-us/` (git-ignored).
 equal-weight holding by a margin the interval can separate from zero. The best ledger DSR is
 0.07 at 446 trials. The rank-IC gate (year-block t >= 3) passes for one pre-registered model
 (LightGBM, tier A, hold 21: t 3.10). Under Amendment 1 it also passes for three tier-B
-models. Their IC comes from the bottom deciles, which a long-only top-decile book does not
-hold. The coverage sections below were committed before any return was computed
+models (t up to 4.12). Most of their IC spread comes from the bottom deciles, the names they expect to
+lose, which a long-only book does not hold. The coverage sections below were committed before any return was computed
 (commit 16c552c). The results follow them.
 
 ## Data and universe
@@ -170,7 +170,8 @@ whatever its book did.
 
 The `literal` set is the 12 trials as pre-registered. The `amend1` set keeps tier A and
 replaces the tier-B trials with their Amendment 1 versions. The controller chooses the set
-to record. In the literal set, tier B holds 2-5 names per rebalance, and only in 2020-2022.
+to record. "Names" is the mean count held at the rebalances that hold anything. In the
+literal set, tier B has names only from late 2020 on, so most of its folds are idle.
 
 ### Trial set `literal` (446 trials; PBO over the 8 model trials 0.47, over all 12 0.56)
 
@@ -178,16 +179,16 @@ to record. In the literal set, tier B holds 2-5 names per rebalance, and only in
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | l2-ridge-A-h63 | 245 | 5,143 | +3.86 | +0.28 | -2.23 .. +2.68 | +3.57 | 0.54 | 0.07 | 0.07 | +0.045 | 1.52 | IC gate fail |
 | l2-ridge-A-h21 | 190 | 8,754 | +3.13 | -0.45 | -2.90 .. +1.95 | +2.55 | 0.42 | 0.03 | 0.04 | +0.024 | 1.59 | IC gate fail |
-| l2-ridge-B-h63 | 3 | 119 | +0.05 | +0.97 | -13.35 .. +15.54 | -0.94 | 0.01 | 0.00 | 0.00 | +0.150 | n/a | IC gate fail |
-| l2-ridge-B-h21 | 2 | 126 | +1.64 | +2.56 | -11.50 .. +16.92 | +0.40 | 0.27 | 0.00 | 0.00 | +0.073 | n/a | IC gate fail |
+| l2-ridge-B-h63 | 23 | 119 | +0.05 | +0.97 | -13.35 .. +15.54 | -0.94 | 0.01 | 0.00 | 0.00 | +0.150 | n/a | IC gate fail |
+| l2-ridge-B-h21 | 18 | 126 | +1.64 | +2.56 | -11.50 .. +16.92 | +0.40 | 0.27 | 0.00 | 0.00 | +0.073 | n/a | IC gate fail |
 | l2-lightgbm-A-h63 | 238 | 5,196 | +3.44 | -0.14 | -1.98 .. +1.84 | +3.12 | 0.40 | 0.03 | 0.03 | +0.035 | 2.15 | IC gate fail |
 | l2-lightgbm-A-h21 | 190 | 8,684 | +3.46 | -0.12 | -2.39 .. +2.27 | +2.84 | 0.39 | 0.03 | 0.03 | +0.029 | 3.10 | fail |
-| l2-lightgbm-B-h63 | 3 | 139 | -2.56 | -1.64 | -15.41 .. +11.83 | -3.65 | -0.39 | 0.00 | 0.00 | +0.133 | n/a | IC gate fail |
-| l2-lightgbm-B-h21 | 2 | 165 | +1.51 | +2.43 | -11.25 .. +16.11 | +0.02 | 0.19 | 0.00 | 0.00 | +0.085 | n/a | IC gate fail |
+| l2-lightgbm-B-h63 | 23 | 139 | -2.56 | -1.64 | -15.41 .. +11.83 | -3.65 | -0.39 | 0.00 | 0.00 | +0.133 | n/a | IC gate fail |
+| l2-lightgbm-B-h21 | 18 | 165 | +1.51 | +2.43 | -11.25 .. +16.11 | +0.02 | 0.19 | 0.00 | 0.00 | +0.085 | n/a | IC gate fail |
 | l2-accruals-top-decile-A-h63 | 167 | 1,603 | +4.57 | +0.99 | -2.91 .. +4.79 | +4.35 | 0.40 | 0.03 | 0.03 | n/a | n/a | fail |
 | l2-accruals-top25-A-h63 | 26 | 389 | +1.06 | -2.52 | -10.96 .. +5.41 | +0.71 | 0.07 | 0.00 | 0.00 | n/a | n/a | fail |
-| l2-accruals-top-decile-B-h63 | 5 | 192 | -1.13 | -0.21 | -16.19 .. +13.81 | -3.12 | -0.07 | 0.00 | 0.00 | n/a | n/a | fail |
-| l2-accruals-top25-B-h63 | 7 | 299 | -1.89 | -0.97 | -11.81 .. +9.55 | -3.81 | -0.13 | 0.00 | 0.00 | n/a | n/a | fail |
+| l2-accruals-top-decile-B-h63 | 20 | 192 | -1.13 | -0.21 | -16.19 .. +13.81 | -3.12 | -0.07 | 0.00 | 0.00 | n/a | n/a | fail |
+| l2-accruals-top25-B-h63 | 27 | 299 | -1.89 | -0.97 | -11.81 .. +9.55 | -3.81 | -0.13 | 0.00 | 0.00 | n/a | n/a | fail |
 
 ### Trial set `amend1` (446 trials; PBO over the 8 model trials 0.72, over all 12 0.69)
 
@@ -199,10 +200,10 @@ to record. In the literal set, tier B holds 2-5 names per rebalance, and only in
 | l2-lightgbm-A-h21 | 190 | 8,684 | +3.46 | -0.12 | -2.39 .. +2.27 | +2.84 | 0.39 | 0.03 | 0.03 | +0.029 | 3.10 | fail |
 | l2-accruals-top-decile-A-h63 | 167 | 1,603 | +4.57 | +0.99 | -2.91 .. +4.79 | +4.35 | 0.40 | 0.03 | 0.03 | n/a | n/a | fail |
 | l2-accruals-top25-A-h63 | 26 | 389 | +1.06 | -2.52 | -10.96 .. +5.41 | +0.71 | 0.07 | 0.00 | 0.00 | n/a | n/a | fail |
-| l2-ridge-B-h63-amend1 | 93 | 1,962 | +2.98 | +0.16 | -3.79 .. +4.14 | +2.01 | 0.39 | 0.03 | 0.03 | +0.105 | 2.68 | IC gate fail |
-| l2-ridge-B-h21-amend1 | 74 | 3,003 | +2.91 | +0.08 | -3.86 .. +4.05 | +1.16 | 0.38 | 0.03 | 0.03 | +0.072 | 3.15 | fail |
-| l2-lightgbm-B-h63-amend1 | 94 | 2,488 | +2.95 | +0.12 | -2.36 .. +2.70 | +1.72 | 0.34 | 0.02 | 0.02 | +0.087 | 3.15 | fail |
-| l2-lightgbm-B-h21-amend1 | 74 | 3,836 | +3.74 | +0.91 | -1.42 .. +3.33 | +1.50 | 0.43 | 0.04 | 0.04 | +0.061 | 4.07 | fail |
+| l2-ridge-B-h63-amend1 | 93 | 1,963 | +2.96 | +0.13 | -3.80 .. +4.13 | +1.99 | 0.38 | 0.03 | 0.03 | +0.105 | 2.68 | IC gate fail |
+| l2-ridge-B-h21-amend1 | 74 | 3,008 | +2.92 | +0.10 | -3.85 .. +4.06 | +1.17 | 0.38 | 0.03 | 0.03 | +0.072 | 3.15 | fail |
+| l2-lightgbm-B-h63-amend1 | 93 | 2,515 | +3.00 | +0.17 | -2.30 .. +2.74 | +1.75 | 0.35 | 0.02 | 0.02 | +0.086 | 3.25 | fail |
+| l2-lightgbm-B-h21-amend1 | 74 | 3,858 | +3.65 | +0.82 | -1.50 .. +3.24 | +1.39 | 0.42 | 0.03 | 0.04 | +0.062 | 4.12 | fail |
 | l2-accruals-top-decile-B-h63-amend1 | 61 | 1,218 | +2.73 | -0.10 | -4.52 .. +4.38 | +1.70 | 0.23 | 0.01 | 0.01 | n/a | n/a | fail |
 | l2-accruals-top25-B-h63-amend1 | 27 | 670 | -2.78 | -5.60 | -12.32 .. +0.76 | -4.02 | -0.22 | 0.00 | 0.00 | n/a | n/a | fail |
 
@@ -211,40 +212,40 @@ to record. In the literal set, tier B holds 2-5 names per rebalance, and only in
 | Control | Names | Net bp/day | Excess bp/day | 98.75% CI | Sharpe |
 | --- | --- | --- | --- | --- | --- |
 | control-shuffled-ridge-A-h63 | 245 | +2.26 | -1.32 | -3.43 .. +0.81 | 0.25 |
-| control-shuffled-ridge-B-h63 | 3 | -8.21 | -7.29 | -22.36 .. +7.67 | -0.66 |
+| control-shuffled-ridge-B-h63 | 22 | -8.21 | -7.29 | -22.36 .. +7.67 | -0.66 |
 | control-shuffled-lightgbm-A-h63 | 242 | +2.53 | -1.05 | -2.85 .. +0.78 | 0.26 |
-| control-shuffled-lightgbm-B-h63 | 3 | -6.53 | -5.61 | -18.72 .. +6.85 | -0.68 |
+| control-shuffled-lightgbm-B-h63 | 20 | -6.53 | -5.61 | -18.72 .. +6.85 | -0.68 |
 | control-tier-holding-A | 1898 | +3.54 | -0.04 | -0.05 .. -0.03 | 0.41 |
 | control-momentum-126-21-A-h21 | 186 | +5.54 | +1.96 | -3.47 .. +7.46 | 0.49 |
-| control-tier-holding-B | 56 | -1.76 | -0.84 | -1.25 .. -0.44 | -0.16 |
-| control-momentum-126-21-B-h21 | 5 | -4.89 | -3.97 | -19.82 .. +11.99 | -0.32 |
-| control-shuffled-ridge-B-h63-amend1 | 94 | +2.29 | -0.54 | -4.24 .. +3.22 | 0.21 |
-| control-shuffled-lightgbm-B-h63-amend1 | 93 | +1.87 | -0.96 | -3.63 .. +1.84 | 0.18 |
+| control-tier-holding-B | 225 | -1.76 | -0.84 | -1.25 .. -0.44 | -0.16 |
+| control-momentum-126-21-B-h21 | 21 | -4.89 | -3.97 | -19.82 .. +11.99 | -0.32 |
+| control-shuffled-ridge-B-h63-amend1 | 94 | +2.23 | -0.60 | -4.34 .. +3.18 | 0.20 |
+| control-shuffled-lightgbm-B-h63-amend1 | 93 | +1.40 | -1.43 | -4.19 .. +1.30 | 0.14 |
 | control-tier-holding-B-amend1 | 740 | +2.53 | -0.29 | -0.36 .. -0.22 | 0.29 |
 | control-momentum-126-21-B-h21-amend1 | 70 | +4.00 | +1.18 | -3.80 .. +6.30 | 0.36 |
 
-### Terminal-return and causal-universe sensitivity (excess bp/day)
+### Terminal-return and causal-universe sensitivity (excess bp/day; no variant passes)
 
-| Trial | -30% (trial) | -55% | -100% | causal universe |
-| --- | --- | --- | --- | --- |
-| l2-ridge-A-h63 | +0.28 | +0.28 | +0.27 | -0.57 |
-| l2-ridge-A-h21 | -0.45 | -0.46 | -0.46 | -1.74 |
-| l2-ridge-B-h63 | +0.97 | +0.97 | +0.97 | -1.14 |
-| l2-ridge-B-h21 | +2.56 | +2.56 | +2.56 | +1.33 |
-| l2-lightgbm-A-h63 | -0.14 | -0.14 | -0.13 | -0.06 |
-| l2-lightgbm-A-h21 | -0.12 | -0.12 | -0.12 | +0.18 |
-| l2-lightgbm-B-h63 | -1.64 | -1.64 | -1.64 | -0.85 |
-| l2-lightgbm-B-h21 | +2.43 | +2.43 | +2.43 | +1.07 |
-| l2-accruals-top-decile-A-h63 | +0.99 | +1.00 | +1.00 | +0.96 |
-| l2-accruals-top25-A-h63 | -2.52 | -2.52 | -2.51 | -2.74 |
-| l2-accruals-top-decile-B-h63 | -0.21 | -0.21 | -0.21 | -0.99 |
-| l2-accruals-top25-B-h63 | -0.97 | -0.97 | -0.97 | -0.17 |
-| l2-ridge-B-h63-amend1 | +0.16 | +0.15 | +0.15 | -0.55 |
-| l2-ridge-B-h21-amend1 | +0.08 | +0.08 | +0.07 | -0.82 |
-| l2-lightgbm-B-h63-amend1 | +0.12 | +0.13 | +0.15 | +0.24 |
-| l2-lightgbm-B-h21-amend1 | +0.91 | +0.92 | +0.94 | +0.95 |
-| l2-accruals-top-decile-B-h63-amend1 | -0.10 | -0.09 | -0.08 | +0.29 |
-| l2-accruals-top25-B-h63-amend1 | -5.60 | -5.59 | -5.58 | -4.40 |
+| Trial | -30% (trial) | -55% | -100% | causal -30% | causal -55% | causal -100% |
+| --- | --- | --- | --- | --- | --- | --- |
+| l2-ridge-A-h63 | +0.28 | +0.28 | +0.27 | -0.57 | -1.23 | -2.43 |
+| l2-ridge-A-h21 | -0.45 | -0.46 | -0.46 | -1.74 | -2.77 | -4.66 |
+| l2-ridge-B-h63 | +0.97 | +0.97 | +0.97 | -1.14 | -1.38 | -1.83 |
+| l2-ridge-B-h21 | +2.56 | +2.56 | +2.56 | +1.33 | +1.06 | +0.58 |
+| l2-lightgbm-A-h63 | -0.14 | -0.14 | -0.13 | -0.06 | +0.05 | +0.24 |
+| l2-lightgbm-A-h21 | -0.12 | -0.12 | -0.12 | +0.18 | +0.25 | +0.38 |
+| l2-lightgbm-B-h63 | -1.64 | -1.64 | -1.64 | -0.85 | -0.67 | -0.36 |
+| l2-lightgbm-B-h21 | +2.43 | +2.43 | +2.43 | +1.07 | +0.96 | +0.74 |
+| l2-accruals-top-decile-A-h63 | +0.99 | +1.00 | +1.00 | +0.96 | +0.83 | +0.60 |
+| l2-accruals-top25-A-h63 | -2.52 | -2.52 | -2.51 | -2.74 | -3.04 | -3.58 |
+| l2-accruals-top-decile-B-h63 | -0.21 | -0.21 | -0.21 | -0.99 | -1.28 | -1.82 |
+| l2-accruals-top25-B-h63 | -0.97 | -0.97 | -0.97 | -0.17 | -0.37 | -0.73 |
+| l2-ridge-B-h63-amend1 | +0.13 | +0.13 | +0.12 | -0.56 | -0.93 | -1.60 |
+| l2-ridge-B-h21-amend1 | +0.10 | +0.09 | +0.08 | -0.81 | -1.44 | -2.58 |
+| l2-lightgbm-B-h63-amend1 | +0.17 | +0.18 | +0.19 | +0.29 | +0.40 | +0.62 |
+| l2-lightgbm-B-h21-amend1 | +0.82 | +0.83 | +0.84 | +0.99 | +1.09 | +1.27 |
+| l2-accruals-top-decile-B-h63-amend1 | -0.10 | -0.09 | -0.08 | +0.29 | +0.19 | +0.02 |
+| l2-accruals-top25-B-h63-amend1 | -5.60 | -5.59 | -5.58 | -4.40 | -4.70 | -5.23 |
 
 ### Where the rank IC comes from (diagnostic, not a trial)
 
@@ -256,17 +257,20 @@ This is the mean tier excess of the h-session target by prediction decile, from 
 | literal-A-lightgbm-h21 | -42, -10, +7, +7, +15, +2, -8, +11, +16, +4 |
 | literal-A-ridge-h63 | +47, -59, +0, +16, +8, +5, -7, -9, -22, +21 |
 | literal-A-lightgbm-h63 | -72, -17, +5, +28, +23, +37, +22, +4, -2, -29 |
-| amend1-B-lightgbm-h21 | -79, -75, -18, +20, +40, -8, +20, +31, +28, +43 |
-| amend1-B-lightgbm-h63 | -236, -127, -29, +4, +29, +69, +62, +98, +95, +35 |
+| amend1-B-lightgbm-h21 | -71, -88, -19, +29, +34, -5, +20, +27, +34, +41 |
+| amend1-B-lightgbm-h63 | -179, -162, -22, +11, +55, +52, +44, +73, +85, +43 |
 
-The positive IC comes from the bottom two deciles, the names the models expect to lose.
-The top decile earns +4 bp per 21-session hold in tier A (LightGBM h21), and +35 to +43 bp
-per hold in Amendment 1 tier B. After costs of 12-42 bp per round trip and the monthly
-turnover, nothing is left. A long-only book cannot use an IC that lives in the short side.
+Most of the IC spread comes from the bottom two deciles, the names the models expect to
+lose. In tier A the top decile of the gate-passing LightGBM h21 earns +4 bp per 21-session
+hold, against a 12 bp round trip. In Amendment 1 tier B, the top decile earns +41 (h21) and
++43 (h63) bp per hold gross, against a 42 bp round trip. Deciles 8-9 of the h63 model earn
+more (+73, +85), but the banded book, which holds the top decile and keeps names down to
+the top 30%, realises only +0.17 bp/day of excess after costs and turnover. A long-only
+book cannot reach the part of the spread that sits in the losers.
 
 ### Reading the controls
 
-- **Shuffled targets.** The null models lose 1.0-1.3 bp/day against the tier holding in
+- **Shuffled targets.** The tier-A null models lose 1.0-1.3 bp/day against the tier holding in
   tier A (random churn costs), with an IC near 0 (t -1.6 and -1.5). The real models beat
   them by 0.9 (LightGBM) and 1.6 (ridge) bp/day at hold 63, but do not beat holding.
 - **Tier holding with costs.** -0.04 bp/day in tier A and -0.29 in Amendment 1 tier B, which
@@ -278,20 +282,22 @@ turnover, nothing is left. A long-only book cannot use an IC that lives in the s
   +4.79). The top-25 books lose, and the rule's rank IC is negative in both tiers (-0.008 and
   -0.035). The accruals edge measured on the S&P panel (family J) does not carry over to
   the all-US tiers.
-- **Terminal return.** Moving the delisting charge from -30% to -55% or -100% changes no
-  excess by more than 0.03 bp/day. Under the literal universe, names within 63 sessions of
-  their delisting date are never bought. That rule reads the future delisting date, so
-  delistings almost never fall inside a hold.
-- **Causal universe.** Without that look-ahead rule the excess moves by -2.1 to +1.2
-  bp/day. The largest moves are in the nearly empty literal tier B. Every causal variant
-  fails, and so does every terminal variant.
+- **Terminal return, pre-registered universe.** Moving the delisting charge from -30% to
+  -55% or -100% changes no excess by more than 0.03 bp/day. Names within 63 sessions of
+  their delisting date are never bought, and because that rule reads the future delisting
+  date, delistings almost never fall inside a hold.
+- **Causal universe.** Without that rule, delistings do fall inside holds, and the charge
+  matters. At -30% the excess moves by -2.1 to +1.2 bp/day against the trials. At -100%,
+  the ridge books lose up to 4.7 bp/day (ridge A h21), because they hold names that later
+  delist. The LightGBM books gain a little, because the benchmark takes those losses and
+  LightGBM avoids them. No causal or terminal variant passes.
 
 ## What the result means
 
 Per the pre-registration, a fail means that L5 pretraining proceeds only if some model's
 rank-IC gate passed. One pre-registered model passed (LightGBM tier A h21, t 3.10), and
-three Amendment 1 tier-B models passed (t 3.15-4.07). The condition is met in a narrow
-sense. The IC sits in the bottom deciles, though, and the L5 design is long-only, so a
+three Amendment 1 tier-B models passed (t 3.15-4.12). The condition is met in a narrow
+sense. Most of the IC spread sits in the bottom deciles, though, and the L5 design is long-only, so a
 better IC of the same shape would not pay either. The controller decides whether L5 starts.
 The accruals rule did not pass in any tier, so no small-cap accruals sleeve follows.
 
@@ -312,7 +318,19 @@ The accruals rule did not pass in any tier, so no small-cap accruals sleeve foll
   which are training years only.
 - 253 CIKs serve more than one panel ticker. Each name uses the fiscal table of its own CIK.
 - The `idio_vol_63` index uses the Amendment 1 tiers in every universe. In the literal
-  universe, a tier-B name's index differs from its own tier's index in 2020-2022.
+  universe, a tier-B name's index differs from its own tier's index in 2020-2022. The causal
+  controls inherit the delisting-window rule through that index, because the index
+  membership applies it. The index differs by a few names per session.
+- Candidate status in the wave-2 summary files (`summary-<set>/summary.json`) follows the
+  harness: the full DSR and the PBO over all 12 trials. The pre-registered rule, which uses
+  the ledger DSR and the PBO over the 8 model trials, is applied in
+  `comparison-<set>.json` and in this doc. No variant is a candidate under either rule. A
+  ledger row prints "fail (wave-2 rule)" for an IC-gate fail. The verdict column here
+  gives the reason.
+- Review fixes before the final run (one review round): training labels whose exit bar a
+  gap pushes into the test year are purged; a slot lost at a -100% terminal now closes its
+  trade; the names metric skips empty rebalances; and terminal sensitivity is also run on
+  the causal universe, where delistings can fall inside a hold.
 - Costs follow `per_row_costs`: the half-spread is raised to the half-cent floor at the raw
   open, plus 1 bp slippage. That adds 1 bp to the pre-registered 5 bp (tier A) and 20 bp
   (tier B).
