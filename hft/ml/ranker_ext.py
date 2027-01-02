@@ -50,6 +50,7 @@ import numpy as np
 from scipy.stats import rankdata
 
 from hft.ideas.signals import Bars, _daily_returns, _lookback_return, _rolling_ending
+from hft.ml.folds import check_embargo
 from hft.ml.fundamentals import FiscalYear, factor_matrix
 from hft.ml.fundamentals_rank import top_picks
 from hft.ml.hold21 import cohort_series, hold_matrices
@@ -255,13 +256,26 @@ def walk_forward_splits(
     years: Sequence[int] = TEST_YEARS,
     first_year: int = FIRST_TRAIN_YEAR,
     min_years: int = MIN_TRAIN_YEARS,
+    embargo_sessions: int | None = None,
+    label_horizon: int | None = None,
 ) -> list[tuple[int, np.ndarray, np.ndarray]]:
     """`(year, train index, test index)` per test year for the hold-`hold` target.
 
     Training rows: members dated from `first_year` with a finite target whose exit row
     `d + hold` is strictly before `firsts[year]` (the year's first session). Test rows:
     every panel row dated in the year. ValueError when fewer than `min_years` years precede.
+
+    `embargo_sessions` (default None: the purge by `hold` only, family L1's registered
+    rule) also drops entries within that many sessions of the year's first session.
+    When given, it must be at least `label_horizon` (if passed) and at least `hold`
+    (`hft.ml.folds.check_embargo`).
     """
+    if embargo_sessions is not None:
+        check_embargo(embargo_sessions, label_horizon)
+        check_embargo(embargo_sessions, hold)
+    elif label_horizon is not None:
+        check_embargo(hold, label_horizon)
+    embargo = hold if embargo_sessions is None else embargo_sessions
     year_of = panel.years
     target = panel.excess[hold]
     base = panel.member & np.isfinite(target) & (year_of >= first_year)
@@ -269,7 +283,8 @@ def walk_forward_splits(
     for year in years:
         if year - first_year < min_years:
             raise ValueError(f"test year {year}: fewer than {min_years} training years")
-        train = np.flatnonzero(base & (panel.rows + hold < firsts[year]))
+        keep = (panel.rows + hold < firsts[year]) & (panel.rows + embargo < firsts[year])
+        train = np.flatnonzero(base & keep)
         test = np.flatnonzero(year_of == year)
         out.append((year, train, test))
     return out

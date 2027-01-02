@@ -182,9 +182,11 @@ states that it uses conventions v2.
    (entry + e) before the year's first session. With `train_after=True`, rows after the
    year train only from e sessions after its last session. An embargo shorter than the
    label horizon raises an error (`check_embargo`). The default embargo stays 21 sessions,
-   so a 63-session label needs `embargo_sessions=63`. `yearly_folds`, `hold21.fold_rows`,
-   `ranker.walk_forward_splits` and `ranker_ext.walk_forward_splits` accept an optional
-   `label_horizon` for the same check.
+   so a 63-session label needs `embargo_sessions=63`. `yearly_folds`, `hold21.fold_rows`
+   and `ranker.walk_forward_splits` accept an optional `label_horizon` for the same check.
+   `ranker.walk_forward_splits` also takes `embargo_sessions` (default 21).
+   `ranker_ext.walk_forward_splits` takes both; its default embargo stays the purge by the
+   hold, as family L1 registered it.
 3. **Rank-IC gate before any portfolio.** `hft.ml.ic_gate.rank_ic_report(predictions,
    forward_excess, dates)` averages the per-date Spearman rank IC by calendar year and
    computes a year-block t-statistic over the years. `passes_ic_gate(report,
