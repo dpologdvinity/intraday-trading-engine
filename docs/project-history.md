@@ -872,7 +872,15 @@ on 2026-12-30.
   clusters in the bootstrap, development 2021-07..2024-06 with validation and test windows
   untouched. Research only: no account, no orders. A forward public order-book recorder
   (issue #109) starts collecting the depth history that does not exist.
-- Status: recorder being built; replay pending.
+- Status (2027-01-02, replay done): all five trials FAIL under every fill model. Bids one cent
+  below the last print held to settlement lost 3.4 to 4.7 cents per contract under the base
+  model (pooled -3.87, 98.75% event-cluster interval -5.21 to -2.59, 5,276 events), gross of
+  fees as well; the takers opposite those fills gained 2 to 5 cents; a price-matched random
+  control (added post hoc) loses about as much; DSR 0.00 at 451 trials, PBO 0.42. Sports had
+  one market in the window. Data: 3,880,306 development-window trades, 54,973 eligible
+  markets, 5,122 public requests; validation and test windows never downloaded. Decision: the
+  maker-replay lever is closed (docs/kalshi-maker-results.md); the forward order-book
+  recorder is unaffected.
 
 ## 2027-01-02: closed-end fund discount reversion (family M)
 
