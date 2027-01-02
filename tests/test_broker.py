@@ -1,5 +1,7 @@
+import socket
 from dataclasses import replace
 from decimal import Decimal
+from urllib.error import URLError
 
 import pytest
 
@@ -286,3 +288,45 @@ def test_ambiguous_failures_keep_the_unknown_order_durable(tmp_path, post, looku
         assert broker.store.load()["pending"]["unknown"] is True
     finally:
         broker.close()
+
+
+class _FailingTransport:
+    """An opener whose every request fails with `error` (a network outage)."""
+
+    def __init__(self, error):
+        self.error, self.calls = error, 0
+
+    def open(self, request, timeout):
+        self.calls += 1
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    ("error", "cause"),
+    [
+        (
+            URLError(socket.gaierror(-3, "Temporary failure in name resolution")),
+            "URLError: gaierror: [Errno -3] Temporary failure in name resolution",
+        ),
+        (TimeoutError("The read operation timed out"), "TimeoutError: The read operation timed"),
+        (
+            ConnectionResetError(104, "Connection reset by peer"),
+            "ConnectionResetError: [Errno 104]",
+        ),
+    ],
+)
+def test_an_unknown_outcome_keeps_the_underlying_exception(monkeypatch, error, cause):
+    """2026-12-31: 'broker GET outcome unknown' hid the cause of an eight-hour outage."""
+    from hft.broker import AlpacaClient, BrokerUnavailableError
+
+    monkeypatch.setenv("ALPACA_PAPER_API_KEY", "key")
+    monkeypatch.setenv("ALPACA_PAPER_SECRET_KEY", "secret")
+    client = AlpacaClient()
+    client.transport = _FailingTransport(error)
+    with pytest.raises(BrokerUnavailableError, match="outcome unknown") as raised:
+        client.request("GET", "/v2/account")
+    assert raised.value.method == "GET"
+    assert raised.value.cause.startswith(cause)
+    assert cause in str(raised.value)
+    assert "secret" not in str(raised.value) and "key" not in raised.value.cause
+    assert isinstance(raised.value, RuntimeError)  # existing callers still catch it

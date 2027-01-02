@@ -5,7 +5,7 @@ from pathlib import Path
 
 RULE_STRATEGIES = frozenset({"ema-crossover", "hold-day"})
 # Run on a clock (orders at set times around the open and close), not on 5 s bars.
-SCHEDULED_STRATEGIES = frozenset({"overnight-drift", "news-picks", "momentum"})
+SCHEDULED_STRATEGIES = frozenset({"overnight-drift", "news-picks", "momentum", "portfolio"})
 STRATEGY_VERSION = "1"
 
 
@@ -25,6 +25,11 @@ class StrategySpec:
 
 
 def parse_strategy(text: str) -> StrategySpec:
+    if text.startswith("portfolio:") and len(text) > len("portfolio:"):
+        # A portfolio of sleeves described by a TOML file (hft/trading/portfolio_config.py).
+        return StrategySpec("portfolio", bundle=Path(text.removeprefix("portfolio:")))
+    if text == "portfolio":
+        raise ValueError("a portfolio run needs its config: portfolio:<config.toml>")
     if text in RULE_STRATEGIES or text in SCHEDULED_STRATEGIES:
         return StrategySpec(text)
     if text.startswith("news-picks:") and len(text) > len("news-picks:"):
@@ -34,7 +39,7 @@ def parse_strategy(text: str) -> StrategySpec:
         return StrategySpec("model", bundle=Path(text.removeprefix("model:")))
     raise ValueError(
         f"unknown strategy {text!r}; use ema-crossover, hold-day, overnight-drift, momentum, "
-        "news-picks:<variant folder> or model:<bundle>"
+        "news-picks:<variant folder>, portfolio:<config.toml> or model:<bundle>"
     )
 
 

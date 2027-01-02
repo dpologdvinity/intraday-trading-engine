@@ -47,9 +47,12 @@ def _day(ns):
     return np.datetime64(datetime.fromtimestamp(ns / 1e9, UTC).astimezone(NEW_YORK).date(), "D")
 
 
-def _aligned(root, symbol, index):
-    """o, h, l, c, v on the common calendar, NaN where the symbol has no bar."""
-    table = read_bars(root, "1Day", symbol)
+def _aligned(root, symbol, index, until_year=None):
+    """o, h, l, c, v on the common calendar, NaN where the symbol has no bar.
+
+    `until_year` limits the year files that are opened (see `read_bars`).
+    """
+    table = read_bars(root, "1Day", symbol, until_year)
     out = np.full((5, len(index)), np.nan)
     if len(table):
         days = np.array([_day(t) for t in table.column("t").to_numpy()])
@@ -79,8 +82,12 @@ def _rolling(values, window, func):
     return out
 
 
-def daily_frame(root, symbols, first_dates=None, live=None) -> DailyFrame:
+def daily_frame(root, symbols, first_dates=None, live=None, until_year=None) -> DailyFrame:
     """Daily features, labels and validity on the common calendar.
+
+    `until_year` (default None: every stored year) opens only `1Day/<symbol>/<year>.parquet`
+    files up to that year, so development code can build features without ever reading
+    the reserved holdout and test years.
 
     `live=(day, {symbol: open})` appends a row for a session still in progress, built
     from bars up to the previous session plus today's opening prices, exactly as the
@@ -94,11 +101,11 @@ def daily_frame(root, symbols, first_dates=None, live=None) -> DailyFrame:
     names = list(dict.fromkeys([*symbols, "SPY", "QQQ"]))
     days = set()
     for name in names:
-        days |= {_day(t) for t in read_bars(root, "1Day", name).column("t").to_numpy()}
+        days |= {_day(t) for t in read_bars(root, "1Day", name, until_year).column("t").to_numpy()}
     if live is not None:
         days.add(np.datetime64(live[0], "D"))
     index = np.array(sorted(days), dtype="datetime64[D]")
-    bars = {name: _aligned(root, name, index) for name in names}
+    bars = {name: _aligned(root, name, index, until_year) for name in names}
     if live is not None:
         if index[-1] != np.datetime64(live[0], "D"):
             raise ValueError("the live day must follow every stored bar")
@@ -178,6 +185,10 @@ class MinuteData:
     valid: np.ndarray  # (n, 390) bool
     last_minute: np.ndarray  # (n,) int: the minute by which positions are flat
     channels: np.ndarray  # (n, 390, len(CHANNELS)) float32, causal per minute
+    # (n,) float64 close of each session's last bar (NaN without bars): the minute series'
+    # own price level, used to put its prices on the traded basis (`hft.ml.prices`). None
+    # in hand-built stores; consumers then fall back to the last valid minute's open.
+    last_close: np.ndarray | None = None
 
 
 def _minute_channels(close, volume, vwap, valid, length, gap):
@@ -214,13 +225,15 @@ def _minute_channels(close, volume, vwap, valid, length, gap):
     )
 
 
-def minute_store(root, symbols, sessions) -> dict[str, MinuteData]:
-    """Minute arrays per symbol on the exchange calendar `sessions` (SessionWindow list)."""
+def minute_store(root, symbols, sessions, until_year=None) -> dict[str, MinuteData]:
+    """Minute arrays per symbol on the exchange calendar `sessions` (SessionWindow list).
+
+    With `until_year`, only year files up to that year are opened (see `read_bars`)."""
     opens = np.array([w.open_ns for w in sessions], dtype=np.int64)
     closes = np.array([w.close_ns for w in sessions], dtype=np.int64)
     store = {}
     for symbol in symbols:
-        table = read_bars(root, "1Min", symbol)
+        table = read_bars(root, "1Min", symbol, until_year)
         t = table.column("t").to_numpy()
         session = np.searchsorted(opens, t, side="right") - 1
         keep = (session >= 0) & (t < closes[np.clip(session, 0, None)])
@@ -250,6 +263,7 @@ def minute_store(root, symbols, sessions) -> dict[str, MinuteData]:
             valid=valid,
             last_minute=length - LAST_MINUTE_BEFORE_CLOSE,
             channels=_minute_channels(values["c"], values["v"], values["vw"], valid, length, gap),
+            last_close=last_close,
         )
     return store
 

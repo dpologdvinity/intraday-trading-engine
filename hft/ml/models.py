@@ -121,3 +121,41 @@ def train_lightgbm(x, y, x_stop, y_stop, *, seed=0, threads=1, params=None, roun
         valid_sets=[stop],
         callbacks=[lgb.early_stopping(50, verbose=False)],
     )
+
+
+def train_ranker(
+    x, y, group, x_stop, y_stop, group_stop, *, seed=0, threads=1, params=None, rounds=2000
+):
+    """Grouped trees (e.g. `lambdarank`) with early stopping on a grouped stop set.
+
+    `group`/`group_stop` are row counts of consecutive query groups (one per day), as
+    `lightgbm.Dataset(group=...)` expects; pass None for ungrouped objectives (e.g. an L2
+    twin), so a ranker and its twin can share one code path and one settings dict.
+    """
+    settings = {
+        "objective": "lambdarank",
+        "metric": "ndcg",
+        "learning_rate": 0.03,
+        "num_leaves": 31,
+        "min_data_in_leaf": 200,
+        "num_threads": threads,
+        "deterministic": True,
+        "force_row_wise": True,
+        "seed": seed,
+        "verbosity": -1,
+        **(params or {}),
+    }
+    train = lgb.Dataset(np.asarray(x), np.asarray(y), group=None if group is None else list(group))
+    stop = lgb.Dataset(
+        np.asarray(x_stop),
+        np.asarray(y_stop),
+        group=None if group_stop is None else list(group_stop),
+        reference=train,
+    )
+    return lgb.train(
+        settings,
+        train,
+        rounds,
+        valid_sets=[stop],
+        callbacks=[lgb.early_stopping(50, verbose=False)],
+    )

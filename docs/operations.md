@@ -38,6 +38,21 @@ eligibility. A recording directory holds one stock. Missing history produces an
 insufficient-data report, never invented historical quotes. Calendar records
 handle holidays, DST and early closes.
 
+## External data keys
+
+Research data adapters read their keys from the environment (export them or keep them in the
+git-ignored `.env`; never print or commit the values): `TIINGO_API_KEY` for
+`scripts/tiingo_download.py` (end-of-day bars into `data/tiingo/`; `tickers`, `download`,
+`coverage`) and `FRED_API_KEY` for `scripts/fred_download.py` (macro series into `data/fred/`).
+Both adapters are acquisition only: they store the provider responses and a manifest with
+row counts, date spans, checksums and fetch times, and compute no returns or statistics.
+
+The survivorship-free all-US panel (`data/us-all/`, built by `scripts/us_all_download.py`; see
+[us-all-panel.md](research/us-all-panel.md)) also reads `MASSIVE_API_KEY` (security types;
+free tier, one request per 12 s) and `ALPHAVANTAGE_API_KEY` (listing snapshots; free tier,
+25 requests a day, capped at 20 by a persistent ledger). Tiingo requests stay at or below two
+per second, and the download resumes by running the same command again.
+
 ## Train and compare
 
 ```bash
@@ -209,10 +224,19 @@ guard decisions survive restarts. A market-on-close fill above its sizing cap is
 recorded (the stock's cash goes negative and its entries wait) and sold at the open.
 Overnight entries have no spread guard: auctions trade at the official price and day
 buys are capped 1% above the last trade. Dividends on the stocks are booked to their
-ledgers during reconciliation. Broker, network and market-data errors are logged as
-`quality` rows and retried; a broker report that contradicts the ledger, a
-reconciliation mismatch that survives a fresh poll, or an order unresolved for three
-hours stops the run. Stopping the run
+ledgers during reconciliation. Market-data errors are logged as `quality` rows and
+retried. A failed loop step (broker, network or DNS errors) is retried with one backoff
+per run, 5 s doubling to 5 min: each attempt writes one row, with the underlying
+exception (for example `URLError: gaierror: [Errno -3] Temporary failure in name
+resolution`), to the run-level `logs/trade/<run>/errors.jsonl` (`retry`, `recovered`,
+`halted`). Every stock's journal gets one `quality` row once the errors have lasted
+5 minutes. After 30 minutes of consecutive errors the run writes a `halted:` quality
+row on every stock, cancels open orders and exits with status 1, so the watchdog
+restarts it with a fresh client and full startup checks. A broker report that
+contradicts the ledger, a reconciliation mismatch that survives a fresh poll, or an
+order unresolved for three hours stops the run. SIGTERM or Ctrl-C is honoured even
+while a loop step runs synchronously: the daily bar refresh stops before its next
+symbol (or its wait for the shared refresh lock) and the run shuts down. Stopping the run
 cancels open orders but keeps positions, because the market is usually closed;
 restarting it sells them at the next open.
 
@@ -257,10 +281,296 @@ state to a private backup repository (`HFT_RECORDS`, default
 30 16 * * 1-5 cd ~/git/hft && scripts/record_paper_day.sh news-picks >> tmp/record.log 2>&1
 ```
 
+For a portfolio run (`--strategy portfolio:<config>`) the same script works with
+`portfolio` as the name (`docs/portfolio-forward.md`). Its record adds a per-sleeve table
+with each sleeve's return on its own allocator capital, the weekly allocator weights read
+from `logs/trade/<name>/allocator.jsonl`, and the portfolio return per month. The return is
+chain-linked over the session marks: each mark is measured on the capital (or held value, if
+larger) of the previous mark, so a weekly reweight is neither a gain nor a loss. This is the
+construction of the multi-day guard's return index, and the dashboard shows the same number
+(`hft/trading/sleeve_return.py`). It is unavailable ("-") until a sleeve has two marks. The
+dashboard's paper trading panel shows a Sleeves table (weight, capital, return on capital,
+positions) and the latest allocation reasons.
+![Sleeves table in the paper trading panel on synthetic demo data](img/portfolio-sleeves.png)
+
 The record lists market days on which the run wrote no journal row as "bot not
 running". The `Paper bot watch` workflow (`.github/workflows/paper-watch.yml`) checks
 at 19:30 ET on market days that today's row exists and is healthy, and fails (GitHub
 emails the repository owner) otherwise.
+
+### Portfolio paper run
+
+`--strategy portfolio:<config>` runs the momentum and fallback sleeves of
+`configs/portfolio-paper.toml` on one paper account, sized by the weekly allocator
+(schedule and rules: `hft/trading/portfolio_runner.py`; multi-day guard:
+[trading spec](trading-spec.md#multi-day-sleeves)). It needs at least the config's
+`total_budget` ($5,000) in free cash and a flat account with no open orders, because the
+runner refuses to start beside foreign positions. A changed config needs a new run name. On a resizing session
+(a new decision or a new allocation), a held name worth more than 125% of its target is
+trimmed and one worth less than 75% is topped up with a day-limit buy for the shortfall,
+unless the 2% halt or the sleeve's multi-day halt blocks entries. Inside that band weights
+drift, as in the backtester.
+
+```bash
+# Shadow only: no orders, no account lock, no reconciliation; journals and allocator rows are written
+python -m hft trade --paper --strategy portfolio:configs/portfolio-paper.toml --name portfolio-shadow --shadow-only
+# Real paper orders (only after the shadow session is clean and the owner approves).
+# Shadow and real runs never share a run name: the command refuses to mix them.
+python -m hft trade --paper --strategy portfolio:configs/portfolio-paper.toml --name portfolio
+python -m hft trade --status
+.venv/bin/python scripts/paper_report.py --run portfolio --markdown docs/portfolio-forward.md
+scripts/record_paper_day.sh portfolio          # evening: forward record plus backup of logs and state
+```
+
+`tmp/start-portfolio.sh` (Git-ignored, same style as the news-picks and momentum start
+scripts) starts the run detached on cores 4-5 with `setsid`, writes `tmp/<run>.pid` and checks
+after 60 seconds that it is alive. `SHADOW=1` (default) adds `--shadow-only`; `SHADOW=0`
+trades. `PORTFOLIO_ACCOUNT=2` maps the `ALPACA_PAPER2_*` keys onto `ALPACA_PAPER_*` (default:
+account 1). `RUN` and `CONFIG` override the run name (default `portfolio`) and config file.
+
+```bash
+tmp/start-portfolio.sh                                   # shadow, account 1
+SHADOW=0 PORTFOLIO_ACCOUNT=2 tmp/start-portfolio.sh      # real paper orders on account 2
+kill -TERM $(cat tmp/portfolio.pid)                      # stop
+```
+
+Stopping cancels open orders and keeps positions; a restart with the same name resumes them.
+A shadow run holds nothing, so it can run beside another bot on the same account, but it
+uses its own run name and its journals never mix with a real run's. Cron lines for the
+watchdog and the evening record, modelled on the momentum ones. They start a shadow run (the
+script's default), which is safe to copy as is:
+
+```bash
+*/10 7-16 * * 1-5 cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:" >/dev/null || tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
+@reboot sleep 90; cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:" >/dev/null || tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
+40 16 * * 1-5 cd ~/git/hft && taskset -c 4,5 nice -n 19 scripts/record_paper_day.sh portfolio-shadow >> tmp/record.log 2>&1
+```
+
+Only after the owner approves the real start, prefix `SHADOW=0 PORTFOLIO_ACCOUNT=2` to
+`tmp/start-portfolio.sh` in both watchdog lines and record `portfolio` instead of
+`portfolio-shadow` (the real run's name). The watchdog's `pgrep` pattern matches a
+shadow and a real run alike, so a running shadow process suppresses a real start and the
+reverse; switch by stopping the shadow run first.
+
+`configs/portfolio-broad.toml` is the same two sleeves with momentum picking from the 493 S&P 500
+names in `data/ml-broad` (the fallback sleeve still ranks ML-universe names only; its validation series
+is `artifacts/portfolio/momentum-broad-oos`, from `scripts/momentum_validation_series.py --root
+data/ml-broad --symbols-file configs/sp500-2026-12-26.txt --out artifacts/portfolio/momentum-broad-oos`).
+It has its own run identity, `portfolio-broad`:
+
+```bash
+SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-broad.toml RUN=portfolio-broad tmp/start-portfolio.sh
+.venv/bin/python scripts/paper_report.py --run portfolio-broad
+*/10 7-16 * * 1-5 cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:configs/portfolio-broad.toml --name portfolio-broad$" >/dev/null || SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-broad.toml RUN=portfolio-broad tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
+@reboot sleep 90; cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:configs/portfolio-broad.toml --name portfolio-broad$" >/dev/null || SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-broad.toml RUN=portfolio-broad tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
+30 16 * * 1-5 cd ~/git/hft && taskset -c 4,5 nice -n 19 scripts/record_paper_day.sh portfolio-broad >> tmp/record.log 2>&1
+```
+
+The momentum sleeve scores by 12-1 month-end momentum unless the config sets `lookback` and `skip`
+(both, whole numbers; `skip` may be 0). Then the month's first row ranks names by the ledger's daily
+lookback score `close[r-skip] / close[r-skip-lookback] - 1` (closes through the decision row), and fewer
+than `lookback + skip + 1` rows of history means no targets. `configs/portfolio-broad-126.toml` is the
+broad config with `lookback = 126`, `skip = 21` and its own run identity, `portfolio-broad-126`; its
+validation series (`scripts/momentum_validation_series.py --root data/ml-broad --symbols-file
+configs/sp500-2026-12-26.txt --lookback 126 --skip 21 --out artifacts/portfolio/momentum-broad-126-oos`)
+and the rule for moving the live sleeve are in
+[the pre-registration](specs/2026-12-31-momentum-lookback-alignment-preregistration.md). No run uses it
+unless the owner starts one.
+
+Resetting a halted sleeve's multi-day guard is a load-edit-save of the saved state through
+`AccountStateStore` (never a hand edit: the file's checksum would fail closed with "corrupt
+account state"); the exact command is in the trading spec under "Multi-day sleeves". With no sleeve funded, the first weeks hold
+the fallback basket plus the momentum sleeve at the 5% probation weight; that is the allocator
+working as designed, not a fault.
+
+**Dry start (2026-12-21, 22:45 ET, market closed).** An off-hours shadow-only start from a
+clean worktree, to prove the runner starts, writes its files, sends nothing and stops on
+SIGTERM. The full-session shadow run follows after the merge (next step below).
+
+```bash
+timeout 120 taskset -c 0-3,6-9 .venv/bin/python -m hft trade --paper \
+    --strategy portfolio:configs/portfolio-paper.toml --name portfolio-shadow-check --shadow-only
+```
+
+The order counts came from inline GET calls through `hft.broker.AlpacaClient` to
+`/v2/orders` (open and all, limit 500) and `/v2/positions`, run before and after.
+
+| Observed | Result |
+| --- | --- |
+| Banner | `sleeves fallback, momentum on 68 symbols, $5000 sized by the allocator; SHADOW ONLY: no orders are sent` |
+| Exit | `timeout` ended it after 120 s (exit 124); the SIGTERM handler printed `"stopped": true` and the 136 books (68 per sleeve), all flat |
+| Journals | 136 files, one per (sleeve, symbol), each a `start` row and a `finish` row; no order rows |
+| `allocator.jsonl` | one row for session 2026-12-22: fallback 0.95, momentum 0.05, reason `probation`, 1,489 validation days, 271 trials, no PBO, 0 paper sessions |
+| State | one file keyed by account hash with the saved weights; no decisions yet |
+| Orders | before: 0 open, 498 total, 0 positions; after: 0 open, 498 total, 0 positions |
+
+Off hours the runner idles: bars are rebuilt and decisions made only after the 08:55
+refresh of a session, so this check did not cover them. `load_live_bars` was run separately
+against `data/ml` (69 symbols, last bar 2026-12-18). The temporary journals and state were
+deleted afterwards. **Next step:** after the merge, a detached full-session shadow run from
+the main checkout (`tmp/start-portfolio.sh`, shadow on), checked with `paper_report.py
+--run portfolio` and the dashboard panel before the owner removes `--shadow-only`.
+
+### Accruals sleeve and fundamentals refresh
+
+`configs/portfolio-accruals.toml` adds the `accruals` sleeve kind: it ranks the broad
+universe (493 symbols plus 57 fallback books) on low accruals from the companyfacts cache
+(`hft/portfolio/factors.py`, `hft/portfolio/sleeves/accruals.py`), needs at least 5 ranked
+names and rebalances monthly. Its multi-day guard limit is 10% (see the amendment in the
+[guard pre-registration](specs/2026-12-22-multiday-guard-preregistration.md)). Config keys
+added for it:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `data_root` | `data/ml` | Where daily bars are refreshed and loaded. |
+| `half_spread_default_bps` | none | Half-spread for names outside the ML universe; must be positive. |
+| `symbols_file` | none | One ticker per line; one of `universe`, `symbols` or `symbols_file`. |
+
+An unknown sleeve kind raises at start. A portfolio run is capped at 600 symbols; REST
+requests go in batches of 100 and no websocket is opened. `--check-assets` is a read-only
+check of the config's symbols (complete offender list) before a run:
+
+```bash
+python -m hft trade --paper --strategy portfolio:configs/portfolio-accruals.toml --check-assets
+```
+
+**Weekly fundamentals refresh.** Only runs with an accruals sleeve do it. On the first
+session of each ISO week, after the bars refresh, a worker thread asks EDGAR which names
+filed a 10-K since the cursor (`refresh_cursor` in `data/earnings/companyfacts.manifest.json`)
+and downloads fresh companyfacts for those names. The lock is `data/earnings/.refresh.lock`
+and the journal is `fundamentals.jsonl` in the run's log directory. A failure keeps the
+cursor and the cached documents; they keep serving until the sleeve's 548-day staleness
+rule rejects them. The trading loop never waits on it. A refresh with partial failures
+(a failed submissions check or companyfacts download) still marks the week done; the
+cursor stays where it was, so next week's refresh checks the failed names again. The
+cursor is a UTC date and filings dated on it count as new (inclusive comparison), so a
+10-K filed later that same day is not missed. The worker is a daemon thread that stops
+before its next name on shutdown; it never moves the cursor when stopped.
+
+**Partial bars refresh.** When some symbols fail the morning refresh but others were
+written, the runner still loads the bars (failed symbols keep their last stored values),
+writes one `refresh_partial` row (session, failed, succeeded, retry_at) per retry to
+`refresh.jsonl` in the run's log directory and retries every 10 minutes. A total failure
+leaves the session without bars until a retry succeeds.
+
+**Shadow run.** The pre-check before any real start:
+
+```bash
+SHADOW=1 CONFIG=configs/portfolio-accruals.toml RUN=portfolio-accruals tmp/start-portfolio.sh
+.venv/bin/python scripts/paper_report.py --run portfolio-accruals
+```
+
+Shadow sessions check the plumbing (data, refresh, decisions, journals). They are not paper
+evidence. Real paper orders need a separate owner decision and a new run name.
+
+### Restructure to portfolio-v2 (2027-01-05)
+
+From 2027-01-05 the real paper run on account 1 is `portfolio-v2` (`configs/portfolio-v2.toml`):
+the accruals sleeve beside the fallback basket, with momentum retired from the real run
+(it fails under point-in-time index membership and on 22 years of history). The accruals sleeve is
+pinned at the allocator cap, 0.40 of the $5,000 budget, by `weight_override`; the fallback
+basket takes the remaining 0.60 while its 200-day trend filter allows. The pin is a
+forward-evidence tier, not research funding. The sleeve's validation evidence passes the ledger
+rule but not the 0.9 gate and has no PBO estimate, so until it has a positive paper record of 20
+sessions the allocator's own tiers would give it at most the 5% probation weight. Every
+`allocator.jsonl` row of the run records the allocator reason `override` and, for the pin, the
+weight, its written reason, whether it was applied and the tier and weight the evidence alone
+gave; `paper_report.py` prints them. The defund check still applies: a negative 40-session record takes the sleeve to 0
+(it is then shadow-tracked and can recover). The restructure replaces the runs `portfolio-broad`
+and `portfolio-accruals`; the account-2 `momentum` run is not touched.
+
+**When.** Run it during market hours on Monday 2027-01-04, after 10:30 ET. Both runs' decision
+windows (09:31-10:30 ET) are over by then, their marks for the session are written and market
+orders fill within seconds. The new run decides nothing that day and makes its first decisions on
+Tuesday 2027-01-05 at 09:31 ET. **Never switch after the close.** Market orders sent after 16:00 ET
+only fill at the next open, so the account would not be flat when the new run starts. Do not move
+the procedure to 01-05 either: the old runs could act that morning first, and the first decisions
+of the new run would move to 01-06. The new run refuses to start on an account that holds
+positions or open orders or has less than the $5,000 budget in free cash.
+
+The accruals sleeve does not wait for February. With no saved decision the runner looks back
+`hold + LOOKBACK_EXTRA` (24) rows for the latest month-start row, so the first decision on 01-05 uses
+the 01-04 row and buys up to 25 names, about $80 each (0.40 of $5,000 over 25), inside that
+morning's window. `tests/test_trading_portfolio_runner.py` pins this for a run started mid-month.
+
+1. **Remove the old cron lines first.** In `crontab -e`, delete the watchdog, `@reboot` and record
+   lines of `portfolio-broad` and `portfolio-accruals`. The agent edits the crontab only with the
+   owner's explicit permission; otherwise the owner does. Otherwise a watchdog restarts a stopped
+   run at its next tick (every ten minutes from 07:00 to 16:50 ET, so also the next morning) and
+   the `@reboot` line does so after a reboot.
+2. **Stop the old runs.** Stopping cancels open orders and keeps positions.
+
+   ```bash
+   kill -TERM $(cat tmp/portfolio-broad.pid) $(cat tmp/portfolio-accruals.pid)
+   pgrep -af "[h]ft trade"        # only the account-2 momentum run may remain
+   ```
+
+3. **Close the real run's positions by hand** and confirm the account is flat. Account 1 should hold
+   only the `portfolio-broad` positions (the accruals shadow run holds none). The keys come from
+   `.env`; never print them. First list what the account holds, and go on only if that is the old
+   run's positions:
+
+   ```bash
+   set -a; . ./.env; set +a
+   .venv/bin/python - <<'PY'
+   from hft.broker import AlpacaClient
+
+   client = AlpacaClient("broker-paper")
+   print([(p["symbol"], p["qty"]) for p in client.request("GET", "/v2/positions")])
+   PY
+   ```
+
+   Then close each position with a market order (the stopped runs left no open orders) and check:
+
+   ```bash
+   .venv/bin/python - <<'PY'
+   from hft.broker import AlpacaClient
+
+   client = AlpacaClient("broker-paper")
+   for position in client.request("GET", "/v2/positions"):
+       client.request("DELETE", f"/v2/positions/{position['symbol']}")
+   PY
+   .venv/bin/python - <<'PY'
+   from hft.broker import AlpacaClient
+
+   client = AlpacaClient("broker-paper")
+   positions = client.request("GET", "/v2/positions")
+   orders = client.request("GET", "/v2/orders?status=open&limit=500")
+   cash = client.request("GET", "/v2/account")["cash"]
+   print(f"{len(positions)} positions, {len(orders)} open orders, cash {cash}")
+   PY
+   ```
+
+   Continue only at `0 positions, 0 open orders` with cash of at least $5,000. In market hours the
+   fills take seconds: re-run the last block until it shows that.
+4. **Start the new run** (detached on cores 4-5; writes `tmp/portfolio-v2.pid`):
+
+   ```bash
+   SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-v2.toml RUN=portfolio-v2 tmp/start-portfolio.sh
+   ```
+
+5. **Install the new cron lines** in `crontab -e` under the rule of step 1, modelled on the
+   `portfolio-broad` ones above; both record lines run at 16:30 ET. The `$` keeps the watchdog's
+   `pgrep` from matching a shadow run of the same config:
+
+   ```bash
+   */10 7-16 * * 1-5 cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:configs/portfolio-v2.toml --name portfolio-v2$" >/dev/null || SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-v2.toml RUN=portfolio-v2 tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
+   @reboot sleep 90; cd ~/git/hft && (pgrep -f "[h]ft trade --paper --strategy portfolio:configs/portfolio-v2.toml --name portfolio-v2$" >/dev/null || SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-v2.toml RUN=portfolio-v2 tmp/start-portfolio.sh) >> tmp/watchdog.log 2>&1
+   30 16 * * 1-5 cd ~/git/hft && taskset -c 4,5 nice -n 19 scripts/record_paper_day.sh portfolio-v2 >> tmp/record.log 2>&1
+   ```
+
+6. **Check and close the old records.** The first allocator row must show accruals 0.40, fallback
+   0.60 and the reason `override`; then record the retired runs once:
+
+   ```bash
+   .venv/bin/python -m hft trade --status
+   .venv/bin/python scripts/paper_report.py --run portfolio-v2
+   scripts/record_paper_day.sh portfolio-broad; scripts/record_paper_day.sh portfolio-accruals
+   ```
+
+Never restart `portfolio-broad` or `portfolio-accruals` after step 3: their saved books still hold
+the closed positions, so reconciliation would fail. Their state and logs stay as the record. The
+forward record of the new run is `docs/portfolio-v2-forward.md`, written by the evening record.
 
 ## Live activation and operations
 
@@ -288,8 +598,14 @@ reconciliation. A second process cannot own the same account by choosing a new
 log or state path.
 
 Actual broker regulatory fees not exposed on an order, external transfers and
-corporate actions currently require operator reconciliation: cash differences
-beyond one cent halt entries rather than being silently treated as trading PnL.
+corporate actions other than stock splits currently require operator reconciliation:
+cash differences beyond one cent halt entries rather than being silently treated as
+trading PnL. A stock split on a held stock is booked automatically (`PortfolioBroker`
+scales the ledger quantity and entry price) only when the broker quantity is an exact
+ratio of whole numbers up to 100, the broker posted a new `SPLIT` activity for that
+stock, and no order is in flight for it. Anything else stays a `broker inventory
+mismatch` and stops the run. The `SPLIT` activity's field layout has not been seen on
+a real paper account; the check uses only its symbol and id.
 Fractional limit order acceptance and fee/settlement behavior still need a real
 paper-account integration run. Broker rules and entitlements are checked through
 account/API responses; the code does not embed an obsolete universal $25,000

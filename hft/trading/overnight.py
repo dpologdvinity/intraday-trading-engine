@@ -27,12 +27,19 @@ reconciliation. A run that stops overnight keeps its positions; restarting it
 sells them at the next open. Entries stop for the day after the account-wide daily
 loss limit and for good after the drawdown limit; both decisions are saved, so a
 restart cannot lift them. Exits are never blocked. Dividends paid on the stocks are
-booked to their ledgers. Network and broker errors are logged and retried; a broker
-report that contradicts the ledger, a reconciliation mismatch that survives a fresh
-poll, or an order unresolved for three hours stops the run for review.
+booked to their ledgers. Network and broker errors are retried with a per-run backoff
+(5 s doubling to 5 min): every attempt writes one row to the run-level `errors.jsonl`
+with the underlying exception, each stock's journal gets one row once the errors last
+5 minutes, and errors lasting 30 minutes (`error_budget`) halt the run with a non-zero
+exit so the watchdog restarts it (`RunHaltedError`). A broker report that contradicts
+the ledger, a reconciliation mismatch that survives a fresh poll, or an order
+unresolved for three hours stops the run for review. A stop request (SIGTERM/SIGINT via
+`hft trade`, or `request_stop`) is honoured within a second of any wait.
 """
 
 import asyncio
+import json
+import threading
 import time
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal
@@ -40,7 +47,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..account import decimal
-from ..broker import BrokerHTTPError, BrokerIntegrityError, BrokerOrder
+from ..broker import (
+    BrokerHTTPError,
+    BrokerIntegrityError,
+    BrokerOrder,
+    BrokerUnavailableError,
+)
 from ..logs import EventLog
 from ..risk import RiskDecision
 from ..sizing import OrderIntent
@@ -60,7 +72,14 @@ CASH_USE = Decimal("0.995")
 MAX_PRICE_AGE = 10 * MINUTE  # entries need a recent trade
 QUANTITY_STEP = Decimal("0.000001")
 MINIMUM_NOTIONAL = Decimal(1)
-ERROR_BACKOFF_SECONDS = 30.0
+# Error backoff, per run (2026-12-31: a fixed 30 s retry wrote a row on all 550 books every
+# 50 s for eight hours of a host DNS outage and never stopped).
+RETRY_FIRST_SECONDS = 5.0  # first wait after a failed tick; doubles each failure
+RETRY_MAX_SECONDS = 300.0  # longest wait between attempts
+ERROR_BUDGET_SECONDS = 1800.0  # errors this long halt the run (`RunHaltedError`)
+JOURNAL_AFTER_SECONDS = 300.0  # errors this long are noted once in every stock's journal
+STOP_POLL_SECONDS = 1.0  # waits check the stop flag this often
+ERRORS_LOG = "errors.jsonl"  # run-level JSON lines: one row per retry, recovery or halt
 STUCK_ORDER_NS = 3 * 3600 * NS  # auction orders resolve within 45 minutes of submission
 
 
@@ -86,8 +105,18 @@ class OvernightBook(SymbolBook):
         self.account.allow_overdraft = True
 
     def submit_order(
-        self, side, quantity, time_in_force, reference_price, now_ns, *, limit=None, cap=None
+        self,
+        side,
+        quantity,
+        time_in_force,
+        reference_price,
+        now_ns,
+        *,
+        limit=None,
+        cap=None,
+        add=False,
     ):
+        """Send one order; a buy while long is refused unless `add` (portfolio top-ups only)."""
         quantity, price = decimal(quantity), decimal(reference_price)
         limit = None if limit is None else decimal(limit)
         # Buys need a price ceiling for the cash checks: the limit, or for market-on-close
@@ -112,7 +141,7 @@ class OvernightBook(SymbolBook):
                 return RiskDecision(False, "buy_needs_limit")
             if self.risk.permanent_halt or self.risk.halted:
                 return RiskDecision(False, self.risk.halted or "permanent_halt")
-            if self.account.position > 0:
+            if self.account.position > 0 and not add:
                 return RiskDecision(False, "already_long")
             if quantity * ceiling > self.account.cash:
                 return RiskDecision(False, "cash_limit")
@@ -172,6 +201,14 @@ _DATA_CLIENT = None
 LATEST_BATCH = 100  # symbols per latest-trades request
 
 
+def batched(items, size=LATEST_BATCH):
+    """Consecutive slices of `items` of at most `size` (the REST symbols-per-request limit)."""
+    if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+        raise ValueError("batch size must be a positive whole number")
+    items = list(items)
+    return [items[start : start + size] for start in range(0, len(items), size)]
+
+
 def last_trade_prices(symbols):
     """{symbol: (price, trade time in UTC ns)} from the latest IEX trades (read-only)."""
     from ..feed import parse_timestamp
@@ -182,8 +219,7 @@ def last_trade_prices(symbols):
         _DATA_CLIENT = ReadOnlyClient()  # one client, so its request budget holds
     client = _DATA_CLIENT
     prices = {}
-    for start in range(0, len(symbols), LATEST_BATCH):
-        batch = symbols[start : start + LATEST_BATCH]
+    for batch in batched(symbols, LATEST_BATCH):
         payload = client.get(
             f"{DATA_BASE}/v2/stocks/trades/latest", {"symbols": ",".join(batch), "feed": "iex"}
         )
@@ -199,6 +235,33 @@ def last_trade_prices(symbols):
     return prices
 
 
+class RunHaltedError(RuntimeError):
+    """Errors outlasted the run's error budget: the run stops so a restart starts fresh."""
+
+
+class ErrorStreak:
+    """Consecutive failed ticks of a run and the backoff before the next attempt."""
+
+    def __init__(self, first_seconds, max_seconds):
+        self.first_seconds, self.max_seconds = first_seconds, max_seconds
+        self.reset()
+
+    def reset(self):
+        self.failures, self.first_ns, self.journaled = 0, None, False
+
+    def fail(self, now_ns) -> float:
+        """Count a failure at `now_ns`; returns the wait in seconds before the next try."""
+        if not self.failures:
+            self.first_ns = now_ns
+        delay = min(self.max_seconds, self.first_seconds * 2**self.failures)
+        self.failures += 1
+        return delay
+
+    def seconds(self, now_ns) -> float:
+        """Seconds since the streak's first failure (0 without one)."""
+        return 0.0 if self.first_ns is None else (now_ns - self.first_ns) / NS
+
+
 class OvernightRunner:
     def __init__(
         self,
@@ -210,12 +273,16 @@ class OvernightRunner:
         clock=time.time_ns,
         sleep=asyncio.sleep,
         calendar_source=None,
+        retry_first=RETRY_FIRST_SECONDS,
+        retry_max=RETRY_MAX_SECONDS,
+        error_budget=ERROR_BUDGET_SECONDS,
     ):
         if not config.strategy.is_scheduled:
             raise ValueError("the overnight runner trades the overnight-drift strategy")
         self.config, self.broker, self.windows = config, broker, windows
         self.prices, self.clock, self.sleep = prices, clock, sleep
         self.calendar_source = calendar_source
+        self._init_retry(config.log_dir, retry_first, retry_max, error_budget)
         self.started_ns = clock()
         self.guard = AccountGuard(
             sum((decimal(b) for b in config.budgets.values()), Decimal(0)),
@@ -230,8 +297,8 @@ class OvernightRunner:
         self.last_prices = {}  # symbol -> (price, trade ns)
         self.logs = {}
         for symbol in config.symbols:
-            log = EventLog(config.log_dir / f"{symbol}-{self.started_ns}.jsonl", clock=clock)
             book = broker.book(symbol)
+            log = EventLog(broker.journal_path(config.log_dir, book, self.started_ns), clock=clock)
             log.write(
                 "start",
                 event_ns=self.started_ns,
@@ -245,10 +312,26 @@ class OvernightRunner:
                     "strategy": config.strategy.name,
                     "strategy_version": config.strategy.version,
                     "account_id": broker.account_id,
+                    **broker.journal_metadata(book),
                 },
             )
             self.logs[symbol] = log
         self.trades_seen = {s: len(broker.book(s).account.trades) for s in config.symbols}
+
+    def _init_retry(self, log_dir, retry_first, retry_max, error_budget):
+        """Backoff, error budget and stop flag (shared by subclasses with their own init)."""
+        if not 0 < retry_first <= retry_max or error_budget <= 0:
+            raise ValueError("retry waits and the error budget must be positive")
+        self.retry_first, self.retry_max = float(retry_first), float(retry_max)
+        self.error_budget = float(error_budget)
+        self.errors_path = Path(log_dir) / ERRORS_LOG
+        # A threading.Event: `hft trade` sets it from a signal handler, which also runs
+        # while a tick blocks in synchronous code (a refresh, a slow DNS lookup).
+        self.stop_requested = threading.Event()
+
+    def request_stop(self):
+        """Ask the run to stop: waits end within a second and the loop then shuts down."""
+        self.stop_requested.set()
 
     # Helpers --------------------------------------------------------------
     def _window(self, now):
@@ -383,6 +466,15 @@ class OvernightRunner:
                 step = f"exit-{(now - window.open_ns) // MINUTE}"
                 if (symbol, window.session_id, step) not in self.attempted:
                     self._submit(symbol, "sell", position, "day", price, now, step, window)
+
+    def _cancel_late_entries(self, window, now):
+        """A day limit the price ran away from would stay open all day."""
+        for symbol in self.config.symbols:
+            book = self.broker.book(symbol)
+            order = book.pending
+            if order and order.intent.side == "buy" and not order.cancel_requested:
+                self._quality("entry not filled in the entry window; cancelled", [symbol])
+                book.cancel()
 
     def _check_guard(self, window, now):
         """Once per session before entries: one overnight cycle since the last check."""
@@ -525,34 +617,95 @@ class OvernightRunner:
         for symbol, execution in self.broker.recovered_fills:
             self._record(symbol, execution)
         state = {"poll": 0, "reconcile": 0, "calendar": self.clock() + 6 * 3600 * NS}
+        streak = ErrorStreak(self.retry_first, self.retry_max)
         try:
-            while until_ns is None or self.clock() < until_ns:
+            while (until_ns is None or self.clock() < until_ns) and not self.stopping():
                 now = self.clock()
                 # Broker calls run on this thread: cancelling the task can never leave a
                 # request mutating the ledger while shutdown runs.
                 try:
                     window = self._tick(state)
                 except BrokerHTTPError as error:
-                    self._quality(f"broker HTTP {error.status}; retrying")
-                    await self.sleep(ERROR_BACKOFF_SECONDS)
+                    await self._backoff(streak, f"broker HTTP {error.status}")
                     continue
                 except (OSError, ValueError) as error:
-                    self._quality(f"error: {error}; retrying")
-                    await self.sleep(ERROR_BACKOFF_SECONDS)
+                    await self._backoff(streak, f"error: {type(error).__name__}: {error}")
                     continue
                 except RuntimeError as error:
-                    stop = isinstance(error, BrokerIntegrityError) or any(
-                        text in str(error) for text in ("mismatch", "unexpected broker")
+                    stop = isinstance(error, BrokerIntegrityError) or (
+                        not isinstance(error, BrokerUnavailableError)
+                        and any(text in str(error) for text in ("mismatch", "unexpected broker"))
                     )
                     if stop:
                         raise  # the broker contradicts the ledger: stop for a human
-                    self._quality(f"error: {error}; retrying")
-                    await self.sleep(ERROR_BACKOFF_SECONDS)
+                    await self._backoff(streak, f"error: {error}")
                     continue
+                if streak.failures:
+                    self._run_row(
+                        "recovered",
+                        failures=streak.failures,
+                        seconds=streak.seconds(self.clock()),
+                    )
+                    streak.reset()
+                # At most 10 s: the loop checks the stop flag before every tick.
                 await self.sleep(1.0 if window and self._near(window, now) else 10.0)
         finally:
             await self.shutdown()
         return self.summary()
+
+    def stopping(self) -> bool:
+        """True once a stop was requested (also the default refresh's `stop` callable)."""
+        return self.stop_requested.is_set()
+
+    async def _wait(self, seconds):
+        """Sleep `seconds` (a backoff of up to 5 min) in slices: a stop request ends the wait
+        within a second."""
+        remaining = seconds
+        while remaining > 0 and not self.stopping():
+            step = min(STOP_POLL_SECONDS, remaining)
+            await self.sleep(step)
+            remaining -= step
+
+    def _run_row(self, event, **fields):
+        """One row in the run-level `errors.jsonl` (never one per stock)."""
+        row = {"event": event, "event_ns": self.clock(), **fields}
+        self.errors_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.errors_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+
+    async def _backoff(self, streak, reason):
+        """Record a failed tick and wait out its backoff; halt past the error budget.
+
+        Every attempt writes one run-level row. Each stock's journal is written twice at
+        most per streak: once when the errors have lasted `JOURNAL_AFTER_SECONDS` (a
+        missed decision window shows on the stock) and once at the halt. The halt raises
+        `RunHaltedError` (exit status 1 from `hft trade`) instead of looping forever: no
+        order is placed after it, shutdown still cancels open orders, and the watchdog
+        restarts the run with a fresh broker client and full startup checks.
+        """
+        now = self.clock()
+        delay = streak.fail(now)
+        elapsed = streak.seconds(now)
+        if elapsed >= self.error_budget:
+            minutes = f"{self.error_budget / 60:.0f} min"
+            self._run_row("halted", reason=reason, failures=streak.failures, seconds=elapsed)
+            self._quality(f"halted: {reason}; errors for {minutes}, the run stops for a restart")
+            raise RunHaltedError(
+                f"halted after {minutes} of errors ({streak.failures} attempts): {reason}"
+            )
+        self._run_row(
+            "retry",
+            reason=reason,
+            failures=streak.failures,
+            first_ns=streak.first_ns,
+            delay_seconds=delay,
+        )
+        if elapsed >= JOURNAL_AFTER_SECONDS and not streak.journaled:
+            streak.journaled = True
+            self._quality(
+                f"{reason}; retrying with backoff for {elapsed / 60:.0f} min ({ERRORS_LOG})"
+            )
+        await self._wait(delay)
 
     async def shutdown(self):
         """Cancel open orders; positions stay and are sold at the next open after a restart."""
