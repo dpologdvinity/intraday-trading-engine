@@ -76,6 +76,16 @@ PBO_LIMIT = 0.5
 PBO_BLOCKS = 12
 BLOCKS = (("2021-22", 2021, 2022), ("2023", 2023, 2023), ("2024H1", 2024, 2024))
 HALVES = (("2021-22", 2021, 2022), ("2023-24", 2023, 2024))
+# Series tags that mark a single-company market (the spec excludes them). Fixed from the
+# tags of the traded Financials series before any return was computed.
+SINGLE_NAME_TAGS = frozenset({"Company news", "Company metrics", "CEOs", "Companies"})
+
+
+def single_name_series(series_meta: list[dict]) -> frozenset[str]:
+    """Tickers of series whose tags mark a single-company market."""
+    return frozenset(
+        s["ticker"] for s in series_meta if SINGLE_NAME_TAGS & set(s.get("tags") or [])
+    )
 
 
 @dataclass(frozen=True)

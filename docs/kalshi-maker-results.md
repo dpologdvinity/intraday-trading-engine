@@ -60,3 +60,124 @@ How the schedule is applied (fixed here, before any return):
 - The fee is computed per execution (each print that fills part of a resting lot), rounded
   up to the centicent as the PDF states. The memo's reading "round up to the cent" would
   charge more per small fill; the stress run covers the heavier case.
+
+## Step 0b and 0c: universe and trades (development window only)
+
+Download design, fixed before the pull:
+
+- Only the development window was requested: every UTC day from 2021-07-01 to 2024-06-30.
+  The download code refuses any trade request outside it (`WindowError`, tested). The
+  validation (2024-07-01..2025-06-30) and test windows were never requested.
+- Trades were pulled for the whole exchange by day (`/historical/trades` with `min_ts` and
+  `max_ts`), not market by market. A probe of six days found 1,200 to 8,100 prints a day,
+  so the window costs about 5,000 requests, against at least one request per market for
+  some 10^5 markets. That is far below the 50,000-request sampling threshold, so no
+  sampling was needed and the sports control uses every sports market.
+- The universe is every market with at least one print in the window. A market without a
+  print can never reach a decision point or fill. Markets were then fetched in batches of
+  100 tickers from `/historical/markets`, and their events from `/events`. Tickers that
+  contain a comma were fetched one at a time by path.
+- A market that trades in the window but closes after 2024-06-30 keeps only its identity
+  and times on disk. Its result and settlement fields are dropped before the row is
+  written, so no validation-window outcome reached the cache. Such markets are excluded.
+- Markets that opened before 2021-07-01 are excluded, because their earlier prints are
+  outside the window and their decision points cannot be placed.
+- Category: the series-level category of the event's current series (the pre-2025 events
+  were re-parented to `KX` series), else the series of the ticker prefix, else the event's
+  own category field. Primary: Economics, Financials, Climate and Weather. Sports is the
+  secondary row. Everything else is out of the study.
+- Candlesticks were not downloaded. The spec uses them for spread and mid context only, and
+  the frozen policy and fill models read trade prints alone.
+
+## Step 1: how the frozen policy was read
+
+These readings were fixed in code and tests before any return was computed. Where the spec
+admits two readings, the one taken is stated.
+
+- Decision points. The first print strictly after `open_time` plus one hour. Then, on each
+  later New York calendar day, the first print strictly after 14:00 ET on that day. A day
+  with no afternoon print has no decision. Prints after `close_time` are ignored.
+- Side and price. At a decision print with yes price p, the quoter bids on the outcome
+  whose last traded price (p for yes, 1 - p for no) is in the band. When both are (p =
+  0.50), yes is taken. The bid is one cent below that price, for 10 contracts. For
+  `kalshi-maker-mid70` the same test uses the band [0.70, 0.90] on the last traded price.
+- One bid per market. A bid rests from the print after its decision print up to and
+  including the market's next decision print, which can still fill it. It is then
+  cancelled at no cost, whether or not a new bid replaces it. The last bid rests to the
+  market's last print.
+- Budget. "$500 per market day" is read as placed notional (bid price x 10) of at most $500
+  per New York calendar day across all markets of the trial. A per-market reading could
+  never bind, since one lot costs at most $9.40. Resting notional (bid x unfilled
+  contracts of live bids) is capped at $5,000 at each decision. Within a day, candidates
+  are admitted in listing order (`open_time`, then ticker), so the earliest-listed markets
+  keep their bids. Each trial has its own budget.
+- Fills are at the bid price. A print's price is read on the bid's outcome (the no price of
+  a no bid), whichever side the taker was on. A print strictly below a resting bid could
+  only happen if that bid had already been matched. Quantities may be fractional (the 50%
+  and 25% rules give expected fills). Each partial fill is one execution for the fee.
+- Net per contract is the settlement value of the bid's outcome, minus the bid, minus fees.
+
+Statistics:
+
+- Unit: one settled lot (the filled part of one bid), clustered by event. The mean net
+  return per contract is the ratio sum(net) / sum(contracts).
+- Interval: a moving-block bootstrap over event clusters, written for this family because
+  the wave-2 helpers resample daily cohorts. Events are ordered by settlement time and
+  blocks hold ceil(n^(1/3)) consecutive events, so same-day events across cities or
+  indices stay together. 98.75%, 10,000 resamples, fixed seed.
+- Effective clusters: the number of events with a fill, and the Kish effective number with
+  contracts per event as weights.
+- Year blocks (2021-22, 2023, 2024 H1) and halves (2021-22, 2023-24) group lots by
+  settlement date. The pass rule reads the blocks under the base fill model.
+- Monthly returns: sum(net) / sum(cost) of the lots settling in each month, with idle months
+  left out. Sharpe is the monthly mean over its standard deviation, times the square root of
+  12. DSR comes in two forms at `ledger_trials() + 5`: the full form with the series' skew
+  and kurtosis, and the normal form with skew 0 and kurtosis 3, both with 12 periods a year.
+  The candidate gate uses the full form.
+- PBO: CSCV across the five trials' monthly base-model returns, with idle months as NaN and
+  12 blocks of three months.
+- Controls (not trials): the takers on the other side of every fill (minus gross, minus the
+  taker fee); matched random bids (same start time, price and lifetime, a uniformly drawn
+  market of the same trial universe that is open and printing, random side); the sports
+  replay; the taker-fee stress run (round-up(0.07 x C x P x (1 - P)) on every execution
+  instead of the maker fee); and the 2021-22 and 2023-24 halves.
+
+### Step 0b: universe counts
+
+Eligible markets / events by category and close year (the year is a calendar year in
+UTC; 2021 covers July to December and 2024 January to June):
+
+| Category | Role | 2021 (Jul-Dec) | 2022 | 2023 | 2024 (Jan-Jun) | Total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Economics | trial econ | 125 / 112 | 1,040 / 323 | 1,520 / 315 | 842 / 175 | 3,527 / 925 |
+| Financials | trial fin | 1 / 1 | 5,735 / 786 | 12,322 / 2,069 | 10,525 / 1,858 | 28,583 / 4,714 |
+| Climate and Weather | trial weather | 625 / 511 | 3,050 / 1,205 | 6,084 / 1,268 | 3,873 / 765 | 13,632 / 3,749 |
+| Sports | control | 0 / 0 | 1 / 1 | 0 / 0 | 0 / 0 | 1 / 1 |
+| Commodities | out of study | 0 / 0 | 760 / 80 | 1,583 / 253 | 615 / 118 | 2,958 / 451 |
+| Companies | out of study | 0 / 0 | 0 / 0 | 0 / 0 | 4 / 1 | 4 / 1 |
+| Crypto | out of study | 0 / 0 | 0 / 0 | 0 / 0 | 1,692 / 186 | 1,692 / 186 |
+| Entertainment | out of study | 23 / 21 | 141 / 36 | 191 / 42 | 734 / 132 | 1,089 / 231 |
+| Health | out of study | 172 / 155 | 361 / 299 | 14 / 10 | 3 / 2 | 550 / 466 |
+| Politics | out of study | 52 / 30 | 731 / 126 | 983 / 157 | 537 / 103 | 2,303 / 416 |
+| Science and Technology | out of study | 13 / 9 | 9 / 9 | 5 / 1 | 38 / 14 | 65 / 33 |
+| Transportation | out of study | 118 / 116 | 51 / 28 | 0 / 0 | 1 / 1 | 170 / 145 |
+| World | out of study | 89 / 82 | 291 / 154 | 13 / 5 | 6 / 2 | 399 / 243 |
+
+Of 56,272 traded market tickers, 54,973 are eligible. The rest:
+
+| Reason | Markets |
+| --- | ---: |
+| Closes after 2024-06-30 (outcome never stored) | 1,182 |
+| Single-company series (excluded by the spec) | 70 |
+| No row in `/historical/markets` | 43 |
+| Opened before 2021-07-01 | 4 |
+
+- Single-company rule. A series is a single-company market when its tags include
+  "Company news", "Company metrics", "CEOs" or "Companies". This was fixed from the tags of
+  the traded Financials series before any return was computed. It removes 27 series (for
+  example KXTESLA, KXNETFLIXSUBS, KXOPENAICEO, KXTIKTOKBAN), 41 of them Financials markets.
+- Sports barely existed on Kalshi before mid-2024: one market in the whole window. The
+  sports control is therefore empty in practice, and no sports cap was needed.
+- Financials here means indices (S&P 500, Nasdaq-100), Treasury yields and FX. Gold and
+  oil sit in the separate Commodities category, which the spec does not name, so they are
+  out. Financials dominate by count: daily and hourly index and FX range markets.

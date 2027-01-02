@@ -43,10 +43,11 @@ FEES = ROOT / "data" / "kalshi" / "fees.json"
 OUT = ROOT / "artifacts" / "kalshi-maker"
 METHOD = "kalshi"
 SEED = 20270102
-# Financials series on single companies (the spec excludes any single-name company market).
-# Fixed from the series titles and tags of the universe before any return was computed
-# (`universe` lists every traded Financials series); see docs/kalshi-maker-results.md.
-SINGLE_NAME: frozenset[str] = frozenset()
+
+
+def _single_name(history: Path) -> frozenset[str]:
+    """Series excluded as single-company markets (`km.SINGLE_NAME_TAGS` on series tags)."""
+    return km.single_name_series(kh.read_json(history / "series.json", []))
 
 
 def _log(message: str) -> None:
@@ -102,7 +103,7 @@ def _fees(path: Path = FEES) -> dict:
 
 def cmd_universe(args: argparse.Namespace) -> int:
     """Counts per category and close year (markets and events) and exclusion reasons."""
-    universe = km.load_universe(args.history, _fees(args.fees), SINGLE_NAME)
+    universe = km.load_universe(args.history, _fees(args.fees), _single_name(args.history))
     counts = km.universe_counts(universe)
     series_meta = {x["ticker"]: x for x in kh.read_json(args.history / "series.json", [])}
     fin: dict[str, int] = {}
@@ -118,7 +119,19 @@ def cmd_universe(args: argparse.Namespace) -> int:
         }
         for k, v in sorted(fin.items())
     }
-    counts["single_name_excluded"] = sorted(SINGLE_NAME)
+    excluded = _single_name(args.history)
+    counts["single_name_excluded"] = sorted(
+        {r["series"] for r in universe.values() if r["reason"] == "single-name series"}
+    )
+    counts["single_name_series_listed"] = len(excluded)
+    prints: dict = {}
+    for ticker, (_, last, n) in kh.traded_tickers(args.history).items():
+        r = universe.get(ticker) or {}
+        if r.get("reason") == "":
+            year = str(datetime.fromtimestamp(r["close_ts"], UTC).year)
+            cell = prints.setdefault(r["category"], {})
+            cell[year] = cell.get(year, 0) + n
+    counts["prints"] = prints
     counts["manifest"] = kh.read_json(args.history / "manifest.json", {})
     km.write_json(args.out / "universe.json", counts)
     years = sorted({y for c in counts["categories"].values() for y in c})
@@ -130,6 +143,9 @@ def cmd_universe(args: argparse.Namespace) -> int:
         ]
         print(f"| {cat} | " + " | ".join(cells) + " |")
     print("reasons", counts["reasons"])
+    print("single-name series excluded", counts["single_name_excluded"])
+    for cat, by in sorted(prints.items()):
+        print("prints", cat, by, sum(by.values()))
     return 0
 
 
@@ -187,7 +203,7 @@ def family_trials(ledger: Path, ids: list[str], expected: int) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     began = time.monotonic()
-    universe = km.load_universe(args.history, _fees(args.fees), SINGLE_NAME)
+    universe = km.load_universe(args.history, _fees(args.fees), _single_name(args.history))
     groups = {g for t in (*km.TRIALS, km.SPORTS) for g in t.groups}
     markets = km.load_markets(args.history, universe, groups)
     _log(f"loaded {len(markets)} markets with prints ({time.monotonic() - began:.0f} s)")
