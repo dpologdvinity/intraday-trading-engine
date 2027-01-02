@@ -816,6 +816,10 @@ def run(args: argparse.Namespace) -> int:
         if (args.out / vid / "summary.json").exists() and not args.overwrite:
             _log(f"{name}: already scored ({vid}); skipped")
             continue
+        key = gate_key(config)  # checked before anything is written
+        gate = gates.get(key) if key else None
+        if key and gate is None:
+            raise SystemExit(f"error: no IC gate {key} for model variant {name}")
         universe = UNIVERSE_OF[config["universe"]]
         code, hold, terminal = config["tier"], config["hold"], config["terminal"]
         score = ctx.score(universe, code, config["score"])
@@ -828,10 +832,6 @@ def run(args: argparse.Namespace) -> int:
         summary = write_variant(
             args.out, name, config, folds, daily, series_dates, hold=1, per_fold_3x=False
         )
-        key = gate_key(config)
-        gate = gates.get(key) if key else None
-        if key and gate is None:
-            raise SystemExit(f"error: no IC gate {key} for model variant {name}")
         apply_gate(summary, gate)
         held = [n for n in net.names if n > 0]
         summary["names_per_rebalance"] = float(np.mean(held)) if held else 0.0
