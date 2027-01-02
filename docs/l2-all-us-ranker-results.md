@@ -338,4 +338,9 @@ not pass in either tier, so no small-cap accruals sleeve follows.
 .venv/bin/python scripts/l2_all_us.py summarize      # comparison.json (authoritative verdicts)
 ```
 
-The controller records the 12 ledger rows once.
+The controller records the 12 trial rows once. Controls are never recorded, and a rerun adds
+nothing:
+
+```bash
+.venv/bin/python scripts/l2_all_us.py summarize --record docs/research/idea-ledger.md
+```

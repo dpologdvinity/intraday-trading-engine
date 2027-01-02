@@ -864,7 +864,12 @@ def summarize(args: argparse.Namespace) -> int:
     The verdict in comparison.json is authoritative (the pre-registered rule: pass, ledger
     DSR >= 0.9 and PBO over the 8 model trials < 0.5; "IC gate fail" where forced). It is
     also written into each trial's summary.json as `verdict`, which the ledger row prints.
-    The harness's own `candidate` flag (full DSR, PBO over all 12) is informational."""
+    The harness's own `candidate` flag (full DSR, PBO over all 12) is informational.
+
+    `--record PATH` appends the 12 trial rows to the ledger at PATH once (controls never;
+    a rerun adds nothing). The controller runs it once; a rerun after recording prints DSRs
+    at a trial count that includes this family's own rows.
+    """
     from hft.ml.rl_train import pbo
     from hft.ml.wave2 import pbo_matrix, variant_id, wave2_summarize
 
@@ -885,6 +890,13 @@ def summarize(args: argparse.Namespace) -> int:
             if _model_trial(config):
                 model_ids.append(vid)
     kwargs = {"method": METHOD, "expected": EXPECTED, "pbo_per_session": True}
+    if getattr(args, "record", None) is not None:
+        if len(trial_ids) != EXPECTED:
+            raise SystemExit(f"error: {len(trial_ids)} trial variants scored, need {EXPECTED}")
+        # wave2_summarize appends one row per trial variant of `folder` (controls never),
+        # skips ids already in the ledger, and computes the DSR at the ledger's current
+        # trial count + 12 right before writing
+        kwargs |= {"ledger": args.record, "record": True}
     result = wave2_summarize(folder, dsr="full", **kwargs)
     pbo8 = None
     if len(model_ids) == 8:
@@ -1001,7 +1013,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--only", nargs="*", help="score only these variant names")
     r.add_argument("--overwrite", action="store_true")
     r.set_defaults(func=run)
-    sub.add_parser("summarize").set_defaults(func=summarize)
+    m = sub.add_parser("summarize")
+    m.add_argument("--record", type=Path, help="append the 12 trial rows to this ledger")
+    m.set_defaults(func=summarize)
     return parser
 
 

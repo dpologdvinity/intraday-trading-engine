@@ -527,3 +527,36 @@ def test_models_train_on_the_trial_universes():
         (u, c) for c, u in TRIAL_UNIVERSE.items()
     }
     assert all(LOOKAHEAD_UNIVERSE[code] == control for _, code, control in TRAIN_SETS)
+
+
+def test_summarize_record_writes_the_12_trial_rows_once_and_no_controls(tmp_path):
+    import sys
+    from argparse import Namespace
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from hft.ideas.harness import ledger_header
+    from hft.ml.wave2 import FoldResult, write_variant
+    from scripts.l2_all_us import METHOD, summarize, variant_plan
+
+    out = tmp_path / "out"
+    rng = np.random.default_rng(7)
+    dates = _dates(2 * 252, "2015-01-01")
+    plan = variant_plan()
+    trials = [(n, c) for n, c in plan if not c.get("control")]
+    controls = [(n, c) for n, c in plan if c.get("control")][:2]
+    for name, config in trials + controls:
+        folds = {}
+        for year in (2015, 2016):
+            daily = rng.normal(2e-4, 1e-2, 252)
+            folds[year] = FoldResult(daily, daily * 0.9, rng.normal(0, 0.05, 20), daily, None)
+        daily = np.concatenate([f.daily for f in folds.values()])
+        write_variant(out, name, config, folds, daily, dates, hold=1, per_fold_3x=False)
+    ledger = tmp_path / "idea-ledger.md"
+    ledger.write_text(ledger_header())
+    for _ in range(2):
+        assert summarize(Namespace(out=out, record=ledger)) == 0
+    rows = [line for line in ledger.read_text().splitlines() if f"| {METHOD} " in line]
+    assert len(rows) == 12
+    assert not any("control-" in line for line in rows)
+    assert {line.split(" | ")[1].split(" ")[2] for line in rows} == {n for n, _ in trials}
