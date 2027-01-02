@@ -78,6 +78,16 @@ Semantics:
   a book for every symbol.
 - `accruals` sleeves (`top`, default 25) hold the lowest-accruals names
   (`hft.portfolio.sleeves.accruals`).
+- `cash_symbol` (optional, fallback sleeve only; default unset = plain cash) names a Treasury
+  bill ETF (`configs/portfolio-v2.toml`: SGOV) in which the fallback holds its capital while
+  its trend filter keeps it out of the market. It must be a Treasury bill or money-market ETF:
+  the runner's account guard and shadow rows accept its latest trade of any age, which is safe
+  only for a fund whose price moves by cents
+  (`docs/specs/2026-12-31-cash-yield-holding-design.md`). It gets one more book,
+  `(fallback, cash_symbol)`, with the sleeve's book budget, and it may not be one of the
+  portfolio's `symbols` (the fallback never ranks it, and no other sleeve may hold it). The
+  runner implements the holding; the sleeve, the allocator and the backtester know nothing of
+  it. Setting it changes the file's bytes, hence the run identity.
 - `series` sleeves are validation series only: they have no live trader and no books.
 - `multiday_drawdown` is parsed and validated here and REQUIRED for every traded sleeve
   (momentum, fallback), because the account's 5% latch is off for multi-day sleeves and
@@ -141,6 +151,7 @@ SLEEVE_KEYS = frozenset(
         "shadow_when_unfunded",
         "weight_override",
         "override_reason",
+        "cash_symbol",
     }
 )
 FRACTION_TOLERANCE = 1e-9
@@ -166,7 +177,9 @@ def _fraction(name: str, value: object) -> float:
 class SleeveConfig:
     """One sleeve: `params` holds `fraction`, the optional `pbo` and the kind's parameters
     (`top` for momentum, `names` and `trend_window` for the fallback), defaults filled in.
-    `override` is the optional hand-pinned allocator weight with its reason."""
+    `override` is the optional hand-pinned allocator weight with its reason. `cash_symbol`
+    (fallback only) is the ticker that holds the sleeve's capital while it is out of the
+    market; None holds plain cash."""
 
     name: str
     kind: SleeveKind
@@ -174,6 +187,7 @@ class SleeveConfig:
     validation_series: Path | None
     shadow_when_unfunded: bool = True
     override: WeightOverride | None = None
+    cash_symbol: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not SLEEVE_NAME.fullmatch(self.name):
@@ -211,7 +225,21 @@ class SleeveConfig:
             raise TypeError(f"sleeve {self.name}: shadow_when_unfunded must be true or false")
         if self.override is not None:
             self._check_override(params["fraction"])
+        if self.cash_symbol is not None:
+            self._check_cash_symbol()
         object.__setattr__(self, "params", params)
+
+    def _check_cash_symbol(self) -> None:
+        """A ticker (the `SYMBOL` format, so never empty), on the fallback sleeve only."""
+        symbol = self.cash_symbol
+        if not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol):
+            raise ValueError(
+                f'sleeve {self.name}: cash_symbol must be a ticker like "SGOV", got {symbol!r}'
+            )
+        if self.kind != "fallback":
+            raise ValueError(
+                f"sleeve {self.name}: cash_symbol is supported on the fallback sleeve only"
+            )
 
     def _check_override(self, fraction: float) -> None:
         """A pinned weight needs a sleeve that trades, takes no remainder and can hold it."""
@@ -345,15 +373,31 @@ class PortfolioConfig:
                 raise ValueError("half_spread_default_bps must be positive")
         if not self.sleeve_symbols(self.fallback):
             raise ValueError("the fallback sleeve needs at least one ML-universe symbol")
+        for sleeve, symbol in self.cash_symbols.items():
+            if symbol in self.symbols:
+                raise ValueError(
+                    f"sleeve {sleeve}: cash_symbol {symbol} is one of the portfolio's symbols; "
+                    "the cash holding needs a book of its own"
+                )
 
     def sleeve_symbols(self, sleeve: SleeveConfig) -> tuple[str, ...]:
-        """Symbols the sleeve has books for: ML-universe names for the fallback, else all."""
+        """Symbols the sleeve trades: ML-universe names for the fallback, else all."""
         if sleeve.kind != "fallback":
             return self.symbols
         from ..ml.universe import UNIVERSE
 
         universe = {s.ticker for s in UNIVERSE}
         return tuple(s for s in self.symbols if s in universe)
+
+    def book_symbols(self, sleeve: SleeveConfig) -> tuple[str, ...]:
+        """Symbols the sleeve has books for: the ones it trades plus its `cash_symbol`."""
+        cash = () if sleeve.cash_symbol is None else (sleeve.cash_symbol,)
+        return self.sleeve_symbols(sleeve) + cash
+
+    @property
+    def cash_symbols(self) -> dict[str, str]:
+        """Sleeve name -> `cash_symbol`, for the sleeves that set one."""
+        return {s.name: s.cash_symbol for s in self.sleeves if s.cash_symbol is not None}
 
     @property
     def fallback(self) -> SleeveConfig:
@@ -365,8 +409,8 @@ def book_budgets(config: PortfolioConfig) -> dict[BookKey, Decimal]:
     """Dollar budget per `(sleeve, symbol)` book: the sleeve's capital, `fraction x total`.
 
     Every traded sleeve gets a book for every symbol, because any symbol may be chosen, and
-    each book may hold up to the sleeve's whole capital (a soft cap; the books of a sleeve
-    share it). The sum over books is therefore not the cash the run needs: the broker is
+    one for its `cash_symbol` when it sets one (`PortfolioConfig.book_symbols`). Each book
+    may hold up to the sleeve's whole capital (a soft cap; the books of a sleeve share it). The sum over books is therefore not the cash the run needs: the broker is
     started with `total_budget` for that, and the runner sizes positions against
     `total_budget`, never against book cash. Cents are rounded down.
     """
@@ -378,7 +422,7 @@ def book_budgets(config: PortfolioConfig) -> dict[BookKey, Decimal]:
         per_book = per_book.quantize(CENT, ROUND_DOWN)
         if per_book <= 0:
             raise ValueError(f"sleeve {sleeve.name}: book budget rounds to zero")
-        for symbol in config.sleeve_symbols(sleeve):
+        for symbol in config.book_symbols(sleeve):
             budgets[(sleeve.name, symbol)] = per_book
     return budgets
 
@@ -452,6 +496,7 @@ def _sleeve(table: object, root: Path) -> SleeveConfig:
         validation_series=path,
         shadow_when_unfunded=table.get("shadow_when_unfunded", True),
         override=_override(table),
+        cash_symbol=table.get("cash_symbol"),
     )
 
 

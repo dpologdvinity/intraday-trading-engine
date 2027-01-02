@@ -259,7 +259,10 @@ sleeve and a trend-filtered, lowest-spread fallback basket) with an evidence-bas
 allocator: a sleeve with a positive validation mean but weak evidence gets a 5% probation
 weight, funded sleeves get a fractional Kelly weight capped at 40%, and whatever is not
 allocated goes to the fallback basket. A config may pin one sleeve's weight (at most the
-cap) with a written reason as forward paper evidence; that is not research funding. A nested
+cap) with a written reason as forward paper evidence; that is not research funding. While the
+fallback's trend filter is off, a config may hold its idle capital in a Treasury bill ETF
+(`cash_symbol`, SGOV in `configs/portfolio-v2.toml`), reported as "cash yield" and never as a
+strategy result. A nested
 walk-forward backtester replays the sleeves and the allocator on daily bars with the idea
 harness's cost model.
 The development dry run (2016-2022 bars, criteria over 2021-2022) fails: +1.3% total at

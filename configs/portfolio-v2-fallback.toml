@@ -1,0 +1,50 @@
+# Contingency for the 2027-01-04 restructure if the family J amendment fails: trend-filtered holding plus cash yield only
+#
+# The same file as configs/portfolio-v2.toml without its accruals sleeve (so no weight_override):
+# the trend-filtered fallback basket takes the whole $5,000 budget while its 200-day filter
+# allows, and its capital is held in SGOV (cash yield) while the filter keeps it out of the
+# market. Use it instead of portfolio-v2.toml only if the disclosed family J amendment fails
+# (docs/operations.md, "Restructure to portfolio-v2"). The symbols file is kept so the trend
+# filter reads the same 493-name index as portfolio-v2.
+#
+#   SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-v2-fallback.toml \
+#       RUN=portfolio-v2-fallback tmp/start-portfolio.sh
+#   python -m hft trade --paper --strategy portfolio:configs/portfolio-v2-fallback.toml \
+#       --name portfolio-v2-fallback             # real paper orders
+#
+# Field reference: hft/trading/portfolio_config.py. This file has its own run identity, so it
+# runs under its own run name. A real run starts only on a flat account with no open orders.
+
+total_budget = 5000                 # dollars the portfolio sizes against
+k = 2.0                             # edge gate: claimed edge >= k x round-trip cost
+symbols_file = "configs/sp500-2026-12-26.txt"   # 493 S&P 500 names (survivorship-biased)
+data_root = "data/ml-broad"         # broad daily bars, refreshed in place
+half_spread_default_bps = 5.0       # edge-gate half-spread of names outside the ML universe
+refresh_time = "08:55"              # New York time of the daily bar refresh
+trade_window = ["09:31", "10:30"]   # rebalance orders only inside this window
+allocate_weekday = 0                # weekly allocator step on Monday (or the first
+                                    # session after it), before the open
+
+[allocator]                         # the merged allocator policy (plan 1)
+probation = 0.05
+cap = 0.40
+dsr_min = 0.9
+pbo_max = 0.5
+paper_sessions_min = 20
+defund_window = 40
+
+[multiday_drawdown]                 # rolling 60-session limits (guard pre-registration)
+fallback = 0.10
+
+[[sleeves]]
+name = "fallback"
+kind = "fallback"                   # trades ML-universe names only (its default)
+fraction = 1.0                      # receives the remainder of the allocation
+names = 5
+trend_window = 200
+# Idle capital: while the trend filter keeps the basket out of the market, the sleeve holds
+# its capital in SGOV (iShares 0-3 Month Treasury Bond ETF: about $100 a share, a one-cent
+# spread, daily liquidity, fractional) instead of cash, and sells it first when it buys the
+# basket. A runner feature, not a strategy: no research claim
+# (docs/specs/2026-12-31-cash-yield-holding-design.md). Its journal says role "cash_yield".
+cash_symbol = "SGOV"

@@ -479,6 +479,53 @@ gave; `paper_report.py` prints them. The defund check still applies: a negative 
 (it is then shadow-tracked and can recover). The restructure replaces the runs `portfolio-broad`
 and `portfolio-accruals`; the account-2 `momentum` run is not touched.
 
+**Cash-yield holding.** The config also sets `cash_symbol = "SGOV"` on the fallback sleeve
+([spec](specs/2026-12-31-cash-yield-holding-design.md)). Cash on the paper account earns nothing,
+and the fallback's capital (0.60 of the budget) sits idle whenever the 200-day trend filter keeps
+the basket out of the market. While that lasts, the runner holds the capital in SGOV, the iShares
+0-3 Month Treasury Bond ETF: about $100 a share, a one-cent spread, fractional on Alpaca, paying
+roughly the Treasury bill rate as monthly dividends. This is a near-riskless small gain, not a
+strategy, and makes no research claim.
+
+- **Buy.** In the 09:31-10:30 window, once every basket book is flat with no order pending, the
+  runner buys SGOV for the sleeve's capital, priced like any entry: a fresh IEX trade and a day
+  limit 1% above it, so about 1% stays in cash. It tries once per session until the ETF is held.
+  On quiet days SGOV may not trade on IEX for the first half hour (2026-12-31: first trade at
+  09:58:59 ET), and the buy waits for one. The 2% halt and the fallback's multi-day halt block it.
+- **Sell.** When a month's decision picks the basket, SGOV is sold with a day market order first,
+  in the same window, and the basket's buys wait until that sale has filled, so the sleeve never
+  holds both. A resizing session trims it back to the sleeve's capital once it is worth more than
+  2% above it (a week's accrued yield stays), or tops it up when it is below 75% of it. Sell
+  first holds across the account: the fallback rebalances before the other sleeves, and their
+  buys wait while an SGOV sale is in flight, so capital a weekly allocation moves to accruals is
+  paid from the ETF's sale.
+- **Dividends.** They arrive as `DIV` activities and the reconcile books them into the SGOV book.
+  The ex-dividend price drop shows in the daily marks a few days before the payment is booked,
+  so the fallback's marks dip by about one dividend (about 0.4%) in between: small noise, not a
+  loss.
+- **Records.** The SGOV journal's `start` row carries `role` "cash_yield". `paper_report.py`
+  labels its rows "SGOV (cash yield)", lists it under "Cash yield" instead of "Open positions"
+  and leaves its round trips out of the trade totals; its yield and dividends show in the
+  fallback's return on capital. The dashboard's trading panel shows "SGOV (cash yield)" (`role`
+  in `/api/trading`, `--status` appends "cash yield"), and the sleeve's position count leaves it
+  out. `--check-assets` checks SGOV with the 493 names; on 2026-12-31 it was active, tradable,
+  fractionable and easy to borrow.
+- **Limits.** `cash_symbol` must be a Treasury bill or money-market ETF: the account guard and
+  the shadow rows accept its latest trade of any age (its orders still need a fresh one). The
+  latest trades come in batches of 100 names, so if the feed ever returned no latest trade for
+  it (a delisting or ticker change), the whole batch would fail and the run would make no
+  decisions until the config is fixed; `--check-assets` before a start catches a delisted
+  symbol. Before any live account funded at exactly its budget: the runner checks each buy
+  against the latest account snapshot without subtracting its other buys of the same tick, so
+  such an account could see broker rejections; the paper account's spare cash hides this.
+
+**Contingency: `configs/portfolio-v2-fallback.toml`.** The same file without the accruals sleeve
+(and so without `weight_override`): the trend-filtered fallback basket takes the whole budget and
+holds its idle capital in SGOV. Use it only if the disclosed family J amendment fails. It has its
+own run identity: run the steps below with `CONFIG=configs/portfolio-v2-fallback.toml` and the run
+name `portfolio-v2-fallback` wherever they say `portfolio-v2` (start line, cron lines, record and
+report). Its first allocator row shows the fallback at 1.0 and no other sleeve.
+
 **When.** Run it during market hours on Monday 2027-01-04, after 10:30 ET. Both runs' decision
 windows (09:31-10:30 ET) are over by then, their marks for the session are written and market
 orders fill within seconds. The new run decides nothing that day and makes its first decisions on
@@ -560,7 +607,9 @@ morning's window. `tests/test_trading_portfolio_runner.py` pins this for a run s
    ```
 
 6. **Check and close the old records.** The first allocator row must show accruals 0.40, fallback
-   0.60 and the reason `override`; then record the retired runs once:
+   0.60 and the reason `override`. If the trend filter is off, the fallback buys SGOV in its first
+   window (Tuesday 09:31 ET); the report lists it under "Cash yield". Then record the retired runs
+   once:
 
    ```bash
    .venv/bin/python -m hft trade --status

@@ -7,6 +7,11 @@ Saved state keys are plain symbols (legacy runs, sleeve `"default"`) or `"sleeve
 applied allocator weight, the sleeve's capital, its chain-linked return on that capital and
 its open positions) and the latest allocation from `allocator.jsonl`. Everything is read from
 saved state and journals; an unknown value is `None`, never zero.
+
+Each stock row also carries the book's `role`: `"cash_yield"` for the book of a sleeve's
+`cash_symbol` (a Treasury bill ETF holding idle sleeve capital, not a risk position), as the
+portfolio runner records it in the journal's `start` row metadata, and `"risk"` for every
+other book. A sleeve row's `positions` counts risk positions only.
 """
 
 import json
@@ -27,6 +32,31 @@ JOURNAL_NAME = re.compile(
 # The runners' own plain JSON-lines logs in a run folder: skipped without a warning.
 RUN_LOGS = frozenset({"allocator.jsonl", "errors.jsonl"})
 LOG = logging.getLogger(__name__)
+# A book's role, from its journal's `start` row metadata (module docstring).
+CASH_YIELD = "cash_yield"
+RISK = "risk"
+
+
+def start_role(row) -> str:
+    """The role a journal's `start` row records: `CASH_YIELD`, else `RISK`."""
+    metadata = row.get("metadata") if isinstance(row, dict) else None
+    role = metadata.get("role") if isinstance(metadata, dict) else None
+    return CASH_YIELD if role == CASH_YIELD else RISK
+
+
+def journal_role(path: Path) -> str:
+    """The role of the book a journal belongs to, read from its first (`start`) row only.
+
+    An unreadable file or a first row that is not a `start` row reads as `RISK`.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            first = json.loads(handle.readline())
+    except (OSError, ValueError):
+        return RISK
+    if not isinstance(first, dict) or first.get("event") != "start":
+        return RISK
+    return start_role(first)
 
 
 def journal_symbol(path: Path) -> str:
@@ -97,6 +127,7 @@ def _scan(root: Path, name: str):
         budget = Decimal(account["initial_cash"])
         journals = _journals(log_dir, symbol, sleeve if separator else None)
         tail = tail_rows(journals[0]) if journals else []
+        role = journal_role(journals[0]) if journals else RISK
         mark = _last_equity_row(journals, tail)
         equity = None if mark is None else Decimal(str(mark["equity"]))
         if equity is None:
@@ -122,6 +153,7 @@ def _scan(root: Path, name: str):
                 else str((equity - budget).quantize(Decimal("0.01"))),
                 "pending": book["pending"] is not None,
                 "updated_ns": tail[-1].get("wall_ns") if tail else None,
+                "role": role,
             }
         )
     return rows, weights, multiday if isinstance(multiday, dict) else {}
@@ -214,7 +246,8 @@ def sleeve_rows(root: Path, name: str, rows, weights, multiday=None):
     the construction of the multi-day guard's return index): None, never 0, when fewer than
     two marks exist or the return is otherwise unavailable. A book's own budget is the
     sleeve's whole capital, so a percent per book would overstate. `positions` counts the
-    sleeve's books that hold shares in the saved state. `halted` is the multi-day guard's
+    sleeve's risk books that hold shares in the saved state (a cash-yield holding is not a
+    risk position; its stock row says `role` "cash_yield"). `halted` is the multi-day guard's
     halt reason (None when not halted or without a guard) and `below_peak_pct` the return
     index versus the peak the halt began at (`multiday_status` of the saved `multiday`).
     Legacy runs (only sleeve `default`) have no sleeve rows.
@@ -236,7 +269,9 @@ def sleeve_rows(root: Path, name: str, rows, weights, multiday=None):
                 "weight": _weight(weights.get(sleeve)),
                 "budget": str(marks[-1].capital.quantize(Decimal("0.01"))) if marks else None,
                 "equity_pct": None if change is None else round(float(change * 100), 2),
-                "positions": sum(Decimal(r["position"]) != 0 for r in own),
+                "positions": sum(
+                    Decimal(r["position"]) != 0 for r in own if r.get("role") != CASH_YIELD
+                ),
                 "halted": guards.get(sleeve, {}).get("halted"),
                 "below_peak_pct": guards.get(sleeve, {}).get("below_peak_pct"),
             }
@@ -302,5 +337,6 @@ def format_status(root: Path, name=None):
                 f"{r['position']:>11} "
                 f"{r['equity'] or 'n/a':>11} {r['profit'] or 'n/a':>10}  "
                 f"{'open' if r['pending'] else '-'}"
+                + ("  cash yield" if r.get("role") == CASH_YIELD else "")
             )
     return "\n".join(lines)

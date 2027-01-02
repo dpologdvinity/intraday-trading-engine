@@ -9,6 +9,11 @@ portfolio run it also reads `allocator.jsonl` (the run folder's plain JSON-lines
 log, not a journal) and the equity rows' `sleeve_capital`, and reports each sleeve's chain-linked return on its
 own capital (`hft/trading/sleeve_return.py`, also used by the dashboard), the allocator
 weight history and the portfolio return per month.
+A book whose journal `start` row says role "cash_yield" holds a sleeve's idle capital in a
+Treasury bill ETF (`cash_symbol`, `hft/trading/portfolio_runner.py`). It is not a risk
+position: its rows are labelled "cash yield", its round trips are left out of the trade totals
+and its holding is listed under "Cash yield" instead of "Open positions". Its dividends are in
+the sleeve's return on capital (the equity marks), never in a trade.
 Paper fills are simulated by the broker and rule-strategy runs never count as graduation
 evidence.
 
@@ -33,7 +38,7 @@ sys.path.insert(0, str(ROOT))
 from hft.calendar import calendar_from_records, session_at
 from hft.logs import iter_log
 from hft.trading.sleeve_return import chained_return, sleeve_marks
-from hft.trading.status import journal_paths, journal_symbol, load_multiday
+from hft.trading.status import CASH_YIELD, journal_paths, journal_symbol, load_multiday, start_role
 
 NEW_YORK = ZoneInfo("America/New_York")
 DEFAULT_SLEEVE = "default"
@@ -42,6 +47,7 @@ SLEEVE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 # The portfolio runner's allocation log sits in the run folder next to the sleeve folders;
 # it is plain JSON lines (no hash chain), so it is not a journal.
 ALLOCATOR_LOG = "allocator.jsonl"
+CASH_YIELD_LABEL = "cash yield"
 
 
 def journal_files(log_dir):
@@ -68,25 +74,30 @@ def journal_files(log_dir):
 
 
 def load_trades(log_dir):
+    """Completed trades, once each; a cash-yield book's trades carry `role` "cash_yield"."""
     trades, seen = [], set()
     for sleeve, symbol, path in journal_files(log_dir):
+        role = None
         for row in iter_log(path):  # raises on a broken hash chain
+            if row.get("event") == "start":
+                role = start_role(row)
             if row.get("event") != "trade":
                 continue
             key = (sleeve, symbol, row["entry_ns"], row["exit_ns"])
             if key in seen:
                 continue
             seen.add(key)
-            trades.append(
-                {
-                    "sleeve": sleeve,
-                    "symbol": symbol,
-                    "entry_ns": row["entry_ns"],
-                    "exit_ns": row["exit_ns"],
-                    "pnl": Decimal(str(row["pnl"])),
-                    "notional": Decimal(str(row["opening_notional"])),
-                }
-            )
+            trade = {
+                "sleeve": sleeve,
+                "symbol": symbol,
+                "entry_ns": row["entry_ns"],
+                "exit_ns": row["exit_ns"],
+                "pnl": Decimal(str(row["pnl"])),
+                "notional": Decimal(str(row["opening_notional"])),
+            }
+            if role == CASH_YIELD:
+                trade["role"] = CASH_YIELD  # risk trades keep their original keys
+            trades.append(trade)
     return trades
 
 
@@ -168,12 +179,15 @@ def load_open_lots(log_dir):
     dropped by execution id) in time order: the open lot starts when the held quantity
     last rose from zero, its entry price is the average buy price since then, and its mark
     comes from the stock's newest equity row, (equity - cash) / position. After a split
-    the equity row's quantity is the broker's, so cost is spread over that quantity.
+    the equity row's quantity is the broker's, so cost is spread over that quantity. A lot of
+    a cash-yield book (its journal's `start` row) carries `role` "cash_yield".
     """
-    fills, marks, seen = defaultdict(list), {}, set()
+    fills, marks, seen, cash_books = defaultdict(list), {}, set(), set()
     for sleeve, symbol, path in journal_files(log_dir):
         key = (sleeve, symbol)
         for row in iter_log(path):
+            if row.get("event") == "start" and start_role(row) == CASH_YIELD:
+                cash_books.add(key)
             if row.get("event") == "fill":
                 execution = row["execution"]
                 if execution["execution_id"] not in seen:
@@ -185,12 +199,15 @@ def load_open_lots(log_dir):
                             Decimal(str(execution["price"])),
                         )
                     )
-            elif row.get("event") == "equity" and Decimal(str(row["position"])) > 0:
-                if key not in marks or row["wall_ns"] >= marks[key][0]:
-                    equity, cash, position = (
-                        Decimal(str(row[k])) for k in ("equity", "cash", "position")
-                    )
-                    marks[key] = (row["wall_ns"], position, (equity - cash) / position)
+            elif (
+                row.get("event") == "equity"
+                and Decimal(str(row["position"])) > 0
+                and (key not in marks or row["wall_ns"] >= marks[key][0])
+            ):
+                equity, cash, position = (
+                    Decimal(str(row[k])) for k in ("equity", "cash", "position")
+                )
+                marks[key] = (row["wall_ns"], position, (equity - cash) / position)
     lots = []
     for (sleeve, symbol), rows in sorted(fills.items()):
         held, cost, entered_ns, last_ns = Decimal(0), Decimal(0), 0, 0
@@ -212,20 +229,26 @@ def load_open_lots(log_dir):
         else:
             mark = None
         entry = cost / held
-        lots.append(
-            {
-                "sleeve": sleeve,
-                "symbol": symbol,
-                "entered": exit_day(entered_ns),
-                "quantity": held,
-                "entry_price": entry,
-                "mark": mark,
-                "marked": exit_day(mark_ns) if mark is not None else None,
-                "pnl": held * (mark - entry) if mark is not None else None,
-                "pct": float((mark / entry - 1) * 100) if mark is not None else None,
-            }
-        )
+        lot = {
+            "sleeve": sleeve,
+            "symbol": symbol,
+            "entered": exit_day(entered_ns),
+            "quantity": held,
+            "entry_price": entry,
+            "mark": mark,
+            "marked": exit_day(mark_ns) if mark is not None else None,
+            "pnl": held * (mark - entry) if mark is not None else None,
+            "pct": float((mark / entry - 1) * 100) if mark is not None else None,
+        }
+        if (sleeve, symbol) in cash_books:
+            lot["role"] = CASH_YIELD  # risk lots keep their original keys
+        lots.append(lot)
     return lots
+
+
+def _is_cash_yield(item):
+    """True for a trade or open lot of a cash-yield book."""
+    return item.get("role") == CASH_YIELD
 
 
 def _quantity(value):
@@ -277,11 +300,25 @@ def markdown(
     is followed by the allocator weight history and a monthly table. `multiday`
     (`hft.trading.status.load_multiday`) fills its multi-day guard column. Without them the
     output is unchanged. `today` (YYYY-MM-DD New York date, default the wall clock) bounds
-    the listed market days, so a report is reproducible for a given date.
+    the listed market days, so a report is reproducible for a given date. Trades and lots of
+    a cash-yield book (`role` "cash_yield") are labelled in the session rows, left out of every
+    trade total and listed in their own "Cash yield" section; without them the output is
+    unchanged.
     """
     by_day = defaultdict(list)
     for t in trades:
         by_day[exit_day(t["exit_ns"])].append(t)
+    cash_keys = {
+        (item.get("sleeve", DEFAULT_SLEEVE), item["symbol"])
+        for item in (*trades, *open_lots)
+        if _is_cash_yield(item)
+    }
+    risk_trades = [t for t in trades if not _is_cash_yield(t)]
+
+    def stock(sleeve, symbol):
+        """The Stock cell: the symbol, labelled when the book holds the cash yield."""
+        return f"{symbol} ({CASH_YIELD_LABEL})" if (sleeve, symbol) in cash_keys else symbol
+
     sleeves = {t.get("sleeve", DEFAULT_SLEEVE) for t in trades}
     sleeves |= {lot.get("sleeve", DEFAULT_SLEEVE) for lot in open_lots}
     for session in sessions.values():
@@ -341,22 +378,23 @@ def markdown(
             else:
                 lines.append(f"| {day} | {picks_of(DEFAULT_SLEEVE) or 'none'} | - | | | | |")
             continue
-        if rows:
-            net = sum(t["pnl"] for t in rows)
+        risk_rows = [t for t in rows if not _is_cash_yield(t)]
+        if risk_rows:
+            net = sum(t["pnl"] for t in risk_rows)
             total += net
-            days.append((day, net, sum(t["notional"] for t in rows)))
+            days.append((day, net, sum(t["notional"] for t in risk_rows)))
         for t in rows:
             sleeve = t.get("sleeve", DEFAULT_SLEEVE)
             fills = session["fills"].get((sleeve, t["symbol"]), [])
             bought, sold = _average(fills, 1), _average(fills, -1)
             lines.append(
-                f"{lead(sleeve)} {t['symbol']} | "
+                f"{lead(sleeve)} {stock(sleeve, t['symbol'])} | "
                 f"{f'{bought:.2f}' if bought else '-'} | {f'{sold:.2f}' if sold else '-'} | "
                 f"{t['pnl']:+.2f} | {t['pnl'] / t['notional'] * 10_000:+.0f} |"
             )
         for sleeve, symbol in held:
             bought = _average(session["fills"][(sleeve, symbol)], 1)
-            lines.append(f"{lead(sleeve)} {symbol} | {bought:.2f} | - | open | |")
+            lines.append(f"{lead(sleeve)} {stock(sleeve, symbol)} | {bought:.2f} | - | open | |")
     lines += [
         "",
         "| Session | Net $ | Return on invested | Cumulative $ |",
@@ -366,37 +404,24 @@ def markdown(
     for day, net, notional in days:
         running += net
         lines.append(f"| {day} | {net:+.2f} | {net / notional * 100:+.2f}% | {running:+.2f} |")
-    lines += ["", f"Total {total:+.2f} over {len(trades)} trades on {len(days)} sessions.", ""]
+    lines += [
+        "",
+        f"Total {total:+.2f} over {len(risk_trades)} trades on {len(days)} sessions.",
+        "",
+    ]
     if portfolio_run:
-        lines += _portfolio_section(trades, sorted(sleeves), marks, multiday or {})
+        lines += _portfolio_section(risk_trades, sorted(sleeves), marks, multiday or {})
         lines += _allocator_section(allocations)
-        lines += _monthly_section(trades, marks)
+        lines += _monthly_section(risk_trades, marks)
     elif by_sleeve:
-        lines += _sleeve_section(trades, sorted(sleeves))
-    if open_lots:
-        calendar = list(market_days) or [d for d in sorted(sessions) if _weekday(d)]
-        last_day = max(sessions, default="")
-        lines += [
-            "## Open positions",
-            "",
-            ("| Sleeve " if by_sleeve else "")
-            + "| Symbol | Entered | Sessions | Quantity | Entry | Last | Unrealised % "
-            + "| Unrealised $ |",
-            ("| --- " if by_sleeve else "")
-            + "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-        ]
-        for lot in open_lots:
-            count = _sessions_in_position(lot, calendar, last_day)
-            last = f"{lot['mark']:.2f}" if lot["mark"] is not None else "-"
-            pct = f"{lot['pct']:+.2f}%" if lot["mark"] is not None else "-"
-            usd = f"{lot['pnl']:+.2f}" if lot["mark"] is not None else "-"
-            owner = f"| {lot.get('sleeve', DEFAULT_SLEEVE)} " if by_sleeve else ""
-            lines.append(
-                f"{owner}| {lot['symbol']} | {lot['entered']} | {count} | "
-                f"{_quantity(lot['quantity'])} | {lot['entry_price']:.2f} | {last} | "
-                f"{pct} | {usd} |"
-            )
-        marked = [lot for lot in open_lots if lot["mark"] is not None]
+        lines += _sleeve_section(risk_trades, sorted(sleeves))
+    calendar = list(market_days) or [d for d in sorted(sessions) if _weekday(d)]
+    last_day = max(sessions, default="")
+    risk_lots = [lot for lot in open_lots if not _is_cash_yield(lot)]
+    if risk_lots:
+        lines += ["## Open positions", ""]
+        lines += _lot_table(risk_lots, calendar, last_day, by_sleeve)
+        marked = [lot for lot in risk_lots if lot["mark"] is not None]
         if marked:
             cost = sum(lot["quantity"] * lot["entry_price"] for lot in marked)
             pnl = sum(lot["pnl"] for lot in marked)
@@ -409,7 +434,52 @@ def markdown(
                 ),
                 "",
             ]
+    cash_lots = [lot for lot in open_lots if _is_cash_yield(lot)]
+    cash_trades = [t for t in trades if _is_cash_yield(t)]
+    if cash_lots or cash_trades:
+        lines += _cash_yield_section(cash_lots, cash_trades, calendar, last_day, by_sleeve)
     return "\n".join(lines)
+
+
+def _lot_table(lots, calendar, last_day, by_sleeve):
+    """Header and one row per open lot: sessions held, quantity, entry, last mark, result."""
+    lines = [
+        ("| Sleeve " if by_sleeve else "")
+        + "| Symbol | Entered | Sessions | Quantity | Entry | Last | Unrealised % "
+        + "| Unrealised $ |",
+        ("| --- " if by_sleeve else "") + "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for lot in lots:
+        count = _sessions_in_position(lot, calendar, last_day)
+        last = f"{lot['mark']:.2f}" if lot["mark"] is not None else "-"
+        pct = f"{lot['pct']:+.2f}%" if lot["mark"] is not None else "-"
+        usd = f"{lot['pnl']:+.2f}" if lot["mark"] is not None else "-"
+        owner = f"| {lot.get('sleeve', DEFAULT_SLEEVE)} " if by_sleeve else ""
+        lines.append(
+            f"{owner}| {lot['symbol']} | {lot['entered']} | {count} | "
+            f"{_quantity(lot['quantity'])} | {lot['entry_price']:.2f} | {last} | "
+            f"{pct} | {usd} |"
+        )
+    return lines
+
+
+def _cash_yield_section(lots, trades, calendar, last_day, by_sleeve):
+    """The cash-yield holding, apart from the risk positions and the trade totals."""
+    lines = [
+        "## Cash yield",
+        "",
+        "Idle sleeve capital held in a Treasury bill ETF (the sleeve's `cash_symbol`) instead of",
+        "cash. It is not a risk position and makes no research claim, so it is left out of the",
+        "open positions and the trade totals above. Its dividends are booked as cash in its own",
+        "book: they count in the sleeve's return on capital, not in the columns below.",
+        "",
+    ]
+    if lots:
+        lines += [*_lot_table(lots, calendar, last_day, by_sleeve), ""]
+    if trades:
+        net = sum((t["pnl"] for t in trades), Decimal(0))
+        lines += [f"Realised on {len(trades)} completed cash-yield round trips: {net:+.2f}.", ""]
+    return lines
 
 
 def _sleeve_row(label, trades):
@@ -618,13 +688,28 @@ def exit_day(ns):
 
 
 def report(trades, open_lots=()):
-    """Completed trades per stock and exit day, then the positions still held."""
-    text = _closed_report(trades)
-    if not open_lots:
+    """Completed trades per stock and exit day, then the positions still held.
+
+    A cash-yield book's trades and holding are listed last, apart from both.
+    """
+    cash_trades = [t for t in trades if _is_cash_yield(t)]
+    text = _closed_report([t for t in trades if not _is_cash_yield(t)])
+    if not open_lots and not cash_trades:
         return text
-    lines = [text, "", "open positions (unrealised, last equity row)"]
-    lines.append("stock    entered         quantity     entry      last  unreal %  unreal $")
-    lines += [_lot_line(lot) for lot in open_lots]
+    header = "stock    entered         quantity     entry      last  unreal %  unreal $"
+    lines = [text]
+    risk_lots = [lot for lot in open_lots if not _is_cash_yield(lot)]
+    if risk_lots:
+        lines += ["", "open positions (unrealised, last equity row)", header]
+        lines += [_lot_line(lot) for lot in risk_lots]
+    cash_lots = [lot for lot in open_lots if _is_cash_yield(lot)]
+    if cash_lots or cash_trades:
+        lines += ["", f"{CASH_YIELD_LABEL} (idle sleeve cash in a T-bill ETF; not a risk position)"]
+        if cash_lots:
+            lines += [header, *(_lot_line(lot) for lot in cash_lots)]
+        if cash_trades:
+            net = sum((t["pnl"] for t in cash_trades), Decimal(0))
+            lines.append(f"realised on {len(cash_trades)} completed round trips: {net:+.2f}")
     return "\n".join(lines)
 
 

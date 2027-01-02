@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { currency } from './format';
 import { EmptyState, Panel } from './primitives';
-import { sleeveTable } from './sleeves';
+import { sleeveTable, stockLabel } from './sleeves';
 
 const REFRESH_MS = 10000;
 
@@ -164,7 +164,7 @@ export function TradingBots() {
                   <tbody>
                     {run.stocks.map((stock) => (
                       <tr key={`${stock.sleeve}/${stock.symbol}`}>
-                        <th scope="row">{stock.symbol}</th>
+                        <th scope="row">{stockLabel(stock)}</th>
                         {sleeves && <td>{stock.sleeve}</td>}
                         <td>{stock.status}</td>
                         <td className="numeric">{money(stock.budget)}</td>

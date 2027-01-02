@@ -402,6 +402,22 @@ weight, the reason text, whether it was applied and the tier and weight the slee
 alone would have given; the forward report prints them. `configs/portfolio-v2.toml` uses it for
 the accruals sleeve (0.40, fallback 0.60) from 2027-01-05.
 
+Idle fallback capital may be held in a Treasury bill ETF instead of cash: a config may set
+`cash_symbol` on the fallback sleeve (`configs/portfolio-v2.toml`: SGOV;
+[spec](specs/2026-12-31-cash-yield-holding-design.md)). While the trend filter keeps the sleeve out
+of the market, its capital is held in that ETF. The sleeve holds the basket or the ETF, never both:
+the ETF is bought only once the basket books are flat, and when the basket is chosen the ETF is sold
+first, in the same trade window, while the basket's buys wait for that fill. The ETF is bought like
+an entry (a fresh trade, a day limit 1% above it; the 2% and multi-day halts block it), is trimmed
+back to the sleeve's capital in any resizing session where it is worth more than 2% above it, and
+is marked and guarded like any holding; only the account guard and its shadow-row open accept its
+latest trade of any age, since a quiet ETF can go half an hour without an IEX trade, so it must
+be a Treasury bill or money-market ETF. Sell first holds across the account: sleeves with a cash
+holding rebalance first, and every sleeve's buys wait while its sale is in flight. Its dividends are booked by the broker
+reconcile. It is a runner feature with no research claim: the sleeve, the backtester, the
+allocator and the benchmark comparisons know nothing of it, and journals, the forward record and
+the dashboard label it "cash yield", apart from risk positions.
+
 One local owner per broker account, with file locking independent of log
 directory. Store account-keyed state under a fixed project state root;
 use a hash of mode/account ID, not the secret API key. Persist loss baselines,

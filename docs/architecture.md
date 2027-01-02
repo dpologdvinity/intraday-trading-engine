@@ -128,9 +128,12 @@ account. Paper only; the live gate is unchanged.
 - `hft/portfolio/live_bars.py`: the morning daily-bar refresh, the rebuild of bars from disk
   and today's opening price appended as the last row (live-only, not split-guarded).
 - `hft/trading/portfolio_config.py`: the TOML config (budget, schedule, sleeves, per-sleeve
-  drawdown limits, optional pinned sleeve weights) and the per-book budgets.
+  drawdown limits, optional pinned sleeve weights, the fallback's optional `cash_symbol`) and the
+  per-book budgets.
 - `hft/trading/portfolio_runner.py`: the session schedule, weekly allocator step, sleeve
-  decisions, sizing, exits and trims, shadow tracking, `ShadowBroker` for `--shadow-only` and
+  decisions, sizing, exits and trims, the fallback's cash-yield holding (a Treasury bill ETF held
+  instead of idle cash, journaled with `role` "cash_yield"), shadow tracking, `ShadowBroker` for
+  `--shadow-only` and
   the `paper_daily` evidence the allocator reads. Journals go to `allocator.jsonl` and
   `<sleeve>/<SYMBOL>-<ns>.jsonl`.
 - `hft/trading/multiday_guard.py`: the rolling 60-session drawdown guard of each traded

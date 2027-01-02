@@ -248,3 +248,24 @@ def test_check_assets_cli_path(monkeypatch):
     argv = ["trade", "--paper", "--strategy", "portfolio:configs/portfolio-paper.toml"]
     assert main([*argv, "--check-assets"]) == 1
     assert bad.paths and all(p.startswith("/v2/assets") for p in bad.paths)
+
+
+def test_check_assets_covers_the_cash_symbol_of_the_v2_config():
+    """`--check-assets` checks the fallback's cash holding (SGOV) with the traded symbols."""
+    from hft.trading import command
+    from hft.trading.portfolio_config import load_config
+
+    portfolio = load_config(command.ROOT / "configs" / "portfolio-v2.toml")
+    assert portfolio.cash_symbols == {"fallback": "SGOV"} and "SGOV" not in portfolio.symbols
+    names = [*portfolio.symbols, "SGOV"]
+    client = AssetClient(dict.fromkeys(names, GOOD_ASSET))
+    assert command.check_portfolio_assets(client, portfolio).startswith(f"all {len(names)} symbols")
+    # A cash symbol that is not fractionable (a whole-share price) is named like any offender.
+    flawed = AssetClient(
+        {
+            **dict.fromkeys(portfolio.symbols, GOOD_ASSET),
+            "SGOV": {**GOOD_ASSET, "fractionable": False},
+        }
+    )
+    with pytest.raises(ValueError, match=r"SGOV \(not fractionable\)"):
+        command.check_portfolio_assets(flawed, portfolio)

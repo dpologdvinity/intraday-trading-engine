@@ -47,6 +47,12 @@ kind = "fallback"                   # trades ML-universe names only (its default
 fraction = 1.0                      # receives the remainder of the allocation
 names = 5
 trend_window = 200
+# Idle capital: while the trend filter keeps the basket out of the market, the sleeve holds
+# its capital in SGOV (iShares 0-3 Month Treasury Bond ETF: about $100 a share, a one-cent
+# spread, daily liquidity, fractional) instead of cash, and sells it first when it buys the
+# basket. A runner feature, not a strategy: no research claim
+# (docs/specs/2026-12-31-cash-yield-holding-design.md). Its journal says role "cash_yield".
+cash_symbol = "SGOV"
 
 [[sleeves]]
 name = "accruals"
