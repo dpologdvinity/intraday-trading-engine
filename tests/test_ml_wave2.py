@@ -438,3 +438,56 @@ def test_write_json_atomic_creates_missing_parent_folders(tmp_path):
     wave2.write_json_atomic(target, {"k": 1})
     assert json.loads(target.read_text()) == {"k": 1}
     assert [p.name for p in target.parent.iterdir()] == ["x.json"]  # no temp file left
+
+
+def test_summarize_default_dsr_is_unchanged_and_has_no_full_keys(tmp_path):
+    _write(tmp_path, "rank-a", {"method": "rank", "k": 1}, 0.002, 3)
+    result = wave2_summarize(tmp_path, method="rank", expected=1, ledger=tmp_path / "l.md")
+    assert "dsr" not in result  # default output unchanged
+    (s,) = result["variants"].values()
+    assert "deflated_sharpe_full" not in s and "skew" not in s
+
+
+def test_summarize_full_dsr_reports_both_numbers_and_gates_on_the_full_one(tmp_path, monkeypatch):
+    from hft.ml.evaluate import deflated_sharpe, deflated_sharpe_full, return_moments
+
+    _write(tmp_path, "rank-a", {"method": "rank", "k": 1}, 0.002, 3)
+    ledger = tmp_path / "l.md"
+    result = wave2_summarize(
+        tmp_path, method="rank", expected=1, ledger=ledger, dsr="full", record=True
+    )
+    assert result["dsr"] == "full"
+    vid, s = next(iter(result["variants"].items()))
+    daily = np.load(tmp_path / vid / "oos-daily.npy")
+    active = np.load(tmp_path / vid / "oos-active.npy")
+    skew, kurt = return_moments(daily[active])
+    assert (s["skew"], s["kurtosis"]) == pytest.approx((skew, kurt))
+    count = result["trials"]
+    assert s["deflated_sharpe"] == pytest.approx(
+        deflated_sharpe(s["mean_sharpe"], count, s["days"])
+    )
+    assert s["deflated_sharpe_full"] == pytest.approx(
+        deflated_sharpe_full(s["mean_sharpe"], s["days"], skew, kurt, count)
+    )
+    assert s["dsr_basis"] == "full"
+    (row,) = parse_ledger(ledger)
+    assert row.dsr == pytest.approx(round(s["deflated_sharpe_full"], 2))
+    assert "normal" in ledger.read_text().splitlines()[-1]
+    # The candidate gate reads the full DSR: put the gate between the two numbers. One
+    # trial keeps the DSR above 0.5, where fat left tails lower it.
+    monkeypatch.setattr(wave2, "ledger_trials", lambda path: 0)
+    monkeypatch.setattr(wave2, "return_moments", lambda x: (-5.0, 60.0))
+    monkeypatch.setattr(wave2, "pbo", lambda *a, **k: 0.0)
+    probe = wave2_summarize(tmp_path, method="rank", expected=1, ledger=ledger, dsr="full")
+    (p,) = probe["variants"].values()
+    assert p["passed"] and p["deflated_sharpe_full"] < p["deflated_sharpe"]
+    monkeypatch.setattr(wave2, "DSR_GATE", (p["deflated_sharpe_full"] + p["deflated_sharpe"]) / 2)
+    full = wave2_summarize(tmp_path, method="rank", expected=1, ledger=ledger, dsr="full")
+    normal = wave2_summarize(tmp_path, method="rank", expected=1, ledger=ledger)
+    assert not next(iter(full["variants"].values()))["candidate"]
+    assert next(iter(normal["variants"].values()))["candidate"]
+
+
+def test_summarize_rejects_an_unknown_dsr_mode(tmp_path):
+    with pytest.raises(ValueError, match="dsr"):
+        wave2_summarize(tmp_path, method="rank", expected=1, ledger=tmp_path / "l.md", dsr="x")
