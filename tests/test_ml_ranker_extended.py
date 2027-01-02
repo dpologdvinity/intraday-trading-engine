@@ -361,6 +361,25 @@ def test_rank_ic_by_year_skips_thin_dates():
     assert ic == {"2013": pytest.approx(1.0), "all": pytest.approx(1.0)}
 
 
+def test_panel_counts_report_coverage_and_walk_forward_sizes():
+    bars = _bars()
+    mask = _mask(bars)
+    panel, firsts = _panel(bars, mask)
+    splits = {h: rx.walk_forward_splits(panel, firsts, h, years=(2013, 2014)) for h in rx.HOLDS}
+    counts = rx.panel_counts(panel, splits, bars.dates)
+    assert counts["rows"] == len(panel.rows)
+    assert counts["member_rows"] == int(panel.member.sum())
+    y2013 = counts["per_year"]["2013"]
+    assert y2013["names_max"] == 12 and y2013["members_max"] == 11  # S1 is never a member
+    assert counts["per_year"]["2010"]["names_max"] == 10  # members only (no S1, S2)
+    assert set(y2013["missing_share"]) == set(rx.FEATURES)
+    wf = counts["walk_forward"]["63"]["2013"]
+    assert wf["first_train_date"] == str(bars.dates[firsts[2010]])
+    assert wf["last_train_exit"] < str(bars.dates[firsts[2013]])
+    assert wf["first_test_date"] == str(bars.dates[firsts[2013]])
+    assert wf["test_rows"] == int((panel.years == 2013).sum())
+
+
 # script ------------------------------------------------------------------------------------
 
 

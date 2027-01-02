@@ -572,14 +572,15 @@ def panel_counts(
             str(y): {
                 "train_rows": int(tr.size),
                 "train_dates": int(np.unique(panel.rows[tr]).size),
-                "first_train_date": str(panel.dates[tr].min()) if tr.size else None,
-                "last_train_date": str(panel.dates[tr].max()) if tr.size else None,
+                # split indices are ascending and the panel is date-ordered
+                "first_train_date": str(panel.dates[tr[0]]) if tr.size else None,
+                "last_train_date": str(panel.dates[tr[-1]]) if tr.size else None,
                 "last_train_exit": (
                     str(bar_dates[int(panel.rows[tr].max()) + int(hold)]) if tr.size else None
                 ),
                 "test_rows": int(te.size),
                 "test_member_rows": int(panel.member[te].sum()),
-                "first_test_date": str(panel.dates[te].min()) if te.size else None,
+                "first_test_date": str(panel.dates[te[0]]) if te.size else None,
             }
             for y, tr, te in rows
         }
