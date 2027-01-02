@@ -130,3 +130,28 @@ Code: `hft/ml/l2_all_us.py` (pure functions), `scripts/l2_all_us.py` (commands),
 
 Wall cap 6 hours from 07:37 ET. Heavy jobs run on cores 0-3,6-9 with an RSS below 8 GiB.
 Nothing after 2022-12-30 is read.
+
+## Controller rulings and second run (2027-01-02, after the first run)
+
+The rulings reached the implementer after the first run (08:10 ET). The spec carries them as
+Amendments 1 and 2, with that timing disclosed.
+
+- **Trials.** Tier A runs in the causal universe, with no delisting-date exclusion at
+  decision time. Tier B runs in the causal universe with the $1M floor. The look-ahead
+  universes (pre-registered rule) are controls (`control-lookahead-*`). The pre-registered
+  tier B is not run: it has no data. There are still 12 trials.
+- **Models** are trained on the causal trial panels and also score the look-ahead control
+  panels. The `idio_vol_63` tier index uses the causal Amendment 2 tiers in every universe.
+- **Accepted as proposed:** the daily-marked book with `write_variant(hold=1)`, re-qualifying
+  after h/21 monthly periods; ridge alpha 1.0 on 0-imputed ranks; LightGBM L2 regression on
+  the centred rank target; and series for gate-failed variants with the verdict forced to
+  "IC gate fail", a label the ledger row also prints.
+- **IC sessions.** The ruling accepted "IC on all test sessions". This implementation
+  scores the IC on the panel sessions of 2015-2022: every fifth session plus month starts,
+  about 60 dates a year. The gate's unit is the yearly mean, and this difference is
+  disclosed.
+- **Verdict.** `comparison.json` is authoritative and uses the pre-registered rule (ledger
+  DSR and the 8-model PBO). The verdict is also written into each trial's summary.
+- **Controls.** Terminal -55% and -100% for every trial, in the causal universe; the
+  look-ahead universe for every trial; shuffled-target nulls; tier holding; momentum.
+- The first run's artifacts move to `artifacts/l2-all-us/run1-superseded/`.

@@ -324,9 +324,9 @@ def build(args: argparse.Namespace) -> int:
         rank_into_panels(name, matrix)
         rank_into_panels(f"{name}_chg", l2.one_year_change(matrix))
         del matrix
-    # tier indexes from Amendment 1: its tier A is the literal one and its tier B is
-    # populated in every year (the literal tier B is empty before 2020)
-    for name, matrix in l2.price_features_iter(bars, tiers["amend1"], dvol):
+    # tier indexes from the trial tiers (spec Amendments 1 and 2: causal, tier-B $1M floor),
+    # populated in every year and free of the look-ahead delisting rule
+    for name, matrix in l2.price_features_iter(bars, tiers["amend1-causal"], dvol):
         rank_into_panels(name, matrix)
         del matrix
     np.savez(args.out / "rule-scores.npz", rows=rebal, **rule_scores)
@@ -521,10 +521,10 @@ MIN_TRAIN_ROWS = 1000  # fewer training rows than this: the year is not fitted (
 
 
 def train(args: argparse.Namespace) -> int:
-    """Walk-forward predictions for {ridge, lightgbm} x {63, 21} per training panel, plus
-    the shuffled-target nulls at hold 63. Each model also scores its control panel (the
-    same tier without the delisting-window rule). Writes predictions-<universe>-<tier>.npz
-    and train.json."""
+    """Walk-forward predictions for {ridge, lightgbm} x {63, 21} per trial panel (the causal
+    universes of spec Amendments 1 and 2), plus the shuffled-target nulls at hold 63. Each
+    model also scores its look-ahead control panel (the same tier with the pre-registered
+    delisting-window rule). Writes predictions-<universe>-<tier>.npz and train.json."""
     bars_dates = np.load(args.out / "bars.npz")["dates"].astype("U10")
     years_of = bars_dates.astype("U4").astype(int)
     log: dict = {}
@@ -591,7 +591,6 @@ UNIVERSE_NAME = {
     "amend1-causal": "us-all-l2-amend1-causal",
 }
 UNIVERSE_OF = {v: k for k, v in UNIVERSE_NAME.items()}
-CONTROL_UNIVERSE = {"literal": "causal", "amend1": "amend1-causal"}
 
 
 def _trial_rows(codes: tuple[str, ...]) -> list[tuple[str, str, str, int, int | None, int | None]]:
@@ -627,14 +626,17 @@ def _control_rows(codes: tuple[str, ...]):
     return rows
 
 
+TRIAL_UNIVERSE = {"A": "causal", "B": "amend1-causal"}
+LOOKAHEAD_UNIVERSE = {"A": "literal", "B": "amend1"}
+
+
 def variant_plan() -> list[tuple[str, dict]]:
-    """`(name, config)`: the 12 pre-registered trials, the Amendment 1 tier-B trials, then
-    the controls (not trials).
+    """`(name, config)`: the 12 trials (spec Amendments 1 and 2: causal universe, tier B with
+    the $1M floor), then the controls (not trials).
 
     Config keys: `score` (a model prediction `<model>-h<hold>`, `shuffled-...`,
     `accruals`, `momentum` or `holding`), `tier`, `hold`, `top`/`band` (None = 10% / 30%),
-    `universe`, `terminal`, `control`, and `amendment` (1) on Amendment 1 variants (tier B
-    with the $1M floor; names end in `-amend1`).
+    `universe`, `terminal`, `amendments`, `control`.
     """
     base = {"method": METHOD, "years": "2015-2022", "rebalance": "monthly", "series": "daily"}
 
@@ -644,31 +646,19 @@ def variant_plan() -> list[tuple[str, dict]]:
             key = score
         out = base | {"rule": name, "score": key, "tier": code, "hold": hold, "top": top}
         out |= {"band": band, "universe": UNIVERSE_NAME[universe], "terminal": l2.TERMINAL}
-        return out | ({"amendment": 1} if universe.startswith("amend1") else {})
+        return out | {"amendments": "1" if code == "A" else "1,2"}
 
-    trials = [(r[0], config(*r, "literal")) for r in _trial_rows(tuple(TIERS))]
-    amend = [
-        (f"{r[0]}-amend1", config(f"{r[0]}-amend1", *r[1:], "amend1")) for r in _trial_rows(("B",))
-    ]
-    plan = trials + amend
+    trials = [(r[0], config(*r, TRIAL_UNIVERSE[r[2]])) for r in _trial_rows(tuple(TIERS))]
+    plan = list(trials)
     for row in _control_rows(tuple(TIERS)):
-        plan.append((row[0], config(*row, "literal") | {"control": True}))
-    for row in _control_rows(("B",)):
-        name = f"{row[0]}-amend1"
-        plan.append((name, config(name, *row[1:], "amend1") | {"control": True}))
-    for name, cfg in trials + amend:
-        universe = UNIVERSE_OF[cfg["universe"]]
+        plan.append((row[0], config(*row, TRIAL_UNIVERSE[row[2]]) | {"control": True}))
+    for name, cfg in trials:
         for terminal in (-0.55, -1.0):
             tag = f"control-terminal{int(terminal * 100)}-{name}"
             plan.append((tag, cfg | {"rule": tag, "terminal": terminal, "control": True}))
-        tag = f"control-causal-{name}"
-        other = UNIVERSE_NAME[CONTROL_UNIVERSE[universe]]
+        tag = f"control-lookahead-{name}"
+        other = UNIVERSE_NAME[LOOKAHEAD_UNIVERSE[cfg["tier"]]]
         plan.append((tag, cfg | {"rule": tag, "universe": other, "control": True}))
-        # terminal sensitivity where delistings can fall inside a hold (review finding)
-        for terminal in (-0.55, -1.0):
-            tag = f"control-causal-terminal{int(terminal * 100)}-{name}"
-            extra = {"rule": tag, "universe": other, "terminal": terminal, "control": True}
-            plan.append((tag, cfg | extra))
     return plan
 
 
@@ -689,9 +679,10 @@ class Context:
         self.end_row = len(self.bars.dates) - 1
         self.panels = {key: read_panel(args.out, *key) for key in PANELS}
         self.preds = {}
-        for key in PANELS:
-            with np.load(args.out / "predictions-{}-{}.npz".format(*key)) as z:
-                self.preds[key] = {k: z[k] for k in z.files}
+        for base, code, control in TRAIN_SETS:
+            for key in ((base, code), (control, code)):
+                with np.load(args.out / "predictions-{}-{}.npz".format(*key)) as z:
+                    self.preds[key] = {k: z[k] for k in z.files}
         self._marks: dict[float, np.ndarray] = {}
         self._costs: dict[tuple[str, float], np.ndarray] = {}
         self._bench: dict[tuple[str, str, float], l2.BookResult] = {}
@@ -777,9 +768,18 @@ def gate_key(config: dict) -> str | None:
     universe its model was trained on, the prediction key and the tier."""
     if config["score"] in ("accruals", "momentum", "holding"):
         return None
-    universe = UNIVERSE_OF[config["universe"]]
-    trained = "amend1" if universe.startswith("amend1") else "literal"
-    return f"{trained}:{config['score']}-{config['tier']}"
+    return f"{TRIAL_UNIVERSE[config['tier']]}:{config['score']}-{config['tier']}"
+
+
+def apply_gate(summary: dict, gate: dict | None) -> dict:
+    """Record the IC gate on a variant summary; a failed gate forces `passed` False and the
+    verdict "IC gate fail" (the book's own rule result stays in `portfolio_passed`)."""
+    summary["ic_gate"] = gate
+    summary["portfolio_passed"] = summary["passed"]
+    if gate is not None and not gate["gate_passed"]:
+        summary["passed"] = False
+        summary["verdict"] = "IC gate fail"
+    return summary
 
 
 def run(args: argparse.Namespace) -> int:
@@ -789,7 +789,7 @@ def run(args: argparse.Namespace) -> int:
     ctx = Context(args)
     dates = ctx.bars.dates
     gates: dict = {}
-    for universe, code in (("literal", "A"), ("literal", "B"), ("amend1", "B")):
+    for universe, code in ((u, c) for u, c, _ in TRAIN_SETS):
         panel = ctx.panels[(universe, code)]
         years = dates[panel["rows"]].astype("U4").astype(int)
         test = np.isin(years, l2.TEST_YEARS)
@@ -831,18 +831,11 @@ def run(args: argparse.Namespace) -> int:
         summary = write_variant(
             args.out, name, config, folds, daily, series_dates, hold=1, per_fold_3x=False
         )
-        trained = (
-            universe
-            if universe in CONTROL_UNIVERSE
-            else ("amend1" if universe.startswith("amend1") else "literal")
-        )
-        gate_key = f"{trained}:{config['score']}-{code}"
-        gate = gates.get(gate_key)
-        summary["ic_gate"] = gate
-        summary["portfolio_passed"] = summary["passed"]
-        if gate is not None and not gate["gate_passed"]:
-            summary["passed"] = False
-            summary["verdict"] = "IC gate fail"
+        key = gate_key(config)
+        gate = gates.get(key) if key else None
+        if key and gate is None:
+            raise SystemExit(f"error: no IC gate {key} for model variant {name}")
+        apply_gate(summary, gate)
         held = [n for n in net.names if n > 0]
         summary["names_per_rebalance"] = float(np.mean(held)) if held else 0.0
         summary["rebalances_with_names"] = len(held)
@@ -861,27 +854,24 @@ def run(args: argparse.Namespace) -> int:
 
 # summarize -----------------------------------------------------------------------------
 
-TRIAL_SETS = {
-    # the 12 trials as pre-registered
-    "literal": lambda name, config: not config.get("amendment"),
-    # tier A as pre-registered, tier B from Amendment 1
-    "amend1": lambda name, config: config["tier"] == "A" or bool(config.get("amendment")),
-}
-
 
 def _model_trial(config: dict) -> bool:
     return config["score"] not in ("accruals", "momentum", "holding")
 
 
 def summarize(args: argparse.Namespace) -> int:
-    """Score one trial set of 12 with `wave2_summarize` (ledger DSR at ledger trials + 12,
-    full DSR when available) in `out/summary-<set>/` (symlinks to the variant folders),
-    add the PBO over the 8 model trials and the IC gate, write comparison-<set>.json."""
+    """Score the 12 trials with `wave2_summarize(dsr="full")` (ledger DSR at ledger trials +
+    12 and the full DSR) in `out/summary-trials/` (symlinks to the plan's variant folders),
+    add the PBO over the 8 model trials and the IC gate, and write comparison.json.
+
+    The verdict in comparison.json is authoritative (the pre-registered rule: pass, ledger
+    DSR >= 0.9 and PBO over the 8 model trials < 0.5; "IC gate fail" where forced). It is
+    also written into each trial's summary.json as `verdict`, which the ledger row prints.
+    The harness's own `candidate` flag (full DSR, PBO over all 12) is informational."""
     from hft.ml.rl_train import pbo
     from hft.ml.wave2 import pbo_matrix, variant_id, wave2_summarize
 
-    chosen = TRIAL_SETS[args.trial_set]
-    folder = args.out / f"summary-{args.trial_set}"
+    folder = args.out / "summary-trials"
     folder.mkdir(exist_ok=True)
     for link in folder.iterdir():
         if link.is_symlink():
@@ -891,10 +881,7 @@ def summarize(args: argparse.Namespace) -> int:
         vid = variant_id(config)
         if not (args.out / vid / "summary.json").exists():
             continue
-        is_trial = not config.get("control") and chosen(name, config)
-        in_set = is_trial or (config.get("control") and chosen(name, config))
-        if not in_set:
-            continue
+        is_trial = not config.get("control")
         (folder / vid).symlink_to(Path("..") / vid)
         if is_trial:
             trial_ids.append(vid)
@@ -961,7 +948,6 @@ def summarize(args: argparse.Namespace) -> int:
         )
     controls.sort(key=lambda r: order.get(r["name"], 0))
     report = {
-        "trial_set": args.trial_set,
         "trials": result["trials"],
         "complete": result["complete"],
         "pbo_12": result["pbo"],
@@ -969,7 +955,12 @@ def summarize(args: argparse.Namespace) -> int:
         "rows": rows,
         "controls": controls,
     }
-    write_json_atomic(args.out / f"comparison-{args.trial_set}.json", report, indent=2)
+    write_json_atomic(args.out / "comparison.json", report, indent=2)
+    for r in rows:
+        path = args.out / r["id"] / "summary.json"
+        summary = json.loads(path.read_text())
+        summary["verdict"] = r["verdict"]
+        write_json_atomic(path, summary, indent=2)
     head = (
         f"{'name':<40}{'trades':>7}{'net':>7}{'excess':>8}{'CI low':>8}{'CI high':>8}"
         f"{'3x':>7}{'Sh':>6}{'DSR':>6}{'DSRf':>6}{'IC':>8}{'t':>6} verdict"
@@ -1013,9 +1004,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--only", nargs="*", help="score only these variant names")
     r.add_argument("--overwrite", action="store_true")
     r.set_defaults(func=run)
-    m = sub.add_parser("summarize")
-    m.add_argument("--trial-set", choices=sorted(TRIAL_SETS), default="literal")
-    m.set_defaults(func=summarize)
+    sub.add_parser("summarize").set_defaults(func=summarize)
     return parser
 
 

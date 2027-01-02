@@ -451,17 +451,66 @@ def test_exit_rows_follow_gaps_and_purge_training_labels_reaching_the_test_year(
     assert (panel_exits[purged] < first).all()
 
 
-def test_gate_key_maps_each_model_variant_to_its_training_universe():
+def test_gate_key_maps_each_model_variant_to_its_trial_universe():
     import sys
     from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from scripts.l2_all_us import gate_key, variant_plan
+    from scripts.l2_all_us import UNIVERSE_NAME, gate_key, variant_plan
 
     plan = dict(variant_plan())
-    assert gate_key(plan["l2-lightgbm-A-h21"]) == "literal:lightgbm-h21-A"
-    assert gate_key(plan["control-causal-l2-ridge-B-h63-amend1"]) == "amend1:ridge-h63-B"
-    assert gate_key(plan["control-shuffled-ridge-A-h63"]) == "literal:shuffled-ridge-h63-A"
+    assert gate_key(plan["l2-lightgbm-A-h21"]) == "causal:lightgbm-h21-A"
+    assert gate_key(plan["control-lookahead-l2-ridge-B-h63"]) == "amend1-causal:ridge-h63-B"
+    assert gate_key(plan["control-shuffled-ridge-A-h63"]) == "causal:shuffled-ridge-h63-A"
     assert gate_key(plan["l2-accruals-top25-A-h63"]) is None
-    trials = [n for n, c in variant_plan() if not c.get("control")]
-    assert len(trials) == 18 and trials[:12] == [n for n, c in plan.items()][:12]
+    trials = [(n, c) for n, c in variant_plan() if not c.get("control")]
+    assert len(trials) == 12
+    # spec Amendments 1 and 2: causal trial universes; tier B only with the $1M floor
+    assert {c["universe"] for _, c in trials if c["tier"] == "A"} == {UNIVERSE_NAME["causal"]}
+    assert {c["universe"] for _, c in trials if c["tier"] == "B"} == {
+        UNIVERSE_NAME["amend1-causal"]
+    }
+    lookahead = plan["control-lookahead-l2-ridge-A-h63"]
+    assert lookahead["universe"] == UNIVERSE_NAME["literal"] and lookahead["control"]
+
+
+def test_ledger_row_labels_a_forced_ic_gate_fail():
+    from datetime import date
+
+    from hft.ml.wave2 import ledger_row
+
+    summary = {
+        "variant": "abc",
+        "name": "l2-ridge-A-h63",
+        "ci_low": -1e-4,
+        "ci_high": 1e-4,
+        "per_trade": 0.01,
+        "net_bp_3x": 1.0,
+        "excess_bp": 0.5,
+        "mean_sharpe": 0.5,
+        "deflated_sharpe": 0.1,
+        "trades": 10,
+        "hold": 1,
+        "passed": False,
+    }
+    row = ledger_row("l2_all_us", summary | {"verdict": "IC gate fail"}, {}, 446, date(2027, 1, 2))
+    assert row.endswith("| fail (IC gate) |")
+    assert ledger_row("l2_all_us", summary, {}, 446, date(2027, 1, 2)).endswith(
+        "| fail (wave-2 rule) |"
+    )
+
+
+def test_apply_gate_forces_the_verdict_only_when_the_gate_fails():
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from scripts.l2_all_us import apply_gate
+
+    failed = apply_gate({"passed": True}, {"gate_passed": False})
+    assert failed["passed"] is False and failed["verdict"] == "IC gate fail"
+    assert failed["portfolio_passed"] is True
+    kept = apply_gate({"passed": True}, {"gate_passed": True})
+    assert kept["passed"] is True and "verdict" not in kept
+    rule = apply_gate({"passed": False}, None)
+    assert rule["ic_gate"] is None and "verdict" not in rule
