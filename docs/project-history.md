@@ -859,7 +859,7 @@ on 2026-12-30.
   rank), t+1 close execution, 15/25 bp half-spreads plus the half-cent floor, equal-weight CEF
   basket as the excess benchmark, conventions v2 statistics. A NAV mapping audit is committed
   before any return.
-- Status: running in worktree `research/cef-discount`; result pending.
+- Status: run on 2027-01-02; all four trials fail (entry below).
 
 ## 2027-01-02: Kalshi maker-side replay pre-registered (family N)
 
@@ -873,3 +873,28 @@ on 2026-12-30.
   untouched. Research only: no account, no orders. A forward public order-book recorder
   (issue #109) starts collecting the depth history that does not exist.
 - Status: recorder being built; replay pending.
+
+## 2027-01-02: closed-end fund discount reversion (family M)
+
+- Idea: from the small-capital survey and the feasibility memo. Buy closed-end funds whose
+  discount to NAV is unusually wide against their own 252-session history, long only, and
+  test whether they beat an equal-weight basket of the same funds after costs.
+- Method: pre-registered (docs/specs/2027-01-02-cef-discount-preregistration.md). Tiingo price
+  and `X<ticker>X` NAV series for 516 listed funds, 2009-2022 only.
+  - A NAV mapping audit ran before any return and kept 456 funds. 30 were excluded by identity
+    decisions (NAVs on reused or colliding tickers), and 30 by the discount, spike and history
+    rules.
+  - Four trials: z <= -2 with 63 or 126 sessions, z <= -1.5 with 63, and a monthly top-10
+    rank. Execution at the close of t+1, 15/25 bp half-spreads plus the half-cent floor,
+    folds 2011-2022.
+  - SIP spreads of 20 funds near the close had a median of 10 bp.
+- Result: all four fail. The best interval is cef-z15-h63 at +60.4 bp/trade excess (interval
+  -10.4 to +138.3). DSR is at most 0.01 at 450 trials and the PBO is 0.72. The gross edge is
+  discount narrowing (+95 to +124 bp a trade) with weaker NAVs than the basket. It beats random
+  entries and holds in 2022, but costs of about 34 bp per round trip leave too little.
+  - Tiingo's NAV list has no series ending before 2017, so 2011-2016 is survivorship-biased.
+    The excess is larger in 2017-2022, which is information, not a trial.
+  - Tiingo's adjusted NAV ignores the 2020 MLP reverse splits. The NAV control was corrected
+    before it was reported; the trials never read the adjusted NAV.
+- Decision: the CEF discount lever is closed; no sleeve or shadow sleeve follows. Results:
+  docs/cef-discount-results.md.

@@ -1,0 +1,141 @@
+{
+  "note": "Family M identity decisions for funds whose price-ticker name and NAV-series name share no name evidence (hft.ml.cef.name_evidence). Decided from names and listing windows only, before any return was computed.",
+  "funds": {
+    "ADC": {
+      "decision": "exclude",
+      "reason": "price ticker ADC is 'Agree Realty Corp', not the NAV series' fund 'Ares Dynamic Credit Allocation Fund Inc' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "AGI": {
+      "decision": "exclude",
+      "reason": "price ticker AGI is 'Alamos Gold Inc - Class A', not the NAV series' fund 'Aberdeen Global Income Fund Inc' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "ALC": {
+      "decision": "exclude",
+      "reason": "price ticker ALC is 'Alcon Inc', not the NAV series' fund 'BNY Mell Al Glo Multi Strat Cre Fd Inc USD' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "BCR": {
+      "decision": "exclude",
+      "reason": "price ticker BCR is 'C.R. Bard Inc', not the NAV series' fund 'BlackRock Resources Commodities Strategy Trust' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "BNJ": {
+      "decision": "exclude",
+      "reason": "price ticker BNJ is 'Brookfield Finance I (UK) plc', not the NAV series' fund 'BlackRock New Jersey Municipal Income Trust' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "CAP": {
+      "decision": "exclude",
+      "reason": "price ticker CAP is 'Doma Holdings Inc - Class A', not the NAV series' fund 'ACAP Strategic Fd USD Class A' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "CAT": {
+      "decision": "exclude",
+      "reason": "price ticker CAT is 'Caterpillar Inc', not the NAV series' fund 'BlackRock Capital Allocation Trust' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "CBF": {
+      "decision": "exclude",
+      "reason": "price ticker CBF is 'Capital Bank Financial Corp', not the NAV series' fund 'Capstone Church Bond Fd USD' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "ESG": {
+      "decision": "exclude",
+      "reason": "price ticker ESG is 'FLEXSHARES STOXX US ESG SELECT INDEX FUND', not the NAV series' fund 'Blackrock ESG Capital Allocation Trust' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "EVO": {
+      "decision": "exclude",
+      "reason": "price ticker EVO is 'Evotec SE', not the NAV series' fund 'Eaton Vance Ohio Municipal Income Trust' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "FUN": {
+      "decision": "exclude",
+      "reason": "price ticker FUN is 'Six Flags Entertainment Corp', not the NAV series' fund 'Sprott Focus Trust Inc' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "FXB": {
+      "decision": "exclude",
+      "reason": "price ticker FXB is 'Invesco CurrencyShares British Pound Sterling Trust', not the NAV series' fund 'Foxby Corp' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "GDL": {
+      "decision": "keep",
+      "reason": "same fund (The GDL Fund); the names only have tokens under four letters"
+    },
+    "GFN": {
+      "decision": "exclude",
+      "reason": "price ticker GFN is 'General Finance Corporation', not the NAV series' fund 'New Germany Fund' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "GOF": {
+      "decision": "keep",
+      "reason": "same fund: Claymore Guggenheim Strategic Opportunities was renamed Guggenheim Strategic Opportunities; the NAV name is abbreviated"
+    },
+    "HLI": {
+      "decision": "exclude",
+      "reason": "price ticker HLI is 'Houlihan Lokey Inc - Class A', not the NAV series' fund 'Hamilton Lane Pvt Assets Fd USD Class I' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "ISD": {
+      "decision": "keep",
+      "reason": "same fund: Prudential Short Duration High Yield Fund was renamed PGIM High Yield Bond Fund"
+    },
+    "MEG": {
+      "decision": "exclude",
+      "reason": "price ticker MEG is 'Media General Inc', not the NAV series' fund 'MainStay CBRE Global Infrastructure Megatrends Fund' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "MMV": {
+      "decision": "exclude",
+      "reason": "price ticker MMV is 'MultiMetaVerse Holdings Ltd - Class A', not the NAV series' fund 'Eaton Vance Massachusetts Municipal Income Trust' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "MSA": {
+      "decision": "exclude",
+      "reason": "price ticker MSA is 'MSA Safety Inc', not the NAV series' fund 'BlackRock MultiSector Opportunities Trust II' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "MSO": {
+      "decision": "exclude",
+      "reason": "price ticker MSO is 'Martha Stewart Living Omnimedia Inc', not the NAV series' fund 'BlackRock MulitSector Opportunities Trust' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "MSP": {
+      "decision": "exclude",
+      "reason": "price ticker MSP is 'Datto Holding Corp', not the NAV series' fund 'Madison Strategic Sector Premium Fund' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "NBG": {
+      "decision": "exclude",
+      "reason": "price ticker NBG is 'National Bank of Greece S.A.', not the NAV series' fund 'Neuberger Berman Next Generation Connectivity Fund Inc' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "PAA": {
+      "decision": "exclude",
+      "reason": "price ticker PAA is 'Plains All American Pipeline LP', not the NAV series' fund 'PIMCO Access Income Fund' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "PCM": {
+      "decision": "keep",
+      "reason": "same fund (PCM Fund Inc); the names only have tokens under four letters"
+    },
+    "PMT": {
+      "decision": "exclude",
+      "reason": "price ticker PMT is 'Pennymac Mortgage Investment Trust', not the NAV series' fund 'Stepstone Private Markets Fund USD Class T' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "PRT": {
+      "decision": "exclude",
+      "reason": "price ticker PRT is 'PermRock Royalty Trust', not the NAV series' fund 'Invesco Senior Loan Fd USD Class IB' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "QQQ": {
+      "decision": "exclude",
+      "reason": "price ticker QQQ is 'INVESCO QQQ TRUST, SERIES 1', not the NAV series' fund 'Nuveen NASDAQ 100 Dynamic Overwrite Fund' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "RAI": {
+      "decision": "exclude",
+      "reason": "price ticker RAI is 'Reynolds American Inc', not the NAV series' fund 'Brookfield Real Assets Income Fund Inc' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "SSP": {
+      "decision": "exclude",
+      "reason": "price ticker SSP is 'E.W. Scripps Co. - Class A', not the NAV series' fund 'Nuveen SP 500 Dynamic Overwrite Fund' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "STE": {
+      "decision": "exclude",
+      "reason": "price ticker STE is 'Steris Plc', not the NAV series' fund 'Boulder Growth & Income Fund' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "SVC": {
+      "decision": "exclude",
+      "reason": "price ticker SVC is 'Service Properties Trust', not the NAV series' fund 'Firsthand Technology Value Fd' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "TBL": {
+      "decision": "exclude",
+      "reason": "price ticker TBL is 'TIMBERLAND CO', not the NAV series' fund 'Thornburg Income Builder Opportunities Trust' (reused ticker or an unlisted fund's NAV symbol)"
+    },
+    "TEA": {
+      "decision": "exclude",
+      "reason": "price ticker TEA is 'Teavana Holdings Inc', not the NAV series' fund 'Tortoise Essential Assets Income Term Fund' (reused ticker or an unlisted fund's NAV symbol)"
+    }
+  }
+}
