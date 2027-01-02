@@ -848,3 +848,28 @@ on 2026-12-30.
 - Decision: the ranker lever fails on this panel as a long-only book. The L5 condition (an IC
   gate passed) is met, but the IC shape does not suit a long-only book, so the controller
   decides. No small-cap accruals sleeve follows. Results: docs/l2-all-us-ranker-results.md.
+
+## 2027-01-02: closed-end fund discount reversion pre-registered (family M)
+
+- Idea: the survey ranked long-only closed-end fund (CEF) discount reversion fifth. Tiingo
+  serves fund NAVs as `X<ticker>X` series (26 of 33 spot-checked funds), which makes a
+  2010-2022 discount series possible at no new cost while the subscription is active.
+- Method: docs/specs/2027-01-02-cef-discount-preregistration.md (issue #108). Four trials
+  (z-score entries at -2 and -1.5 with 63 and 126-session holds, a monthly widest-discount
+  rank), t+1 close execution, 15/25 bp half-spreads plus the half-cent floor, equal-weight CEF
+  basket as the excess benchmark, conventions v2 statistics. A NAV mapping audit is committed
+  before any return.
+- Status: running in worktree `research/cef-discount`; result pending.
+
+## 2027-01-02: Kalshi maker-side replay pre-registered (family N)
+
+- Idea: the survey's second shortlist item. Public Kalshi data (trades, settlements, 1-minute
+  bid/ask candles from 2021-07) allows a maker-side replay; the papers report makers earning
+  about +1% per trade gross while takers lose the same.
+- Method: docs/specs/2027-01-02-kalshi-maker-preregistration.md (issue #110). Five trials
+  (economics, financials, weather, pooled, pooled 70-90 cent band), frozen quoting policy, three
+  fill models reported side by side, per-series maker fees from the official schedule, event
+  clusters in the bootstrap, development 2021-07..2024-06 with validation and test windows
+  untouched. Research only: no account, no orders. A forward public order-book recorder
+  (issue #109) starts collecting the depth history that does not exist.
+- Status: recorder being built; replay pending.
