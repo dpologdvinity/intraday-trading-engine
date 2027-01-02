@@ -809,3 +809,17 @@ on 2026-12-30.
 - Decision: per the pre-registration, the model lever on this data tier stays closed; L2
   (all-US panel) uses the accruals rule, not a learner, as its baseline. Ledger rows are recorded
   once by the controller. Results: docs/ml-ranker-extended-panel-results.md.
+
+## 2027-01-03: evaluation conventions v2 (harness, issue #103)
+
+- Idea: close three gaps that the quantitative methods review found in the harness
+  (docs/research/2027-01-02-quant-methods-review.md, section 4).
+- Method: opt-in additions, no default changed. A full deflated Sharpe with skewness and
+  kurtosis terms (`deflated_sharpe_full`, `dsr="full"` in the wave-2 summarizer and
+  `score_series`). Session-based purge and embargo splits that refuse an embargo shorter than
+  the label horizon (`hft.ml.folds`). A rank-IC gate with a year-block t-statistic above 3.0
+  (`hft.ml.ic_gate`).
+- Result: tooling only, no experiment run. With skew 0 and kurtosis 3 the full deflated Sharpe
+  equals the old one, and the default splits of families G and L1 are unchanged (tested).
+- Decision: families pre-registered from 2027-01-03 onward use conventions v2 (described in
+  docs/research/loop-playbook.md). Recorded families keep their conventions.
