@@ -345,3 +345,19 @@ def test_stale_nav_runs_are_missing():
 )
 def test_name_evidence(price, nav, expected):
     assert cef.name_evidence(price, nav) is expected
+
+
+def test_nav_return_is_split_free_and_splits_into_discount_change():
+    days = 30
+    close = np.full((days, 1), 9.0)
+    nav = np.full((days, 1), 10.0)
+    close[20:] = 36.0 * 1.05  # 1-for-4 reverse split on row 20, then the price gains 5%
+    nav[20:] = 40.0
+    panel = _panel(close, nav)
+    panel.adj = np.where(np.arange(days)[:, None] >= 20, 9.0 * 1.05, 9.0)  # split-adjusted
+    panel.nav_adj = nav.copy()  # an adjusted NAV that ignores the split, as Tiingo's does
+    trade = [cef.Trade(4, 5, 25, 0, "z")]
+    # Price +5%, discount from -10% to -5.5%: the NAV itself did not move.
+    assert cef.nav_returns(panel, trade)[0] == pytest.approx(0.0, abs=1e-12)
+    sig = _signals(np.full((days, 1), -0.5))
+    assert cef.basket_returns(panel, sig, trade, nav=True)[0] == pytest.approx(0.0, abs=1e-12)

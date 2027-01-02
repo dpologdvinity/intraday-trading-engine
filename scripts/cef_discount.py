@@ -592,13 +592,16 @@ def _one_year(folder: Path, year: int, hold: int) -> dict:
     dates = np.load(folder / "oos-dates.npy")
     rows = np.array([d.startswith(str(year)) for d in dates]) & active
     diff = (daily - holding)[rows]
-    if diff.size < 3:
+    if diff.size < 9:
         return {"active_days": int(diff.size)}
-    low, high = block_interval(diff, np.random.default_rng(0), block=max(3, hold), level=LEVEL)
+    # A block of `hold` days does not fit one year's few entry days: use a third of them.
+    block = max(3, min(hold, diff.size // 3))
+    low, high = block_interval(diff, np.random.default_rng(0), block=block, level=LEVEL)
     return {
         "active_days": int(diff.size),
         "excess_bp": float(diff.mean() * 1e4),
         "ci_bp": [low * 1e4, high * 1e4],
+        "block": block,
         "net_bp": float(daily[rows].mean() * 1e4),
     }
 

@@ -589,6 +589,24 @@ def trade_returns(
     return out
 
 
+def _implied_nav_growth(
+    filled: dict[str, np.ndarray], entry: int, exit_: int, cols: np.ndarray
+) -> np.ndarray:
+    """NAV total-return growth implied by the price: adjusted price growth divided by the
+    growth of the raw price/NAV ratio. Raw prices and raw NAVs split together, so the result
+    is split-free; Tiingo's adjusted NAV is not (it ignores the 2020 reverse splits of
+    several MLP funds)."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        price = filled["adj"][exit_, cols] / filled["adj"][entry, cols]
+        ratio_in = filled["close"][entry, cols] / filled["nav"][entry, cols]
+        ratio_out = filled["close"][exit_, cols] / filled["nav"][exit_, cols]
+        return price / (ratio_out / ratio_in)
+
+
+def _filled(panel: Panel) -> dict[str, np.ndarray]:
+    return {k: forward_filled(getattr(panel, k)) for k in ("adj", "close", "nav")}
+
+
 def basket_returns(
     panel: Panel, sig: Signals, trades: Sequence[Trade], *, nav: bool = False
 ) -> np.ndarray:
@@ -596,28 +614,35 @@ def basket_returns(
 
     The basket holds every fund eligible on the trade's signal row and tradable on its
     entry row, from the entry close to the exit close (a fund delisted in between keeps
-    its last close). `nav=True` uses the adjusted NAV instead of the adjusted price.
+    its last close). `nav=True` gives the basket's NAV total return instead, implied per
+    fund by `_implied_nav_growth`.
     """
-    source = panel.nav_adj if nav else panel.adj
-    filled = forward_filled(source)
+    filled = _filled(panel)
     out = np.empty(len(trades))
     cache: dict[tuple[int, int], float] = {}
     for i, tr in enumerate(trades):
         key = (tr.signal, tr.exit)
         if key not in cache:
             members = np.flatnonzero(sig.eligible[tr.signal] & sig.tradable[tr.entry])
-            start, end = filled[tr.entry, members], filled[tr.exit, members]
-            ok = np.isfinite(start) & np.isfinite(end) & (start > 0)
-            cache[key] = float(np.mean(end[ok] / start[ok] - 1.0)) if ok.any() else np.nan
+            if nav:
+                growth = _implied_nav_growth(filled, tr.entry, tr.exit, members)
+            else:
+                growth = filled["adj"][tr.exit, members] / filled["adj"][tr.entry, members]
+            ok = np.isfinite(growth) & (growth > 0)
+            cache[key] = float(np.mean(growth[ok] - 1.0)) if ok.any() else np.nan
         out[i] = cache[key]
     return out
 
 
 def nav_returns(panel: Panel, trades: Sequence[Trade]) -> np.ndarray:
-    """Each trade's own adjusted-NAV return over its window (NaN when either NAV is absent)."""
-    filled = forward_filled(panel.nav_adj)
+    """Each trade's own NAV total return over its window (`_implied_nav_growth`)."""
+    filled = _filled(panel)
     return np.array(
-        [filled[t.exit, t.column] / filled[t.entry, t.column] - 1.0 for t in trades], float
+        [
+            _implied_nav_growth(filled, t.entry, t.exit, np.array([t.column]))[0] - 1.0
+            for t in trades
+        ],
+        float,
     )
 
 
