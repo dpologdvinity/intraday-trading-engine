@@ -740,7 +740,8 @@ class Context:
 
 
 def _folds(ctx: Context, net: l2.BookResult, net3: l2.BookResult, bench: l2.BookResult):
-    """Yearly FoldResults (every day active), the pooled daily series and dates."""
+    """Yearly FoldResults, the pooled daily series and dates. A day is active when the
+    tier holding has names (so a year without tier names is a zero-active fold)."""
     from hft.ml.wave2 import FoldResult
 
     dates = ctx.bars.dates[net.rows]
@@ -756,7 +757,7 @@ def _folds(ctx: Context, net: l2.BookResult, net3: l2.BookResult, bench: l2.Book
             holding=bench.daily[on],
             trades=values[entry_years == year] if len(values) else np.empty(0),
             net_3x=net3.daily[on],
-            active=None,
+            active=bench.invested[on] > 0,
         )
     return folds, net.daily, dates
 

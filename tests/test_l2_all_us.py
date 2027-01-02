@@ -326,6 +326,7 @@ def test_tier_holding_holds_every_scored_name():
         hold_all=True,
     )
     assert result.names == [9, 9]
+    assert result.invested[0] == pytest.approx(1.0)
     assert result.daily[5] == pytest.approx(0.001, rel=1e-4)
 
 
@@ -364,3 +365,9 @@ def test_shuffle_within_dates_keeps_each_date_multiset():
 
 def test_feature_count_is_within_the_cap():
     assert len(l2.FEATURES) == 22 <= l2.MAX_FEATURES
+
+
+def test_l2_ledger_rows_use_per_day_units():
+    from hft.ml.wave2 import SLEEVE_METHODS
+
+    assert "l2_all_us" in SLEEVE_METHODS

@@ -792,14 +792,16 @@ def cost_matrix(bars: PanelBars, tier_code: str, multiple: float = 1.0) -> np.nd
 
 @dataclass
 class BookResult:
-    """Daily book returns over rows `rows` (entry day of each open-to-open interval) and the
-    round trips `(entry_row, exit_row or -1, net return)`; `names` per rebalance."""
+    """Daily book returns over rows `rows` (entry day of each open-to-open interval), the
+    round trips `(entry_row, exit_row or -1, column, net return)`, `names` and `turnover`
+    per rebalance, and `invested` (the book share held in positions at each day's open)."""
 
     rows: np.ndarray
     daily: np.ndarray
     trades: list[tuple[int, int, int, float]]
     names: list[int]
     turnover: list[float]
+    invested: np.ndarray
 
 
 def select_counts(n: int, top: int | None, band: int | None) -> tuple[int, int]:
@@ -845,6 +847,7 @@ def simulate_book(
     start = int(rebalances[0])
     rows = np.arange(start, end_row)
     daily = np.zeros(len(rows))
+    invested = np.zeros(len(rows))
     weights = np.zeros(cols)
     age = np.zeros(cols, int)
     entry_row = np.full(cols, -1)
@@ -921,6 +924,7 @@ def simulate_book(
             weights = target
             names.append(int((weights > 0).sum()))
             turnover.append(float(change.sum()))
+        invested[i] = float(weights[~dead].sum())
         r = np.where(weights > 0, marks[t], 0.0)
         r = np.where(np.isfinite(r), r, 0.0)
         gross = float((weights * r).sum())
@@ -933,7 +937,7 @@ def simulate_book(
         dead |= (weights > 0) & (last_row == t) & (last_row < days - 1)
     for s in np.flatnonzero(weights > 0):
         trades.append((int(entry_row[s]), -1, int(s), entry_value[s] - 1.0 - entry_cost[s]))
-    return BookResult(rows, daily, trades, names, turnover)
+    return BookResult(rows, daily, trades, names, turnover, invested)
 
 
 # --- walk-forward rows -------------------------------------------------------------------
