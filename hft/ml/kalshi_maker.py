@@ -511,14 +511,31 @@ def passes(stats: dict[str, dict], blocks: dict) -> bool:
 # -- controls ---------------------------------------------------------------------------------
 
 
+MATCH_CC = 200  # price-matched random control: side price within 2 cents of the original
+
+
 def random_fills(
-    markets: list[Market], bids: list[Bid], picks, model: str, rng: np.random.Generator
+    markets: list[Market],
+    bids: list[Bid],
+    picks,
+    model: str,
+    rng: np.random.Generator,
+    *,
+    matched: bool = False,
 ):
-    """Matched random bids: same start time, price and lifetime, random open market and side.
+    """Random bids at the times (and lifetimes) of the admitted bids `picks`.
 
     For each admitted bid a market of the same trial universe that is open at the bid's
-    start and prints after it is drawn uniformly (the original market included), the side
-    is drawn at random and the bid rests at the same price for the same length of time.
+    start and prints after it is drawn uniformly (the original market included).
+
+    - literal (`matched=False`, the pre-registered reading): a random side, and the bid
+      rests at the original bid price. On a market whose side trades far below that price
+      this pays far above the market, so the control mostly measures overpaying.
+    - price-matched (`matched=True`, added after the first run and disclosed): only a side
+      whose last print before the start is within `MATCH_CC` of the original reference
+      price (bid + 1 cent) qualifies, and the bid rests one cent below that side's last
+      print, as the policy would. Up to 256 draws; a bid with no qualifying draw is skipped.
+
     Returns `(pseudo bids, fill lists)` aligned for `lots_of`.
     """
     opens = np.array([m.open_ts + FIRST_HOUR for m in markets])
@@ -531,25 +548,37 @@ def random_fills(
         prefix = int(np.searchsorted(sorted_opens, b.start_ts, side="right"))
         if not prefix:
             continue
-        # rejection sampling from the markets already open; exact uniform over the pool
+        # rejection sampling from the markets already open; uniform over the pool
         draws = by_open[rng.integers(0, prefix, size=256)]
-        ok = draws[lasts[draws] > b.start_ts]
-        if len(ok):
-            mi = int(ok[0])
-        else:
-            pool = by_open[:prefix][lasts[by_open[:prefix]] > b.start_ts]
-            if not len(pool):
+        draws = draws[lasts[draws] > b.start_ts]
+        choice = None
+        for mi in draws:
+            m = markets[int(mi)]
+            if not matched:
+                choice = (int(mi), 1 if rng.random() < 0.5 else -1, b.bid_cc)
+                break
+            last = int(np.searchsorted(m.ts, b.start_ts, side="right")) - 1
+            if last < 0:
                 continue
-            mi = int(rng.choice(pool))
+            sides = [1, -1] if rng.random() < 0.5 else [-1, 1]
+            for side in sides:
+                q = int(outcome_prices(m, side)[last])
+                if abs(q - (b.bid_cc + TICK)) <= MATCH_CC and q - TICK > 0:
+                    choice = (int(mi), side, q - TICK)
+                    break
+            if choice:
+                break
+        if choice is None:
+            continue
+        mi, side, bid_cc = choice
         m = markets[mi]
-        side = 1 if rng.random() < 0.5 else -1
         lo = int(np.searchsorted(m.ts, b.start_ts, side="right"))
-        hi = int(np.searchsorted(m.ts, b.start_ts + (b.end_ts - b.start_ts), side="right"))
+        hi = int(np.searchsorted(m.ts, b.end_ts, side="right"))
         window = slice(lo, hi)
         fl = simulate_fills(
-            outcome_prices(m, side)[window], m.size[window], m.ts[window], b.bid_cc, model
+            outcome_prices(m, side)[window], m.size[window], m.ts[window], bid_cc, model
         )
-        pseudo.append(Bid(mi, b.listing, b.day, b.start_ts, b.end_ts, side, b.bid_cc, {}))
+        pseudo.append(Bid(mi, b.listing, b.day, b.start_ts, b.end_ts, side, bid_cc, {}))
         fills.append(fl)
     return pseudo, fills
 

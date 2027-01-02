@@ -543,3 +543,16 @@ def test_single_name_series_by_tags():
         {"ticker": "KXNONE", "tags": None},
     ]
     assert km.single_name_series(meta) == frozenset({"KXTESLA", "KXWEALTH"})
+
+
+def test_price_matched_random_bids_use_a_side_near_the_original_price():
+    t0 = ts(2022, 6, 1, 9, 0)
+    prints = [(t0 + 4000 + 60 * i, 0.30, 5) for i in range(5)]  # no side trades at 0.70
+    near = market(prints, open_ts=t0, ticker="NEAR-1", event="NEAR")
+    far = market([(t0 + 4000 + 60 * i, 0.95, 5) for i in range(5)], open_ts=t0, ticker="FAR-1")
+    bid = km.Bid(0, (t0, "X"), 1, t0 + 4100, t0 + 4400, 1, 6900, {})
+    rng = np.random.default_rng(0)
+    pseudo, _ = km.random_fills([near, far], [bid] * 20, range(20), "base", rng, matched=True)
+    assert pseudo and all(p.market == 0 and p.side == -1 and p.bid_cc == 6900 for p in pseudo)
+    literal, _ = km.random_fills([near, far], [bid] * 20, range(20), "base", rng)
+    assert {p.market for p in literal} == {0, 1} and all(p.bid_cc == 6900 for p in literal)

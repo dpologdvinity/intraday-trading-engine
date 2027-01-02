@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from datetime import UTC, date, datetime
@@ -176,6 +177,8 @@ def score_trial(markets: list, trial: km.Trial, seed: int) -> tuple[dict, dict]:
         stress = km.lot_stats(lots, rng, stress=True)
         pseudo, fills = km.random_fills(subset, bids, picks, model, rng)
         random_lots = km.lots_of(subset, pseudo, range(len(pseudo)), model, fills=fills)
+        mpseudo, mfills = km.random_fills(subset, bids, picks, model, rng, matched=True)
+        matched_lots = km.lots_of(subset, mpseudo, range(len(mpseudo)), model, fills=mfills)
         monthly = km.monthly_returns(lots, lots.net())
         out["models"][model] = {
             "admitted": len(picks),
@@ -185,6 +188,10 @@ def score_trial(markets: list, trial: km.Trial, seed: int) -> tuple[dict, dict]:
             "halves": km.blocks_of(lots, km.HALVES),
             "taker": km.taker_stats(lots, rng),
             "random": km.lot_stats(random_lots, rng),
+            "random_matched": {
+                **km.lot_stats(matched_lots, rng),
+                "skipped": len(picks) - len(mpseudo),
+            },
             "sharpe": km.sharpe_monthly(monthly),
             "active_months": int(np.isfinite(monthly).sum()),
         }
@@ -238,7 +245,7 @@ def ledger_row(s: dict, trials: int, day: date) -> str:
     base = s["models"]["base"]
     st = base["stats"]
     params = ", ".join(f"{k}={s['config'][k]}" for k in sorted(s["config"]))
-    excess = st["mean_c"] - base["random"]["mean_c"]
+    excess = st["mean_c"] - base["random_matched"]["mean_c"]
     cells = [
         day.isoformat(),
         f"{METHOD} {s['variant']} {s['name']}",
@@ -250,7 +257,7 @@ def ledger_row(s: dict, trials: int, day: date) -> str:
         f"{km.LEVEL:g}%/event cluster: {_f(st['ci_low_c'])} .. {_f(st['ci_high_c'])} c",
         _f(st["hit_rate"], ".2f"),
         f"{_f(base['stress']['mean_c'])} c/contract (taker-fee stress)",
-        f"{_f(excess)} c/contract vs random bids",
+        f"{_f(excess)} c/contract vs price-matched random bids",
         f"{base['sharpe']:.2f}",
         f"{s['dsr_full']:.2f} full, {s['dsr_normal']:.2f} normal ({trials} trials)",
         "pass (family N rule)" if s["passed"] else "fail (family N rule)",
@@ -315,19 +322,26 @@ def summarize(
             f"{s['candidate']} |"
         )
     print(
-        "\n| Trial | Fill model | Taker side c/contract (CI) | Random bids c/contract (CI) | "
-        "2021-22 half | 2023-24 half |"
+        "\n| Trial | Fill model | Taker side c/contract (CI) | Random bids, literal (CI) | "
+        "Random bids, price-matched (CI) | 2021-22 half | 2023-24 half |"
     )
-    print("| --- | --- | --- | --- | ---: | ---: |")
+    print("| --- | --- | --- | --- | --- | ---: | ---: |")
     for s in list(variants.values()) + list(result["controls"].values()):
         for model in km.MODELS:
             m = s["models"][model]
             t, r, h = m["taker"], m["random"], m["halves"]
+            rm = m.get("random_matched") or {
+                "mean_c": math.nan,
+                "ci_low_c": math.nan,
+                "ci_high_c": math.nan,
+                "lots": 0,
+            }
             print(
                 f"| {s['name']} | {model} | {_f(t['mean_c'])} ({_f(t['ci_low_c'])} .. "
                 f"{_f(t['ci_high_c'])}) | {_f(r['mean_c'])} ({_f(r['ci_low_c'])} .. "
-                f"{_f(r['ci_high_c'])}; {r['lots']:,} lots) | {_f(h['2021-22'])} | "
-                f"{_f(h['2023-24'])} |"
+                f"{_f(r['ci_high_c'])}; {r['lots']:,} lots) | {_f(rm['mean_c'])} "
+                f"({_f(rm['ci_low_c'])} .. {_f(rm['ci_high_c'])}; {rm['lots']:,} lots) | "
+                f"{_f(h['2021-22'])} | {_f(h['2023-24'])} |"
             )
     if record is not None:
         record = Path(record)
