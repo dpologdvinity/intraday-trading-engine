@@ -228,18 +228,22 @@ def write_json(path: Path, value: Any) -> None:
 
 
 def read_json(path: Path, default: Any = None) -> Any:
+    """Decoded JSON of `path`, or `default` when the file does not exist."""
     return json.loads(path.read_text()) if path.exists() else default
 
 
 def trim(row: dict, fields: Iterable[str]) -> dict:
+    """`row` restricted to `fields` (missing keys become None)."""
     return {k: row.get(k) for k in fields}
 
 
 def day_path(root: Path, day: date) -> Path:
+    """Cache path of one complete UTC day of trades."""
     return root / "trades" / f"{day.year}" / f"{day.isoformat()}.jsonl.gz"
 
 
 def days(start: date = DEV_START, end: date = DEV_END) -> list[date]:
+    """Every date from `start` to `end`; `WindowError` outside the development window."""
     if start < DEV_START or end > DEV_END:
         raise WindowError(f"days {start}..{end} outside {DEV_START}..{DEV_END}")
     return [start + timedelta(days=i) for i in range((end - start).days + 1)]
@@ -399,6 +403,7 @@ def download_events(client: Client, root: Path, event_tickers: Iterable[str]) ->
 
 
 def read_jsonl(path: Path) -> list[dict]:
+    """Rows of a JSON-lines file (empty when it does not exist)."""
     if not path.exists():
         return []
     with path.open() as handle:

@@ -556,3 +556,59 @@ def test_price_matched_random_bids_use_a_side_near_the_original_price():
     assert pseudo and all(p.market == 0 and p.side == -1 and p.bid_cc == 6900 for p in pseudo)
     literal, _ = km.random_fills([near, far], [bid] * 20, range(20), "base", rng)
     assert {p.market for p in literal} == {0, 1} and all(p.bid_cc == 6900 for p in literal)
+
+
+def test_a_sweep_at_the_decision_instant_cannot_fill_the_new_bid():
+    t0 = ts(2022, 6, 1, 9, 0)
+    t1 = t0 + 4000
+    # one no-buying taker sweeps at t1 (yes 0.30 and 0.25, no 0.70 and 0.75); ties carry no
+    # sequence, so the load order below is arbitrary. The old code took the first print as
+    # the decision (bid no 0.74) and let the 0.30 print (no 0.70) of the same sweep fill it.
+    prints = [(t1, 0.25, 5), (t1, 0.30, 5), (t1 + 60, 0.40, 5), (t1 + 120, 0.24, 3)]
+    m = market(prints, open_ts=t0, value=0.0)
+    m.taker_yes = np.array([False, False, False, True])
+    assert km.decision_price(m, 0) == 2500  # the sweep ends at its lowest yes price
+    bids = km.candidate_bids([m], 0.50, 0.95)
+    assert [(b.side, b.bid_cc) for b in bids] == [(-1, 7400)]  # no at 0.75, bid 0.74
+    # the same-instant print at no 0.75 is not a fill; yes 0.40 (no 0.60) strictly below is
+    assert bids[0].fills["base"] == [(t1 + 60, 10.0)]
+
+
+def test_the_old_bid_sees_the_whole_sweep_at_the_next_decision():
+    open_ts = ts(2022, 6, 1, 9, 0)
+    day2 = ts(2022, 6, 2, 14, 30)
+    prints = [
+        (ts(2022, 6, 1, 10, 30), 0.60, 5),  # decision: yes 0.60, bid 0.59
+        (day2, 0.60, 5),  # next decision instant, first print in load order
+        (day2, 0.58, 4),  # same instant, below the old bid: fills it
+    ]
+    m = market(prints, open_ts=open_ts)
+    bids = km.candidate_bids([m], 0.50, 0.95)
+    assert bids[0].end_ts == day2
+    assert bids[0].fills["base"] == [(day2, 10.0)]
+
+
+def test_new_york_days_across_daylight_saving_changes():
+    # 2022-03-13 02:00 EST -> 03:00 EDT; 2022-11-06 02:00 EDT -> 01:00 EST
+    stamps = np.array(
+        [
+            ts(2022, 3, 12, 14, 30),
+            ts(2022, 3, 13, 14, 30),
+            ts(2022, 11, 5, 14, 30),
+            ts(2022, 11, 6, 14, 30),
+        ]
+    )
+    day, seconds = km.et_day_and_seconds(stamps)
+    assert np.diff(day).tolist() == [1, 237, 1]
+    assert np.allclose(seconds, 14.5 * 3600)
+
+
+def test_cluster_interval_with_unequal_events_brackets_the_ratio():
+    rng = np.random.default_rng(3)
+    events = [f"e{i}" for i in range(60) for _ in range(1 + i % 4)]
+    net = rng.normal(0.01, 0.2, len(events))
+    contracts = rng.uniform(1, 10, len(events))
+    lots = _lots(events, net, contracts)
+    low, high, block = km.cluster_block_interval(lots, lots.net(), np.random.default_rng(0))
+    ratio = lots.net().sum() / lots.contracts.sum()
+    assert low < ratio < high and block == 4  # ceil(60 ** (1/3))

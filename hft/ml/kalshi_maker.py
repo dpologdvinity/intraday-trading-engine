@@ -13,9 +13,11 @@ docs/kalshi-maker-results.md):
 - At a decision print with yes price p the quoter bids on the outcome whose last traded
   price (p for yes, 1 - p for no) lies in the band ([0.50, 0.95], or [0.70, 0.90] for
   `mid70`), yes first when both qualify (p = 0.50), one cent below that price, for 10
-  contracts. The bid rests from the print after the decision print up to and including the
-  market's next decision print (that print can still fill it), then it is cancelled at no
-  cost whether or not a new bid is placed; the last bid rests to the market's last print.
+  contracts. Prints sharing a timestamp are one simultaneous sweep (the public data has no
+  sequence within it): the decision reads the sweep's final price (`decision_price`), and
+  the bid can fill only on prints strictly after the decision instant, up to and including
+  every print at the market's next decision instant. It is then cancelled at no cost
+  whether or not a new bid is placed; the last bid rests to the market's last print.
 - Budget (per trial): placed notional (bid x 10) at most $500 per New York calendar day and
   resting notional (bid x unfilled contracts of live bids) at most $5,000 at any decision.
   Within a day candidates are admitted in listing order (`open_time`, then ticker), so the
@@ -137,7 +139,13 @@ def maker_multiplier(fees: dict, series: str | None, ticker: str) -> float:
 
 @dataclass
 class Market:
-    """A settled binary market of the universe with its prints in time order."""
+    """A settled binary market of the universe with its prints in time order.
+
+    Prints that share a timestamp (one taker order sweeping several levels) carry no
+    sequence in the public data, so they are treated as simultaneous: `taker_yes` (True
+    when the taker bought yes; None when unknown) lets a decision read the sweep's final
+    price (see `decision_price`).
+    """
 
     ticker: str
     event: str
@@ -151,6 +159,7 @@ class Market:
     ts: np.ndarray = field(repr=False)
     yes_cc: np.ndarray = field(repr=False)  # yes price, centicents
     size: np.ndarray = field(repr=False)
+    taker_yes: np.ndarray | None = field(default=None, repr=False)
 
 
 def et_day_and_seconds(ts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -179,6 +188,28 @@ def decision_indices(m: Market) -> np.ndarray:
     return np.concatenate([[k0], later[pick]]).astype(np.int64)
 
 
+def decision_price(m: Market, k: int) -> int:
+    """Last traded yes price (centicents) at decision print `k`, treating ties as one sweep.
+
+    All prints at `ts[k]` happened at the same instant. A sweep by yes-buying takers ends at
+    its highest yes price and one by no-buying takers at its lowest; a sweep with both
+    taker sides (or no side data) reads its largest print (the first in load order on
+    ties).
+    """
+    lo = int(np.searchsorted(m.ts, m.ts[k], side="left"))
+    hi = int(np.searchsorted(m.ts, m.ts[k], side="right"))
+    prices = m.yes_cc[lo:hi]
+    if hi - lo == 1:
+        return int(prices[0])
+    if m.taker_yes is not None:
+        sides = m.taker_yes[lo:hi]
+        if sides.all():
+            return int(prices.max())
+        if not sides.any():
+            return int(prices.min())
+    return int(prices[int(np.argmax(m.size[lo:hi]))])
+
+
 @dataclass
 class Bid:
     """One candidate resting bid and its fills under each model."""
@@ -194,14 +225,18 @@ class Bid:
 
     @property
     def price(self) -> float:
+        """Bid price in dollars."""
         return self.bid_cc / CC
 
 
 def outcome_prices(m: Market, side: int) -> np.ndarray:
+    """Print prices (centicents) on the bid's outcome: yes prices, or 1 - yes for no."""
     return m.yes_cc if side > 0 else CC - m.yes_cc
 
 
-def simulate_fills(q_cc: np.ndarray, size: np.ndarray, ts: np.ndarray, bid_cc: int, model: str):
+def simulate_fills(
+    q_cc: np.ndarray, size: np.ndarray, ts: np.ndarray, bid_cc: int, model: str
+) -> list[tuple[float, float]]:
     """Fills `[(ts, contracts)]` of a `LOT` bid at `bid_cc` over prints `q_cc` (outcome side)."""
     remaining, out = LOT, []
     for i in np.nonzero(q_cc <= bid_cc)[0]:
@@ -235,7 +270,7 @@ def candidate_bids(markets: list[Market], lo: float, hi: float) -> list[Bid]:
             continue
         day, _ = et_day_and_seconds(m.ts[decisions])
         for n, k in enumerate(decisions):
-            p = int(m.yes_cc[k])
+            p = decision_price(m, int(k))
             if lo_cc <= p <= hi_cc:
                 side, price = 1, p
             elif lo_cc <= CC - p <= hi_cc:
@@ -247,7 +282,10 @@ def candidate_bids(markets: list[Market], lo: float, hi: float) -> list[Bid]:
                 continue
             j = int(decisions[n + 1]) if n + 1 < len(decisions) else len(m.ts) - 1
             end_ts = float(m.ts[j])
-            window = slice(k + 1, j + 1)
+            # strictly after the decision instant, through every print of the next one
+            lo_i = int(np.searchsorted(m.ts, m.ts[k], side="right"))
+            hi_i = int(np.searchsorted(m.ts, end_ts, side="right"))
+            window = slice(lo_i, hi_i)
             q = outcome_prices(m, side)[window]
             fills = {
                 model: simulate_fills(q, m.size[window], m.ts[window], bid_cc, model)
@@ -269,10 +307,13 @@ def candidate_bids(markets: list[Market], lo: float, hi: float) -> list[Bid]:
 
 
 def filled_by(bid: Bid, model: str, t: float) -> float:
+    """Contracts of `bid` filled at or before `t` under `model`."""
     return sum(q for ts, q in bid.fills[model] if ts <= t)
 
 
-def admit(bids: list[Bid], model: str, day_cap: float = DAY_CAP, total_cap: float = TOTAL_CAP):
+def admit(
+    bids: list[Bid], model: str, day_cap: float = DAY_CAP, total_cap: float = TOTAL_CAP
+) -> list[int]:
     """Indices of the bids the budget admits under `model` (see the module docstring)."""
     by_day: dict[int, list[int]] = defaultdict(list)
     for i, b in enumerate(bids):
@@ -318,15 +359,19 @@ class Lots:
 
     @property
     def gross(self) -> np.ndarray:
+        """Payoff minus cost per lot, before fees (dollars)."""
         return self.payoff - self.cost
 
     def net(self, stress: bool = False) -> np.ndarray:
+        """Net per lot: gross minus the maker fee, or the taker fee under `stress`."""
         return self.gross - (self.taker_fee if stress else self.maker_fee)
 
     def __len__(self) -> int:
+        """Number of lots."""
         return len(self.contracts)
 
     def subset(self, mask: np.ndarray) -> Lots:
+        """The lots selected by a boolean `mask`."""
         return Lots(*(getattr(self, f)[mask] for f in self.__dataclass_fields__))
 
 
@@ -421,6 +466,7 @@ def monthly_returns(lots: Lots, net: np.ndarray) -> np.ndarray:
 
 
 def sharpe_monthly(series: np.ndarray) -> float:
+    """Annualised Sharpe (x sqrt 12) of the finite monthly values; 0 below two or at zero spread."""
     x = series[np.isfinite(series)]
     if len(x) < 2 or x.std(ddof=1) == 0:
         return 0.0
@@ -454,6 +500,7 @@ def kish(lots: Lots) -> float:
 
 
 def year_of(ts: np.ndarray) -> np.ndarray:
+    """UTC calendar year of each timestamp."""
     return np.array([datetime.fromtimestamp(float(t), UTC).year for t in ts], np.int64)
 
 
@@ -667,19 +714,20 @@ def load_markets(root: Path, universe: dict, groups: set[str]) -> list[Market]:
     keep = {t: r for t, r in universe.items() if not r["reason"] and r.get("group") in groups}
     prints: dict[str, list] = defaultdict(list)
     for day in kh.days():
-        for t in kh.read_day(root, day):
+        for t in reversed(kh.read_day(root, day)):  # served newest first
             if t["ticker"] in keep:
                 prints[t["ticker"]].append(
                     (
                         kh.parse_ts(t["created_time"]),
                         round(float(t["yes_price_dollars"]) * CC),
                         float(t["count_fp"]),
+                        1.0 if t.get("taker_side") == "yes" else 0.0,
                     )
                 )
     markets = []
     for ticker, rows in prints.items():
         r = keep[ticker]
-        rows.sort()
+        rows.sort(key=lambda row: row[0])  # stable: ties keep load order, carry no sequence
         arr = np.array(rows, float)
         inside = arr[:, 0] <= r["close_ts"]
         arr = arr[inside]
@@ -699,6 +747,7 @@ def load_markets(root: Path, universe: dict, groups: set[str]) -> list[Market]:
                 arr[:, 0].copy(),
                 arr[:, 1].astype(np.int64),
                 arr[:, 2].copy(),
+                arr[:, 3] > 0.5,
             )
         )
     markets.sort(key=lambda m: (m.open_ts, m.ticker))
@@ -725,6 +774,7 @@ def universe_counts(universe: dict) -> dict:
 
 
 def write_json(path: Path, value) -> None:
+    """Write JSON atomically; numpy scalars, sets and dates are converted."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(value, indent=2, default=_jsonable, allow_nan=True))
@@ -732,6 +782,7 @@ def write_json(path: Path, value) -> None:
 
 
 def _jsonable(value):
+    """`json.dumps` fallback for numpy scalars, sets and dates."""
     if isinstance(value, np.generic):
         return value.item()
     if isinstance(value, (set, frozenset)):
