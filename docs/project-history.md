@@ -823,3 +823,25 @@ on 2026-12-30.
   equals the old one, and the default splits of families G and L1 are unchanged (tested).
 - Decision: families pre-registered from 2027-01-03 onward use conventions v2 (described in
   docs/research/loop-playbook.md). Recorded families keep their conventions.
+
+## 2027-01-02: rankers on the all-US panel (family L2)
+
+- Idea: L2 of the 2027 ML program. Test whether ridge or LightGBM rankers, or the accruals
+  rule, beat holding inside two liquidity tiers of the survivorship-reduced all-US panel.
+- Method: pre-registered (docs/specs/2027-01-02-l2-all-us-ranker-preregistration.md). 22
+  rank-normalised features: FSDS fundamentals and their one-year changes, plus price and
+  volume. Short interest was dropped because FINRA history starts on 2017-12-29.
+  Walk-forward 2015-2022 with a 63-session purge and embargo (conventions v2). Rank-IC
+  gate at a year-block t of 3. Monthly banded top-decile books marked daily, against the
+  tier's equal-weight holding.
+- Finding before returns: tier B as pre-registered is empty before 2020, because the $5
+  million volume floor leaves at most 2,240 names. Amendment 1 (tier-B floor $1 million,
+  tier A unchanged) was fixed before any return and is run next to the literal set.
+- Result: all 12 trials fail in both sets. The best ledger DSR is 0.07 at 446 trials, and
+  the 8-model PBO is 0.47 (literal) and 0.72 (amend1). The IC gate passes for LightGBM tier
+  A h21 (t 3.10) and for three Amendment 1 tier-B models (t up to 4.07). The IC lives in the
+  bottom deciles, and a long-only top decile earns +4 to +43 bp per hold before costs.
+  Accruals IC is negative in both tiers.
+- Decision: the model lever fails on this panel as a long-only book. The L5 condition (an IC
+  gate passed) is met only narrowly and goes to the controller. No small-cap accruals sleeve
+  follows. Results: docs/l2-all-us-ranker-results.md.
