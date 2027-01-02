@@ -175,18 +175,27 @@ states that it uses conventions v2.
    Negative skew and fat tails lower a deflated Sharpe above 0.5. Pass `dsr="full"` to
    `hft.ml.wave2.wave2_summarize` or `hft.portfolio.series_stats.score_series`. Both
    numbers then appear in the summary, the 0.9 gate reads the full one, and wave-2 ledger
-   rows print "<full> full, <normal> normal (N trials)".
+   rows print "<full> full, <normal> normal (N trials)". The Sharpe and the moments share
+   one period basis. For a wave-2 cohort series held h sessions that basis is the cohort,
+   with 252 / h periods a year. Cohorts entered on consecutive days overlap, so the
+   observation count is the effective days / h (`hft.ml.wave2.full_dsr`). With normal
+   moments this stays within about 0.01 of the old deflated Sharpe. The meta-label
+   control's gain uses the same basis, with the variant's moments when the control's are
+   not stored.
 2. **Purge and embargo in sessions.** `hft.ml.folds.purged_yearly_splits(entry, calendar,
    years, label_horizon=h, embargo_sessions=e)` counts sessions, not panel rows. A
    training row before the test year must exit (entry + h) and clear the embargo
    (entry + e) before the year's first session. With `train_after=True`, rows after the
    year train only from e sessions after its last session. An embargo shorter than the
    label horizon raises an error (`check_embargo`). The default embargo stays 21 sessions,
-   so a 63-session label needs `embargo_sessions=63`. `yearly_folds`, `hold21.fold_rows`
-   and `ranker.walk_forward_splits` accept an optional `label_horizon` for the same check.
-   `ranker.walk_forward_splits` also takes `embargo_sessions` (default 21).
-   `ranker_ext.walk_forward_splits` takes both; its default embargo stays the purge by the
-   hold, as family L1 registered it.
+   so a 63-session label needs `embargo_sessions=63`. Entries and label exits on or after
+   2023-01-01 are refused. `yearly_folds` and `hold21.fold_rows` accept an optional
+   `label_horizon` for the same check. `yearly_folds` counts its embargo in rows, so on a
+   panel with several rows per session the check compares sessions with rows and is too
+   weak; use `purged_yearly_splits` there. `ranker.walk_forward_splits` and
+   `ranker_ext.walk_forward_splits` take an optional `embargo_sessions`, checked against
+   their own label horizon (`horizon` or `hold`). Left unset, they keep family G's 21
+   sessions and family L1's purge by the hold.
 3. **Rank-IC gate before any portfolio.** `hft.ml.ic_gate.rank_ic_report(predictions,
    forward_excess, dates)` averages the per-date Spearman rank IC by calendar year and
    computes a year-block t-statistic over the years. `passes_ic_gate(report,
