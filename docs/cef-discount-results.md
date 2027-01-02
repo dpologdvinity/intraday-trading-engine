@@ -258,7 +258,7 @@ covers the tail.
 
 ## Results
 
-One run on 2027-01-02 (commit `f78a238` plus the control fix below); 456 funds, 3,524 sessions,
+One run on 2027-01-02 (commit `f3a7b2c` plus the control fix below); 456 funds, 3,524 sessions,
 first entry 2011-01-03. Peak memory was 0.8 GB. Net and excess are cohort means in bp per trade
 as the harness scores them: the mean over entry days of the day's cohort. Trials = ledger
 trials + 4 = 450.
