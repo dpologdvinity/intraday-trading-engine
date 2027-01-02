@@ -175,13 +175,11 @@ def market_record(market: dict[str, Any], event: dict[str, Any]) -> dict[str, An
     }
 
 
-def eligible_markets(
-    client: KalshiClient, max_markets: int, max_pages: int = 100
-) -> list[dict[str, Any]]:
-    """Up to `max_markets` active, eligible open markets, most traded first.
+def all_eligible_markets(client: KalshiClient, max_pages: int = 100) -> list[dict[str, Any]]:
+    """Every active, eligible open market, most traded first.
 
     Each row is a market dict with its event under `_event`. Ranking is 24 h volume then
-    open interest then ticker, so the choice is deterministic and favours markets where a
+    open interest then ticker, so the order is deterministic and favours markets where a
     maker would actually be filled.
     """
     found: list[dict[str, Any]] = []
@@ -191,13 +189,19 @@ def eligible_markets(
             continue
         for market in event.get("markets") or []:
             if market.get("status") == "active" and market.get("ticker"):
-                found.append(
-                    {**market, "_event": {k: v for k, v in event.items() if k != "markets"}}
-                )
+                meta = {k: v for k, v in event.items() if k != "markets"}
+                found.append({**market, "_event": meta})
     found.sort(
         key=lambda m: (-num(m.get("volume_24h_fp")), -num(m.get("open_interest_fp")), m["ticker"])
     )
-    return found[: max(0, max_markets)]
+    return found
+
+
+def eligible_markets(
+    client: KalshiClient, max_markets: int, max_pages: int = 100
+) -> list[dict[str, Any]]:
+    """The `max_markets` most traded markets of `all_eligible_markets`."""
+    return all_eligible_markets(client, max_pages)[: max(0, max_markets)]
 
 
 def _levels(raw: Any, depth: int) -> list[list[float]]:

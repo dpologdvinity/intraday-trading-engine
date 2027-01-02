@@ -306,7 +306,8 @@ def test_cycle_writes_snapshots_trades_metadata_and_manifest(script, tmp_path):
     root = tmp_path / "data" / "kalshi"
     fake = seeded_fake()
     manifest = script.run_cycle(client_for(fake), root, max_markets=10, now=NOW)
-    assert manifest["eligible_markets"] == 2 and manifest["snapshots"] == 2
+    assert manifest["eligible_markets"] == 2 and manifest["eligible_total"] == 2
+    assert manifest["snapshots"] == 2
     assert manifest["trades"] == 3 and manifest["errors"] == []
     snaps = read_lines(next((root / "snapshots").glob("*.jsonl")))
     assert {s["ticker"] for s in snaps} == {"KXCPI-T1", "KXINX-T1"}

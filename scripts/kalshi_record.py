@@ -192,10 +192,12 @@ def run_cycle(
     manifest: dict[str, Any] = {"started": started, "errors": []}
     snapshots = trades_written = capped = 0
     try:
-        markets = kalshi.eligible_markets(client, max_markets)
+        everything = kalshi.all_eligible_markets(client)
+        markets = everything[: max(0, max_markets)]
     except kalshi.KalshiError as err:
-        markets = []
+        markets, everything = [], []
         manifest["errors"].append(f"market list: {err}")
+    manifest["eligible_total"] = len(everything)
     manifest["eligible_markets"] = len(markets)
     new_meta = []
     snap_rows = []
