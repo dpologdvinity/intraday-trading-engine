@@ -158,3 +158,36 @@ set -a; . ./.env; set +a   # never print
 .venv/bin/python -m hft.ml.download --raw-daily --root data/ml-broad --symbols-file configs/sp500-2026-12-26.txt --allow-outside-universe
 .venv/bin/python scripts/try_idea.py --root data/ml-broad --symbols-file configs/sp500-2026-12-26.txt --half-spread-default 5 --signal momentum --param lookback=126 --param skip=21 --param top=25 --hold 21 --record
 ```
+
+## Evaluation conventions v2
+
+Families pre-registered from 2027-01-03 onward use three additions from the
+[quantitative methods review](2027-01-02-quant-methods-review.md) (section 4, issue #103).
+Every family recorded before that date keeps its conventions. The defaults of every
+existing function are unchanged, so old results reproduce exactly. A pre-registration
+states that it uses conventions v2.
+
+1. **Full deflated Sharpe ratio.** `hft.ml.evaluate.deflated_sharpe_full(sharpe, n_obs,
+   skew, kurt, trials, periods_per_year)` is the Bailey and Lopez de Prado (2014)
+   expression with the skewness and Pearson kurtosis of the return series
+   (`return_moments`). The expected maximum Sharpe under N trials uses the
+   Euler-Mascheroni form. With skew 0 and kurtosis 3 it equals the old `deflated_sharpe`.
+   Negative skew and fat tails lower a deflated Sharpe above 0.5. Pass `dsr="full"` to
+   `hft.ml.wave2.wave2_summarize` or `hft.portfolio.series_stats.score_series`. Both
+   numbers then appear in the summary, the 0.9 gate reads the full one, and wave-2 ledger
+   rows print "<full> full, <normal> normal (N trials)".
+2. **Purge and embargo in sessions.** `hft.ml.folds.purged_yearly_splits(entry, calendar,
+   years, label_horizon=h, embargo_sessions=e)` counts sessions, not panel rows. A
+   training row before the test year must exit (entry + h) and clear the embargo
+   (entry + e) before the year's first session. With `train_after=True`, rows after the
+   year train only from e sessions after its last session. An embargo shorter than the
+   label horizon raises an error (`check_embargo`). The default embargo stays 21 sessions,
+   so a 63-session label needs `embargo_sessions=63`. `yearly_folds`, `hold21.fold_rows`,
+   `ranker.walk_forward_splits` and `ranker_ext.walk_forward_splits` accept an optional
+   `label_horizon` for the same check.
+3. **Rank-IC gate before any portfolio.** `hft.ml.ic_gate.rank_ic_report(predictions,
+   forward_excess, dates)` averages the per-date Spearman rank IC by calendar year and
+   computes a year-block t-statistic over the years. `passes_ic_gate(report,
+   t_threshold=3.0)` needs t above 3.0 (Harvey, Liu and Zhu) over at least 3 years.
+   Rankers that fail the gate build no portfolio. The family L2 pre-registration wires the
+   gate into its script; the L1 script does not use it.
