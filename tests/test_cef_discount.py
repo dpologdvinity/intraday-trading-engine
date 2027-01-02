@@ -139,7 +139,7 @@ def test_audit_flags_unrelated_price():
 def _window_panel(days: int = 300, window: int = 20):
     rng = np.random.default_rng(3)
     disc = -0.08 + 0.01 * rng.standard_normal(days)
-    nav = np.full(days, 10.0)
+    nav = 10.0 * np.exp(np.cumsum(0.002 * rng.standard_normal(days)))  # never stale
     close = nav * (1 + disc)
     return _panel(close, nav), disc
 
@@ -314,3 +314,34 @@ def test_panel_rejects_rows_after_development_end():
         _panel(np.ones(3), np.ones(3), dates=dates)
     with pytest.raises(ValueError, match="fold years"):
         cef.evaluate(_flat_panel(5), _signals(np.zeros(5)), [], years=(2023,))
+
+
+def test_split_moves_price_and_nav_together_and_is_kept():
+    close = np.array([9.0, 9.0, 36.0, 36.0])
+    nav = np.array([10.0, 10.0, 40.0, 40.1])  # a 1-for-4 reverse split on row 2
+    d = cef.discount_series(close, nav)
+    assert np.isfinite(d).all()
+    assert cef.audit_fund(np.tile(close, 100), np.tile(nav, 100))["nav_jumps"] == 0
+
+
+def test_stale_nav_runs_are_missing():
+    nav = np.array([10.0, 10.1] + [10.2] * 8 + [10.3])
+    close = nav * 0.9
+    stale = cef.stale_mask(nav)
+    # 10.2 first appears on row 2 and repeats on rows 3..9: repeats 6 and 7 are stale.
+    assert np.flatnonzero(stale).tolist() == [8, 9]
+    d = cef.discount_series(close, nav)
+    assert np.isnan(d[8]) and np.isnan(d[9]) and np.isfinite(d[10])
+
+
+@pytest.mark.parametrize(
+    "price, nav, expected",
+    [
+        ("Flaherty & Crumrine Total Return Fund Inc", "FlahertyCrumrineClaymore Ttl Rtrn Fd", True),
+        ("Caterpillar Inc", "BlackRock Capital Allocation Trust", False),
+        ("E.W. Scripps Co. - Class A", "Nuveen SP 500 Dynamic Overwrite Fund", False),
+        ("Nuveen Municipal Value Fund", None, None),
+    ],
+)
+def test_name_evidence(price, nav, expected):
+    assert cef.name_evidence(price, nav) is expected

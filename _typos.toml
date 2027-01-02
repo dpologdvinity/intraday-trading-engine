@@ -6,6 +6,8 @@ extend-exclude = [
   "benchmarks/results/**/*.json",
   # Ticker lists are symbols, not words.
   "configs/sp500-*.txt",
+  # Vendor fund names as Tiingo abbreviates them ("Multi Strat", "MulitSector").
+  "configs/cef-identity-overrides.json",
 ]
 
 [default]
@@ -19,6 +21,10 @@ ttest = "ttest"  # scipy.stats.ttest_ind in the vendored statistical-power skill
 "ba" = "ba"
 "vlue" = "vlue"
 "hpe" = "hpe"
+# Closed-end fund tickers MUC (BlackRock MuniHoldings California) and THW (Tekla World
+# Healthcare) in the family M results.
+"muc" = "muc"
+"thw" = "thw"
 # PnL (profit and loss) is split by the tokenizer into "Pn" + "L".
 "pn" = "pn"
 # "marginable" is the Alpaca API field/term for margin-eligible assets.

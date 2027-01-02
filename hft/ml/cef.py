@@ -19,13 +19,18 @@ Universe rules (`nav_candidates`, `name_exclusion`):
 * Identity (mapping audit, `audit_fund`): the price and NAV series must share at least
   `MIN_NAV_SESSIONS` dates, and at most `AUDIT_OUTSIDE_SHARE` of the shared dates may
   have a discount outside +-`DISCOUNT_BOUND`. A reused ticker (an operating company on a
-  fund's old symbol) fails this check because its price bears no relation to the NAV.
+  fund's old symbol) usually fails this check because its price bears no relation to the
+  NAV. Funds whose price and NAV names share no evidence (`name_evidence`) are decided one
+  by one in `configs/cef-identity-overrides.json` (keep or exclude, with the reason).
 
 Series rules (`panel_signals`):
 
 * discount d(t) = raw close(t) / raw NAV(t) - 1. A day is missing when the price or the
-  NAV is absent or non-positive, when |d| > `DISCOUNT_BOUND`, or when the NAV moved more
-  than `NAV_JUMP` from the previous valid NAV (a data spike, not a fund move).
+  NAV is absent or non-positive, when |d| > `DISCOUNT_BOUND`, when the NAV repeats the
+  previous NAV for more than `STALE_RUN` consecutive rows (a carried, stale NAV), or when
+  the NAV moved more than `NAV_JUMP` from the previous valid day while the discount moved
+  more than `DISCOUNT_JUMP` (the price did not follow: a data spike). A split or a real
+  crash moves price and NAV together and is kept.
 * eligible(t): at least `MIN_NAV_SESSIONS` valid NAV observations through t, at most
   `MAX_MISSING` of the trailing `WINDOW` sessions missing (no valid discount), d(t)
   valid and a positive window standard deviation.
@@ -65,6 +70,8 @@ MIN_NAV_SESSIONS = 252
 MAX_MISSING = 0.10
 DISCOUNT_BOUND = 0.60
 NAV_JUMP = 0.20
+DISCOUNT_JUMP = 0.10
+STALE_RUN = 5
 AUDIT_OUTSIDE_SHARE = 0.02
 HALF_SPREAD_BP = 15.0
 SMALL_HALF_SPREAD_BP = 25.0
@@ -190,29 +197,63 @@ def sector_of(name: str | None) -> str:
     return OTHER_SECTOR
 
 
+def stale_mask(nav: np.ndarray, run: int = STALE_RUN) -> np.ndarray:
+    """True on rows whose NAV repeats the previous positive NAV for more than `run` rows."""
+    nav = np.asarray(nav, float)
+    out = np.zeros(len(nav), bool)
+    previous, repeats = np.nan, 0
+    for i, value in enumerate(nav):
+        if not (np.isfinite(value) and value > 0):
+            continue
+        repeats = repeats + 1 if value == previous else 0
+        out[i] = repeats > run
+        previous = value
+    return out
+
+
 def discount_series(close: np.ndarray, nav: np.ndarray) -> np.ndarray:
     """Discount per row with the day-level missing rules (NaN where missing).
 
-    `close` and `nav` are raw values on the same rows (NaN where absent). The NAV-jump
-    rule compares each NAV with the previous valid NAV (one that passed the rule).
+    `close` and `nav` are raw values on the same rows (NaN where absent). The spike rule
+    compares each day with the previous day that kept a valid discount.
     """
     close = np.asarray(close, float)
     nav = np.asarray(nav, float)
-    ok = np.isfinite(close) & np.isfinite(nav) & (close > 0) & (nav > 0)
-    nav_ok = np.isfinite(nav) & (nav > 0)
-    previous = np.nan
-    for i in range(len(nav)):
-        if not nav_ok[i]:
-            continue
-        if np.isfinite(previous) and abs(nav[i] / previous - 1.0) > NAV_JUMP:
-            nav_ok[i] = False
-            continue
-        previous = nav[i]
-    ok &= nav_ok
+    ok = np.isfinite(close) & np.isfinite(nav) & (close > 0) & (nav > 0) & ~stale_mask(nav)
     with np.errstate(divide="ignore", invalid="ignore"):
-        disc = np.where(ok, close / nav - 1.0, np.nan)
-    disc[np.abs(disc) > DISCOUNT_BOUND] = np.nan
+        raw = np.where(ok, close / nav - 1.0, np.nan)
+    raw[np.abs(raw) > DISCOUNT_BOUND] = np.nan
+    disc = np.full(len(raw), np.nan)
+    prev_nav, prev_disc = np.nan, np.nan
+    for i in np.flatnonzero(np.isfinite(raw)):
+        if (
+            np.isfinite(prev_nav)
+            and abs(nav[i] / prev_nav - 1.0) > NAV_JUMP
+            and abs(raw[i] - prev_disc) > DISCOUNT_JUMP
+        ):
+            continue
+        disc[i] = raw[i]
+        prev_nav, prev_disc = nav[i], raw[i]
     return disc
+
+
+def name_evidence(price_name: str | None, nav_name: str | None) -> bool | None:
+    """True when a name token (4+ letters, not a generic word) of one name appears, by its
+    first five letters, inside the other name with spaces and punctuation removed (NAV names
+    are abbreviated: "FlahertyCrumrineClaymr"). None when either name is missing."""
+    if not price_name or not nav_name:
+        return None
+    generic = {"FUND", "TRUST", "INCOME", "CLASS", "COMMON", "SHARES", "CORP", "INCORPORATED"}
+
+    def squash(text: str) -> str:
+        return "".join(ch for ch in text.upper() if ch.isalnum())
+
+    def tokens(text: str) -> list[str]:
+        words = "".join(ch if ch.isalnum() else " " for ch in text.upper()).split()
+        return [w[:5] for w in words if len(w) >= 4 and w not in generic]
+
+    a, b = squash(price_name), squash(nav_name)
+    return any(t in b for t in tokens(price_name)) or any(t in a for t in tokens(nav_name))
 
 
 def audit_fund(close: np.ndarray, nav: np.ndarray) -> dict:
@@ -220,8 +261,10 @@ def audit_fund(close: np.ndarray, nav: np.ndarray) -> dict:
 
     `shared`: rows with a positive price and NAV; `outside`: shared rows with |d| >
     `DISCOUNT_BOUND`; `lag_corr`: correlations of daily log price changes with daily log NAV
-    changes at lags -1, 0, +1 (aligned series peak at 0); `nav_jumps`: NAV days removed by
-    the jump rule.
+    changes at lags -1, 0, +1 (aligned series peak at 0; stale bond NAVs lag the price);
+    `nav_jumps`: shared days removed by the spike rule; `stale_nav_days`: shared days
+    removed as stale NAVs. It passes with enough shared dates, few discounts outside the
+    bound and spike removals on at most `AUDIT_OUTSIDE_SHARE` of the shared dates.
     """
     close = np.asarray(close, float)
     nav = np.asarray(nav, float)
@@ -231,8 +274,9 @@ def audit_fund(close: np.ndarray, nav: np.ndarray) -> dict:
         raw = np.where(shared, close / nav - 1.0, np.nan)
     outside = int((np.abs(raw[shared]) > DISCOUNT_BOUND).sum()) if n else 0
     disc = discount_series(close, nav)
-    nav_rows = np.isfinite(nav) & (nav > 0)
-    jumps = int(nav_rows.sum() - (np.isfinite(disc) | (nav_rows & ~shared)).sum())
+    stale = int((stale_mask(nav) & shared).sum())
+    inside = shared & ~stale_mask(nav) & (np.abs(np.where(shared, raw, 0.0)) <= DISCOUNT_BOUND)
+    jumps = int((inside & ~np.isfinite(disc)).sum())
     corr = {}
     rows = np.flatnonzero(shared)
     if len(rows) > 30:
@@ -247,12 +291,17 @@ def audit_fund(close: np.ndarray, nav: np.ndarray) -> dict:
                 else None
             )
     valid = disc[np.isfinite(disc)]
-    passed = n >= MIN_NAV_SESSIONS and (outside / n if n else 1.0) <= AUDIT_OUTSIDE_SHARE
+    passed = (
+        n >= MIN_NAV_SESSIONS
+        and outside / n <= AUDIT_OUTSIDE_SHARE
+        and jumps / n <= AUDIT_OUTSIDE_SHARE
+    )
     return {
         "shared": n,
         "outside": outside,
         "outside_share": outside / n if n else None,
-        "nav_jumps": max(jumps, 0),
+        "nav_jumps": jumps,
+        "stale_nav_days": stale,
         "median_discount": float(np.median(valid)) if len(valid) else None,
         "min_discount": float(valid.min()) if len(valid) else None,
         "max_discount": float(valid.max()) if len(valid) else None,

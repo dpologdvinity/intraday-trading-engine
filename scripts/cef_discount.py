@@ -57,6 +57,7 @@ NEW_YORK = ZoneInfo("America/New_York")
 DATA = Path("data/cef")
 OUT = Path("artifacts/cef")
 SUPPORTED = Path("data/tiingo/supported_tickers.parquet")
+OVERRIDES = Path("configs/cef-identity-overrides.json")
 SPOT_CHECKS = 30
 SPREAD_FUNDS = 20
 SPREAD_SESSIONS = ("2019-06-12", "2021-03-10", "2022-09-14")
@@ -244,17 +245,12 @@ def load_panel(args: argparse.Namespace) -> tuple[cef.Panel, dict]:
 # -- audit ----------------------------------------------------------------------------------
 
 
-def _tokens(name: str | None) -> set[str]:
-    stop = {"FUND", "INC", "TRUST", "THE", "NAV", "OF", "AND", "CORP", "CO", "LTD", "SHARES"}
-    words = "".join(ch if ch.isalnum() else " " for ch in (name or "").upper()).split()
-    return {w for w in words if w not in stop and len(w) > 1}
-
-
 def audit(args: argparse.Namespace) -> int:
     """NAV mapping audit, spot checks and eligibility counts -> `audit.json` (no returns)."""
     uni = _universe(args)
     dates, kept, aligned = load_raw(args)
-    per_fund, passed, failed = {}, [], {}
+    overrides = json.loads(args.overrides.read_text())["funds"]
+    per_fund, passed, failed, undecided = {}, [], {}, []
     for f in kept:
         if not f["has_price"] or not f["has_nav"]:
             failed[f["base"]] = "no price rows" if not f["has_price"] else "no NAV rows"
@@ -264,21 +260,29 @@ def audit(args: argparse.Namespace) -> int:
         distributions = np.isfinite(a["nav_adj"]) & np.isfinite(a["nav"]) & (a["nav"] > 0)
         ratio = a["nav_adj"][distributions] / a["nav"][distributions]
         result["nav_adj_differs"] = bool(len(ratio) and np.nanstd(ratio) > 1e-6)
-        result["name_overlap"] = len(_tokens(f["name"]) & _tokens(f["nav_name"]))
+        result["name_evidence"] = cef.name_evidence(f["name"], f["nav_name"])
+        decision = overrides.get(f["base"])
+        if result["name_evidence"] is False and decision is None:
+            undecided.append(f["base"])
         result["first_shared"] = (
             str(dates[np.flatnonzero(np.isfinite(a["close"]) & np.isfinite(a["nav"]))[0]])
             if result["shared"]
             else None
         )
         per_fund[f["base"]] = result
-        if result["passed"]:
+        if decision and decision["decision"] == "exclude":
+            result["passed"] = False
+            failed[f["base"]] = f"identity override: {decision['reason']}"
+        elif result["passed"]:
             passed.append(f["base"])
         else:
-            failed[f["base"]] = (
-                f"shared dates {result['shared']} < {cef.MIN_NAV_SESSIONS}"
-                if result["shared"] < cef.MIN_NAV_SESSIONS
-                else f"discount outside +-60% on {result['outside_share']:.1%} of shared dates"
-            )
+            if result["shared"] < cef.MIN_NAV_SESSIONS:
+                reason = f"shared dates {result['shared']} < {cef.MIN_NAV_SESSIONS}"
+            elif result["outside_share"] > cef.AUDIT_OUTSIDE_SHARE:
+                reason = f"discount outside +-60% on {result['outside_share']:.1%} of shared dates"
+            else:
+                reason = f"NAV spikes on {result['nav_jumps']} of {result['shared']} shared dates"
+            failed[f["base"]] = reason
     rng = np.random.default_rng(0)
     pool = sorted(per_fund)
     spot = sorted(rng.choice(pool, size=min(SPOT_CHECKS, len(pool)), replace=False).tolist())
@@ -303,7 +307,8 @@ def audit(args: argparse.Namespace) -> int:
                 "nav_jumps",
                 "lag_corr",
                 "nav_adj_differs",
-                "name_overlap",
+                "stale_nav_days",
+                "name_evidence",
                 "passed",
             )
         }
@@ -360,18 +365,25 @@ def audit(args: argparse.Namespace) -> int:
                 and r["lag_corr"]["0"] >= max(v for v in r["lag_corr"].values() if v is not None)
             ),
             "sectors_passed": _tally(by_base[b]["sector"] for b in passed),
+            "no_name_evidence": sum(r["name_evidence"] is False for r in per_fund.values()),
+            "stale_nav_days": sum(r["stale_nav_days"] for r in per_fund.values()),
+            "spike_days": sum(r["nav_jumps"] for r in per_fund.values()),
             "sessions": len(panel.dates),
         },
         "passed": sorted(passed),
         "failed": dict(sorted(failed.items())),
         "spot_checks": spots,
+        "identity_overrides": overrides,
+        "no_name_evidence_undecided": undecided,
         "per_year": per_year,
         "signal_counts": sig.counts,
         "per_fund": per_fund,
     }
     write_json_atomic(args_out / "audit.json", result, indent=1)
     print(json.dumps(result["counts"], indent=1))
-    print(json.dumps(per_year, indent=1))
+    if undecided:
+        print(f"decide these funds in {args.overrides}: {undecided}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -750,6 +762,7 @@ def build_parser() -> argparse.ArgumentParser:
         cmd.add_argument("--data", type=Path, default=DATA)
         cmd.add_argument("--supported", type=Path, default=SUPPORTED)
         cmd.add_argument("--out", type=Path, default=OUT)
+        cmd.add_argument("--overrides", type=Path, default=OVERRIDES)
         cmd.add_argument(
             "--overwrite", action="store_true", help="rescore trials that already have a summary"
         )
