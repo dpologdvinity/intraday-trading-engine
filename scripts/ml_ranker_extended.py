@@ -33,6 +33,7 @@ FSDS fiscal tables in `artifacts/accruals-ext/amendment-1/`, and its point-in-ti
 """
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import sys
@@ -321,6 +322,15 @@ def train_gbm(args: argparse.Namespace) -> int:
     return 0
 
 
+def panel_sha256(path: Path) -> str:
+    """SHA-256 of `panel.npz`, recorded in MLP parts so a merge cannot mix panels."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def _mlp_part_name(years: list[int]) -> str:
     """File stem of the partial MLP output for `years` (see `train-mlp --years`)."""
     return f"mlp-h63.part-{years[0]}-{years[-1]}"
@@ -356,6 +366,8 @@ def train_mlp(args: argparse.Namespace) -> int:
         "hidden": list(MLP_HIDDEN),
         "batch": MLP_BATCH,
         "seeds": list(MLP_SEEDS),
+        "threads": args.threads,
+        "panel_sha256": panel_sha256(args.out / "panel.npz"),
         "years": years,
         "rank_ic": rank_ic_by_year(
             predictions, panel.excess[hold], panel.rows, panel.dates, panel.member
@@ -369,16 +381,29 @@ def train_mlp(args: argparse.Namespace) -> int:
 
 
 def merge_mlp_parts(
-    parts: list[tuple[np.ndarray, dict]], years: list[int] | tuple[int, ...] = TEST_YEARS
+    parts: list[tuple[np.ndarray, dict]],
+    years: list[int] | tuple[int, ...] = TEST_YEARS,
+    *,
+    sha256: str | None = None,
+    required: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Join partial MLP walk-forwards into one prediction vector and report.
 
     Every year of `years` must come from exactly one part, and no row may be predicted by
-    two parts; a gap or overlap raises ValueError. Rank IC is left to the caller (it needs
-    the panel), the logs and the seconds are combined.
+    two parts. All parts must share the device, thread count (torch CPU results depend on
+    it) and panel checksum, which must equal `sha256` when given. After the merge every
+    `required` row must hold a finite prediction, so a part with missing scores cannot drop
+    names from the picks. Any violation raises ValueError. Rank IC is left to the caller
+    (it needs the panel); the logs and the seconds are combined.
     """
     if not parts:
         raise ValueError("no MLP parts to merge")
+    for key in ("device", "threads", "panel_sha256"):
+        values = {str(report.get(key)) for _, report in parts}
+        if len(values) != 1:
+            raise ValueError(f"MLP parts differ in {key}: {sorted(values)}")
+    if sha256 is not None and parts[0][1].get("panel_sha256") != sha256:
+        raise ValueError("MLP parts were trained on a different panel.npz")
     seen: list[int] = []
     for _, report in parts:
         seen.extend(report["years"])
@@ -397,6 +422,9 @@ def merge_mlp_parts(
     report["logs"] = {y: logs[y] for y in sorted(logs)}
     report["seconds"] = round(sum(r["seconds"] for _, r in parts), 1)
     report["parts"] = [[r["years"][0], r["years"][-1]] for _, r in parts]
+    if required is not None and not np.isfinite(merged[np.asarray(required, bool)]).all():
+        missing = int((~np.isfinite(merged[np.asarray(required, bool)])).sum())
+        raise ValueError(f"merged MLP predictions miss {missing} required rows")
     return merged, report
 
 
@@ -410,8 +438,15 @@ def merge_mlp(args: argparse.Namespace) -> int:
         )
         for stem in stems
     ]
-    predictions, report = merge_mlp_parts(parts)
     panel, _ = _training_inputs(args)
+    try:
+        predictions, report = merge_mlp_parts(
+            parts,
+            sha256=panel_sha256(args.out / "panel.npz"),
+            required=np.isin(panel.years, TEST_YEARS),
+        )
+    except ValueError as error:
+        raise SystemExit(f"error: {error}") from error
     report["rank_ic"] = rank_ic_by_year(
         predictions, panel.excess[63], panel.rows, panel.dates, panel.member
     )
@@ -504,6 +539,8 @@ def run(args: argparse.Namespace) -> int:
     if description["symbols"] != list(bars.symbols):
         raise SystemExit("error: panel symbols differ from the loaded bars")
     shape = mask.shape
+    if not np.array_equal(panel.member, mask[panel.rows, panel.cols]):
+        raise SystemExit("error: panel member flags differ from the point-in-time mask")
     accruals = j.accruals_matrix(tables, identity["year_cik"], bars.symbols, bars.dates)
     rule_score = factor_percentile(j.tradable(accruals, bars.opens), "accruals")
     rule = top_picks(rule_score, TOP) & mask
@@ -514,11 +551,14 @@ def run(args: argparse.Namespace) -> int:
         return 2
     preds = {m: read_predictions(args.out / f"predictions-{m}.npy", panel) for m in GBM_MODELS}
     preds["mlp-h63"] = read_predictions(args.out / "predictions-mlp-h63.npy", panel)
+    tested = np.isin(panel.years, TEST_YEARS)
+    for model, values in preds.items():
+        if not np.isfinite(values[tested]).all():
+            raise SystemExit(f"error: {model} predictions miss scored rows of 2013-2022")
     preds["ensemble-h63"] = (
         date_percentile(preds["gbm-h63"], panel.rows)
         + date_percentile(preds["mlp-h63"], panel.rows)
     ) / 2
-    tested = np.isin(panel.years, TEST_YEARS)
     tradable = np.isfinite(np.asarray(bars.opens, float))
     names_per_day: dict[str, float] = {}
     for name, config in variant_plan():

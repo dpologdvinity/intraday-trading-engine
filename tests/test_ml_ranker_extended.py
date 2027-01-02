@@ -423,8 +423,10 @@ def test_mlp_parts_merge_to_the_single_process_walk_forward():
     for year in years:
         split = rx.walk_forward_splits(panel, firsts, 1, years=(year,))
         preds, logs = rx.mlp_walk_forward(panel, split, target, firsts, 1, seeds=(1,))
-        parts.append((preds, {"years": [year], "logs": logs, "seconds": 1.0, "hold": 1}))
-    merged, report = script.merge_mlp_parts(parts[::-1], years)
+        meta = {"device": "cpu", "threads": 1, "panel_sha256": "abc"}
+        parts.append((preds, meta | {"years": [year], "logs": logs, "seconds": 1.0, "hold": 1}))
+    required = np.isin(panel.years, years)
+    merged, report = script.merge_mlp_parts(parts[::-1], years, sha256="abc", required=required)
     np.testing.assert_array_equal(merged, full)
     assert report["years"] == [2013, 2014] and list(report["logs"]) == ["2013", "2014"]
     assert report["logs"] == full_logs and report["parts"] == [[2014, 2014], [2013, 2013]]
@@ -433,7 +435,7 @@ def test_mlp_parts_merge_to_the_single_process_walk_forward():
 def test_mlp_merge_rejects_missing_or_overlapping_parts():
     one = np.array([1.0, np.nan, np.nan])
     two = np.array([np.nan, 2.0, np.nan])
-    report = {"logs": {}, "seconds": 1.0}
+    report = {"logs": {}, "seconds": 1.0, "device": "cpu", "threads": 1, "panel_sha256": "abc"}
     with pytest.raises(ValueError, match="cover years"):
         script.merge_mlp_parts([(one, report | {"years": [2013]})], (2013, 2014))
     with pytest.raises(ValueError, match="cover years"):
@@ -449,3 +451,31 @@ def test_mlp_merge_rejects_missing_or_overlapping_parts():
         [(one, report | {"years": [2013]}), (two, report | {"years": [2014]})], (2013, 2014)
     )
     np.testing.assert_array_equal(merged, [1.0, 2.0, np.nan])
+
+
+def test_mlp_merge_rejects_mixed_threads_other_panels_and_missing_rows():
+    one = np.array([1.0, np.nan, np.nan])
+    two = np.array([np.nan, 2.0, np.nan])
+    meta = {"logs": {}, "seconds": 1.0, "device": "cpu", "threads": 1, "panel_sha256": "abc"}
+    a = (one, meta | {"years": [2013]})
+    b = (two, meta | {"years": [2014]})
+    with pytest.raises(ValueError, match="differ in threads"):
+        script.merge_mlp_parts([a, (two, b[1] | {"threads": 2})], (2013, 2014))
+    with pytest.raises(ValueError, match="differ in panel_sha256"):
+        script.merge_mlp_parts([a, (two, b[1] | {"panel_sha256": "def"})], (2013, 2014))
+    with pytest.raises(ValueError, match="different panel"):
+        script.merge_mlp_parts([a, b], (2013, 2014), sha256="def")
+    with pytest.raises(ValueError, match="miss 1 required rows"):
+        script.merge_mlp_parts([a, b], (2013, 2014), required=np.array([True, True, True]))
+    merged, _ = script.merge_mlp_parts(
+        [a, b], (2013, 2014), sha256="abc", required=np.array([True, True, False])
+    )
+    np.testing.assert_array_equal(merged, [1.0, 2.0, np.nan])
+
+
+def test_panel_sha256_reads_the_file(tmp_path):
+    path = tmp_path / "panel.npz"
+    path.write_bytes(b"abc")
+    assert script.panel_sha256(path) == (
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    )
