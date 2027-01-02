@@ -257,7 +257,6 @@ def walk_forward_splits(
     first_year: int = FIRST_TRAIN_YEAR,
     min_years: int = MIN_TRAIN_YEARS,
     embargo_sessions: int | None = None,
-    label_horizon: int | None = None,
 ) -> list[tuple[int, np.ndarray, np.ndarray]]:
     """`(year, train index, test index)` per test year for the hold-`hold` target.
 
@@ -265,16 +264,13 @@ def walk_forward_splits(
     `d + hold` is strictly before `firsts[year]` (the year's first session). Test rows:
     every panel row dated in the year. ValueError when fewer than `min_years` years precede.
 
-    `embargo_sessions` (default None: the purge by `hold` only, family L1's registered
-    rule) also drops entries within that many sessions of the year's first session.
-    When given, it must be at least `label_horizon` (if passed) and at least `hold`
+    `hold` is the label horizon. `embargo_sessions` (default None: the purge by `hold`
+    only, family L1's registered rule) also drops entries within that many sessions of
+    the year's first session; an explicit embargo shorter than `hold` raises ValueError
     (`hft.ml.folds.check_embargo`).
     """
     if embargo_sessions is not None:
-        check_embargo(embargo_sessions, label_horizon)
         check_embargo(embargo_sessions, hold)
-    elif label_horizon is not None:
-        check_embargo(hold, label_horizon)
     embargo = hold if embargo_sessions is None else embargo_sessions
     year_of = panel.years
     target = panel.excess[hold]

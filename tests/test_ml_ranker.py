@@ -205,9 +205,7 @@ def _split_panel():
 def test_walk_forward_default_embargo_keeps_the_old_splits():
     panel, first = _split_panel()
     old = ranker.walk_forward_splits(panel, first, years=(2017, 2018))
-    new = ranker.walk_forward_splits(
-        panel, first, years=(2017, 2018), embargo_sessions=21, label_horizon=21
-    )
+    new = ranker.walk_forward_splits(panel, first, years=(2017, 2018), embargo_sessions=21)
     for (y1, tr1, te1), (y2, tr2, te2) in zip(old, new, strict=True):
         assert y1 == y2 and np.array_equal(tr1, tr2) and np.array_equal(te1, te2)
 
@@ -219,4 +217,6 @@ def test_walk_forward_longer_embargo_drops_more_rows_and_checks_the_horizon():
     )
     assert (panel.rows[train] + 63 < first[year]).all()
     with pytest.raises(ValueError, match="label horizon"):
-        ranker.walk_forward_splits(panel, first, years=(2018,), label_horizon=63)
+        ranker.walk_forward_splits(panel, first, years=(2018,), horizon=63, embargo_sessions=21)
+    # The default embargo never checks, so existing calls with longer horizons still run.
+    assert ranker.walk_forward_splits(panel, first, years=(2018,), horizon=63)

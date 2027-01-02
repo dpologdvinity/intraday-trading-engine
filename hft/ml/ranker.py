@@ -235,19 +235,21 @@ def walk_forward_splits(
     *,
     years: Sequence[int] = TEST_YEARS,
     horizon: int = HORIZON,
-    embargo_sessions: int = EMBARGO_SESSIONS,
-    label_horizon: int | None = None,
+    embargo_sessions: int | None = None,
 ) -> list[tuple[int, np.ndarray, np.ndarray]]:
     """`(year, train index, test index)` per test year.
 
     `first_rows[Y]` is the bar row of the first session of Y. Training rows have a finite
     target, an exit row `d + horizon` strictly before it and an entry row `d` more than
-    `embargo_sessions` sessions before it; test rows are dated in Y. The default embargo
-    (21) equals the default horizon, so the defaults reproduce family G's splits. With
-    `label_horizon`, an embargo shorter than it raises ValueError
-    (`hft.ml.folds.check_embargo`).
+    the embargo before it; test rows are dated in Y. `horizon` is the label horizon.
+    `embargo_sessions=None` (default) uses `EMBARGO_SESSIONS` (21) without a check, which
+    reproduces family G's splits; an explicit embargo shorter than `horizon` raises
+    ValueError (`hft.ml.folds.check_embargo`).
     """
-    check_embargo(embargo_sessions, label_horizon)
+    if embargo_sessions is None:
+        embargo_sessions = EMBARGO_SESSIONS
+    else:
+        check_embargo(embargo_sessions, horizon)
     year_of = panel.years
     out = []
     for year in years:

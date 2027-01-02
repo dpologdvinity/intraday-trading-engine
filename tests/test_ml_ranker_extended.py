@@ -486,9 +486,7 @@ def test_walk_forward_default_embargo_is_the_registered_purge(hold):
     bars = _bars()
     panel, firsts = _panel(bars, _mask(bars))
     old = rx.walk_forward_splits(panel, firsts, hold, years=(2013, 2014))
-    same = rx.walk_forward_splits(
-        panel, firsts, hold, years=(2013, 2014), embargo_sessions=hold, label_horizon=hold
-    )
+    same = rx.walk_forward_splits(panel, firsts, hold, years=(2013, 2014), embargo_sessions=hold)
     for (y1, tr1, te1), (y2, tr2, te2) in zip(old, same, strict=True):
         assert y1 == y2 and np.array_equal(tr1, tr2) and np.array_equal(te1, te2)
 
@@ -502,5 +500,3 @@ def test_walk_forward_longer_embargo_and_short_embargo_refused():
     assert panel.rows[train].max() == firsts[year] - 63 - 1
     with pytest.raises(ValueError, match="label horizon"):
         rx.walk_forward_splits(panel, firsts, 63, years=(2014,), embargo_sessions=21)
-    with pytest.raises(ValueError, match="label horizon"):
-        rx.walk_forward_splits(panel, firsts, 21, years=(2014,), label_horizon=63)
