@@ -769,3 +769,24 @@ on 2026-12-30.
 - Decision: the 30-session paper graduation proves operational soundness, not edge; looks at 23,
   40 and 56 monthly outcomes with the plan's success and futility thresholds; an equal-weight
   comparator for live sessions must exist before the first look.
+
+## 2027-01-02: quantitative-methods literature review for the L2 and L5 designs
+
+- Idea: the owner asked for thorough research into quantitative finance on the methods side
+  before the all-US machine-learning families (docs/research/2027-01-02-quant-methods-review.md).
+- Method: web research of the cross-sectional ML literature (Gu, Kelly and Xiu and follow-ups),
+  the fundamental law of active management, deep sequence models on prices, evaluation
+  methodology, small-cap and delisting effects and free alternative data; figures seen only in
+  summaries carry a dagger.
+- Result: published ML gains come from equal-weighted long-short microcap-heavy portfolios over
+  about 6,200 stocks and 30 years (the value-weighted long leg of the benchmark study has Sharpe
+  0.81 before costs); price sequence models decay after publication; our panel has about a fifth
+  of the benchmark's months; the fundamental law needs a rank IC of about 0.06 for 25 names
+  monthly or 0.02-0.03 for 250 names weekly against our measured 0.006; DSR 0.9 at 430 trials
+  needs a net Sharpe of about 1.2 over 13 years. Harness gaps: a 21-session embargo against
+  63-day labels, DSR without skew and kurtosis terms, one out-of-sample path, no t > 3 gate on
+  rank IC.
+- Decision: L2 will be designed around a rank-IC gate by year and liquidity tier, two liquidity
+  tiers reported separately, at most 40 slow rank-normalised features, ridge and shallow LightGBM,
+  a 63-session purge and embargo and capped trials; the review's estimated probability of an L2
+  candidate at the gate is about 7% (3-12%), recorded before the family runs.
