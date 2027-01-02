@@ -43,3 +43,13 @@ patterns) found them safe to use selectively. Rules for agents in this repositor
   and review each command before running it: the skills declare no `allowed-tools`.
 - A skill's statistics never replace the repository's pre-registered pass rules; they are extra
   evidence recorded alongside them.
+
+## statistical-power (project-level, added 2027-01-02)
+
+`statistical-power/` is an unmodified copy of the `statistical-power` skill (v1.3) from
+[K-Dense Scientific Agent Skills](https://github.com/K-Dense-AI/scientific-agent-skills)
+v2.72.0, MIT license, Copyright K-Dense Inc. (see the license line in its SKILL.md). It is kept
+in this repository only (not at user level) for sample-size and power calculations when planning
+paper tests and pre-registrations, next to the audited `forward-test-designer`. Its scripts need
+statsmodels, pandas and matplotlib, which are not in the project venv: run them in a separate
+`uv venv` under `tmp/`. The skill pre-approves Bash; point its outputs at `tmp/` or `artifacts/`.

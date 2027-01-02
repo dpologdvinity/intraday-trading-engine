@@ -9,6 +9,7 @@ extend-exclude = [
 ]
 
 [default.extend-words]
+ttest = "ttest"  # scipy.stats.ttest_ind in the vendored statistical-power skill
 # Ticker symbols BA (Boeing), VLUE (iShares MSCI USA Value ETF) and HPE (Hewlett Packard
 # Enterprise), which appear in paper-run records.
 "ba" = "ba"
