@@ -103,16 +103,25 @@ def purged_yearly_splits(
 
     `calendar` is the ISO date of every session ('YYYY-MM-DD'); `entry` indexes into it.
     Each year's block runs from its first to its last calendar session. Raises
-    ValueError when a row enters on or after 2023-01-01 (reserved holdout), when a year
-    has no session in the calendar, or as `purged_split` does.
+    ValueError when an entry index is outside the calendar, when a row enters or its
+    label exits (`entry + label_horizon`, clipped to the calendar's last session) on or
+    after 2023-01-01 (reserved holdout), when a year has no session in the calendar, or
+    as `purged_split` does.
     """
     calendar = np.asarray(calendar).astype("U10")
     entry = np.asarray(entry)
-    if entry.size and (calendar[entry] >= HOLDOUT_START).any():
-        raise ValueError(
-            f"rows entering on or after {HOLDOUT_START} are reserved holdout data; "
-            "folds are development-only"
-        )
+    if entry.size:
+        if not np.issubdtype(entry.dtype, np.integer):
+            raise ValueError("entry must hold integer session indices")
+        if entry.min() < 0 or entry.max() >= len(calendar):
+            raise ValueError("entry session indices must lie inside the calendar")
+        # The label's exit session (clipped to the calendar) must also be development data.
+        exits = np.minimum(entry + label_horizon, len(calendar) - 1)
+        if (calendar[entry] >= HOLDOUT_START).any() or (calendar[exits] >= HOLDOUT_START).any():
+            raise ValueError(
+                f"rows entering, or with labels exiting, on or after {HOLDOUT_START} read "
+                "reserved holdout data; folds are development-only"
+            )
     session_years = np.array([int(d[:4]) for d in calendar], dtype=int)
     out = []
     for year in years:

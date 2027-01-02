@@ -118,7 +118,14 @@ def test_yearly_splits_refuse_holdout_years_and_missing_years():
     entry = _panel(calendar)
     with pytest.raises(ValueError, match="reserved"):
         purged_yearly_splits(entry, calendar, (2022,), label_horizon=21)
+    # A label exiting into 2023 reads the holdout even when the row enters in 2022.
+    late = int(np.flatnonzero(np.char.startswith(calendar, "2022-12"))[-1])
+    with pytest.raises(ValueError, match="reserved"):
+        purged_yearly_splits(np.array([late]), calendar, (2021,), label_horizon=21)
     calendar = _calendar()
+    for bad in (np.array([-1]), np.array([len(calendar)]), np.array([0.0])):
+        with pytest.raises(ValueError, match="entry"):
+            purged_yearly_splits(bad, calendar, (2019,), label_horizon=21)
     with pytest.raises(ValueError, match="2015"):
         purged_yearly_splits(_panel(calendar), calendar, (2015,), label_horizon=21)
 
