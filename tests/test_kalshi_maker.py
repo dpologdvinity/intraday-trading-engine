@@ -301,6 +301,15 @@ def test_client_retries_429_then_succeeds():
     assert client.retries == 1 and len(calls) == 2
 
 
+def test_client_retries_truncated_bodies():
+    import http.client
+
+    answers = [http.client.IncompleteRead(b"partial"), {"ok": 2}]
+    client, calls = fake_client(lambda url: answers.pop(0))
+    assert client.get("/x") == {"ok": 2}
+    assert client.retries == 1 and len(calls) == 2
+
+
 def test_market_outcomes_after_the_window_are_dropped(tmp_path):
     inside = {"ticker": "A-1", "close_time": "2024-06-30T20:00:00Z", "result": "yes"}
     after = {

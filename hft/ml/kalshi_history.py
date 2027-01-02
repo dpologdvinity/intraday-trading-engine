@@ -35,6 +35,7 @@ Design choices (disclosed in docs/kalshi-maker-results.md):
 from __future__ import annotations
 
 import gzip
+import http.client
 import json
 import os
 import time
@@ -167,7 +168,7 @@ class Client:
             reset = float(headers.get("x-ratelimit-reset"))
         except (TypeError, ValueError):
             return
-        if remaining < 2 * cost:
+        if remaining < cost:
             self._bucket_wait = max(reset, 0.0) + 0.05
 
     def get(self, path: str, params: dict[str, Any] | None = None) -> dict:
@@ -191,7 +192,12 @@ class Client:
                     raise
                 reset = error.headers.get("x-ratelimit-reset") if error.headers else None
                 wait = float(reset) + 0.1 if reset else delay
-            except (urllib.error.URLError, TimeoutError, ConnectionError):
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,  # IncompleteRead: a truncated chunked body
+                OSError,  # connection resets and socket timeouts
+                json.JSONDecodeError,  # a truncated body that still closed cleanly
+            ):
                 if attempt == MAX_RETRIES:
                     raise
                 wait = delay
