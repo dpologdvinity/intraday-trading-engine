@@ -19,7 +19,12 @@ Data stay in `data/cef/` and artifacts in `artifacts/cef/`; neither is committed
 to Tiingo asked for rows up to 2022-12-30 only, so no holdout (2023-2024) or test-year row
 exists on disk. The identity decisions are committed in `configs/cef-identity-overrides.json`.
 
-**Verdict: pending (the run follows this commit).**
+**Verdict: all four trials fail the pass rule, and the CEF discount lever is closed.** Every
+98.75% interval of the excess over the equal-weight fund basket includes zero. The deflated
+Sharpe ratio is at most 0.01 at 450 trials in both forms, and the PBO across the four trials is
+0.72. The threshold rules do buy discount narrowing. Their gross edge over the basket comes
+from the discount closing, it beats random entries, and it holds in the 2022 rate shock. But it
+is small after two sides of costs and too noisy to separate from zero over 2011-2022.
 
 The universe, the audit and the spread sample below were committed before any return in this
 family was computed.
@@ -249,4 +254,129 @@ covers the tail.
 
 ## Results
 
-Pending.
+One run on 2027-01-02 (commit `f78a238` plus the control fix below); 456 funds, 3,524 sessions,
+first entry 2011-01-03. Peak memory was 0.8 GB. Net and excess are cohort means in bp per trade
+as the harness scores them: the mean over entry days of the day's cohort. Trials = ledger
+trials + 4 = 450.
+
+| Trial | Trades | Net bp/trade | Excess bp/trade | 98.75% interval | 3x net bp | Sharpe | DSR ledger | DSR full | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| cef-z2-h63 | 486 | +103.2 | +27.4 | -56.4 to +94.2 | +36.7 | 0.25 | 0.00 | 0.00 | fail |
+| cef-z2-h126 | 320 | +185.8 | +60.3 | -24.6 to +106.4 | +127.1 | 0.23 | 0.00 | 0.00 | fail |
+| cef-z15-h63 | 568 | +156.1 | +60.4 | -10.4 to +138.3 | +95.2 | 0.38 | 0.01 | 0.01 | fail |
+| cef-rank-top10-h63 | 1,410 | +137.7 | -6.2 | -69.9 to +38.3 | +53.0 | 0.31 | 0.00 | 0.01 | fail |
+
+PBO (CSCV, 16 blocks, per-session basis): 0.72.
+
+All four pass the 3x-cost check and three have positive excess, but no interval low is above
+zero. The funds themselves rose over the period, so net returns are positive; the basket rose
+almost as much.
+
+Excess over the basket by entry year, bp per trade:
+
+| Trial | 2011 | 2012 | 2013 | 2014 | 2015 | 2016 | 2017 | 2018 | 2019 | 2020 | 2021 | 2022 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| cef-z2-h63 | -110 | -10 | +126 | +30 | -134 | -86 | +221 | +69 | -16 | -5 | +121 | +194 |
+| cef-z2-h126 | -150 | +79 | +292 | +35 | -83 | -13 | +297 | +160 | -314 | +122 | +125 | +418 |
+| cef-z15-h63 | -11 | +55 | +87 | +20 | -60 | -49 | +117 | -20 | +8 | +288 | +162 | +197 |
+| cef-rank-top10-h63 | -121 | +24 | +15 | -79 | -245 | +241 | +54 | +40 | -14 | -306 | +287 | +39 |
+
+Survivorship split (information, not a trial). In 2011-2016 the panel lacks the funds that
+closed; in 2017-2022 it keeps them.
+
+| Trial | Excess 2011-2016 | Entry days | Excess 2017-2022 | Entry days |
+| --- | --- | --- | --- | --- |
+| cef-z2-h63 | -24.1 | 232 | +90.3 | 190 |
+| cef-z2-h126 | +26.3 | 154 | +100.6 | 130 |
+| cef-z15-h63 | +5.8 | 250 | +116.5 | 244 |
+| cef-rank-top10-h63 | -27.3 | 72 | +15.8 | 69 |
+
+The later years are stronger for every rule. The later window holds the 2020 discount blowout
+and the 2022 widening, which supply many of the entries. It is six years, was not
+pre-registered as a split, and cannot rescue the verdict.
+
+### Trade facts
+
+| Trial | Exits at z >= 0 | Exits at max hold | Delisted | Mean hold | Distinct funds | Entries at 25 bp | Unresolved at 2022-12-30 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| cef-z2-h63 | 198 | 287 | 1 | 48.2 | 256 | 21% | 10 |
+| cef-z2-h126 | 193 | 124 | 3 | 76.4 | 199 | 21% | 10 |
+| cef-z15-h63 | 237 | 330 | 1 | 47.8 | 284 | 22% | 10 |
+| cef-rank-top10-h63 | 0 | 1,407 | 3 | 62.9 | 264 | 24% | 30 |
+
+Sharpe and the DSR annualise by the rule's maximum hold, as fixed before the run. The threshold
+rules hold 48 to 76 sessions on average, so the realised-hold basis would raise their Sharpe by
+a factor of 1.14 to 1.28, to at most 0.44. Every DSR stays below 0.01 on that basis.
+
+## Controls
+
+**Equal-weight basket** (every eligible fund entered monthly and held 63 sessions, with costs):
++116.7 bp per cohort, Sharpe 0.40. This is the benchmark the excess is measured against; the
+trials use the cost-free version over each trade's own window.
+
+**Price versus NAV.** Mean bp per trade, before costs. Each fund's NAV total return is the
+adjusted price growth divided by the growth of its raw price/NAV ratio. Tiingo's adjusted NAV
+ignores the 2020 reverse splits of several MLP funds (TYG, CEN, NDP), which put returns of +300%
+to +900% into the first run of this control. The trials never read the adjusted NAV. The fix
+(tested) changed only this control and the 2022 block below, and the control was recomputed
+without rescoring the trials.
+
+| Trial | Price | Own NAV | Basket price | Basket NAV | Excess | NAV excess | Discount change |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| cef-z2-h63 | +135.4 | +40.3 | +77.0 | +78.1 | +58.4 | -37.8 | +96.2 |
+| cef-z2-h126 | +233.5 | +103.6 | +151.8 | +145.9 | +81.7 | -42.4 | +124.0 |
+| cef-z15-h63 | +190.3 | +79.6 | +101.2 | +97.1 | +89.1 | -17.5 | +106.6 |
+| cef-rank-top10-h63 | +172.7 | +69.9 | +143.9 | +135.6 | +28.9 | -65.7 | +94.6 |
+
+The excess comes from the discount closing, as the spec requires, not from NAV drift: the
+funds bought at wide discounts have weaker NAVs than the basket. Costs of about 34 bp per round
+trip take most of the gross excess of 29 to 89 bp.
+
+**Random entries matched by date, count and hold** (20 seeded draws; per-trade excess after
+costs):
+
+| Trial | Random mean | Random range | Trial | Trial percentile |
+| --- | --- | --- | --- | --- |
+| cef-z2-h63 | -29.7 | -69.3 to +13.1 | +24.4 | 100 |
+| cef-z2-h126 | -20.9 | -93.8 to +68.3 | +47.4 | 95 |
+| cef-z15-h63 | -39.9 | -83.3 to +7.9 | +54.7 | 100 |
+| cef-rank-top10-h63 | -38.6 | -65.3 to -7.1 | -6.2 | 100 |
+
+The signal picks better funds than chance, but a random fund held for the same window loses
+its costs against the cost-free basket. The trial's advantage over random entries is of the
+same size as its costs.
+
+**2022 rate-shock year alone** (entries in 2022; the block is a third of the entry days,
+because a 63-day block does not fit one year):
+
+| Trial | Entry days | Net bp | Excess bp | 98.75% interval | Block |
+| --- | --- | --- | --- | --- | --- |
+| cef-z2-h63 | 33 | -146.8 | +194.4 | +15.4 to +309.7 | 11 |
+| cef-z2-h126 | 18 | +209.0 | +418.0 | +372.7 to +627.0 | 6 |
+| cef-z15-h63 | 35 | -79.4 | +197.0 | +50.8 to +319.1 | 11 |
+| cef-rank-top10-h63 | 9 | -557.7 | +38.9 | -15.8 to +77.8 | 3 |
+
+In 2022 the threshold rules lost less than the basket. These intervals come from 9 to 35
+clustered entry days and are information only.
+
+**Activist campaigns:** not run. No free list of activist campaigns against closed-end funds
+was found; the spec allows this to be disclosed instead.
+
+The idea ledger rows (four trials, never the controls) are recorded once by the controller with
+`summarize --expected 4 --record docs/research/idea-ledger.md`.
+
+## Limitations
+
+- Survivorship: no NAV series that ended before 2017 is in Tiingo's list, so 2011-2016 lacks
+  the funds that closed (see above).
+- Sectors come from name patterns, not a sponsor classification.
+- The NAV audit checks the two Tiingo series against each other, not against sponsor NAVs.
+- Costs are the spec's tiers. The measured SIP median is below the 15 bp tier, and the
+  small-fund tail is above the 25 bp tier. Fills at the close are assumed at the closing
+  price plus the half-spread; closing auctions of thin funds may be worse.
+- Four genuine funds with long spells beyond +-60% (PHK, ECC, DHG, VLT) are excluded whole.
+
+## Decision
+
+Fail: per the spec, the CEF discount lever is closed. No CEF sleeve, holdout step or shadow
+sleeve follows. The holdout (2023-2024) and the test years were not read.
