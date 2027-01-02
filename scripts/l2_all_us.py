@@ -512,11 +512,8 @@ def _fit_predict(model: str, x_train, y_train, x_tests: list, threads: int) -> l
     return [booster.predict(x, num_threads=threads) for x in x_tests]
 
 
-TRAIN_SETS = (
-    ("literal", "A", "causal"),
-    ("literal", "B", "causal"),
-    ("amend1", "B", "amend1-causal"),
-)
+# (trial universe, tier, look-ahead control universe): spec Amendments 1 and 2
+TRAIN_SETS = (("causal", "A", "literal"), ("amend1-causal", "B", "amend1"))
 MIN_TRAIN_ROWS = 1000  # fewer training rows than this: the year is not fitted (NaN scores)
 
 

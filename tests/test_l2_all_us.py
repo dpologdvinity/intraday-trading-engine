@@ -514,3 +514,16 @@ def test_apply_gate_forces_the_verdict_only_when_the_gate_fails():
     assert kept["passed"] is True and "verdict" not in kept
     rule = apply_gate({"passed": False}, None)
     assert rule["ic_gate"] is None and "verdict" not in rule
+
+
+def test_models_train_on_the_trial_universes():
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from scripts.l2_all_us import LOOKAHEAD_UNIVERSE, TRAIN_SETS, TRIAL_UNIVERSE
+
+    assert {(base, code) for base, code, _ in TRAIN_SETS} == {
+        (u, c) for c, u in TRIAL_UNIVERSE.items()
+    }
+    assert all(LOOKAHEAD_UNIVERSE[code] == control for _, code, control in TRAIN_SETS)
