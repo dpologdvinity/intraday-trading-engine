@@ -327,7 +327,7 @@ def _mlp_part_name(years: list[int]) -> str:
 
 
 def train_mlp(args: argparse.Namespace) -> int:
-    """The MLP walk-forward at hold 63 (CPU).
+    """The MLP walk-forward at hold 63 (CPU by default; `--device cuda` for a GPU).
 
     With `--years`, only those test years are trained and the output goes to
     `mlp-h63.part-<first>-<last>.{npy,json}`; `merge-mlp` joins the parts into the canonical
@@ -345,14 +345,14 @@ def train_mlp(args: argparse.Namespace) -> int:
         raise SystemExit(f"error: --years must be within {TEST_YEARS[0]}-{TEST_YEARS[-1]}")
     splits = walk_forward_splits(panel, firsts, hold, years=years)
     predictions, logs = mlp_walk_forward(
-        panel, splits, panel.excess[hold], firsts, hold, device="cpu", log=_log
+        panel, splits, panel.excess[hold], firsts, hold, device=args.device, log=_log
     )
     stem = "mlp-h63" if years == list(TEST_YEARS) else _mlp_part_name(years)
     np.save(args.out / f"predictions-{stem}.npy", predictions)
     report = {
         "model": "mlp-h63",
         "hold": hold,
-        "device": "cpu",
+        "device": args.device,
         "hidden": list(MLP_HIDDEN),
         "batch": MLP_BATCH,
         "seeds": list(MLP_SEEDS),
@@ -688,6 +688,9 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "train-mlp":
             cmd.add_argument(
                 "--years", type=int, nargs="+", help="train only these test years (a part)"
+            )
+            cmd.add_argument(
+                "--device", default="cpu", help="torch device for the MLP (cpu or cuda)"
             )
     summ = sub.add_parser("summarize")
     summ.set_defaults(handler=summarize)
