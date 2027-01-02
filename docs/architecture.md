@@ -102,6 +102,69 @@ requires no credentials for existing artifacts, and binds to loopback. Runtime
 broker commands are separate entry points. Real paper evidence and deliberate
 operator activation remain prerequisites for the live path.
 
+### Portfolio core and idea harness
+
+- `hft/portfolio/`: the sleeve interface and edge gate (`sleeve.py`), the momentum and
+  fallback sleeves (`sleeves/`), the evidence-based allocator with an explicit
+  forward-evidence weight override (`allocator.py`) and the nested walk-forward daily
+  backtester (`backtest.py`). Daily horizon only; no live orders.
+- `hft/ideas/`: the idea harness (`harness.py`) and registered daily-bar signals
+  (`signals.py`). Shared half-spread plus slippage costs, entry-day block bootstrap and
+  deflated Sharpe; the reserved test years are refused before any bar is read.
+- Entry points: `scripts/try_idea.py` (ledger in `docs/research/idea-ledger.md`) and
+  `scripts/portfolio_backtest.py` (results in `docs/portfolio-backtest-results.md`).
+
+The accruals sleeve reads fundamentals through a factor source (`hft/portfolio/factors.py`)
+over the point-in-time companyfacts cache: each fiscal year is dated by its filing date, so
+a newer document only adds years filed later. The runner refreshes that cache once per ISO
+week on a worker thread (`hft/portfolio/fundamentals_refresh.py`), after the bars refresh and
+under its own lock, so a slow or failing EDGAR never blocks trading decisions.
+
+### Portfolio paper runner
+
+`python -m hft trade --strategy portfolio:<config>` runs the sleeves above on one paper
+account. Paper only; the live gate is unchanged.
+
+- `hft/portfolio/live_bars.py`: the morning daily-bar refresh, the rebuild of bars from disk
+  and today's opening price appended as the last row (live-only, not split-guarded).
+- `hft/trading/portfolio_config.py`: the TOML config (budget, schedule, sleeves, per-sleeve
+  drawdown limits, optional pinned sleeve weights) and the per-book budgets.
+- `hft/trading/portfolio_runner.py`: the session schedule, weekly allocator step, sleeve
+  decisions, sizing, exits and trims, shadow tracking, `ShadowBroker` for `--shadow-only` and
+  the `paper_daily` evidence the allocator reads. Journals go to `allocator.jsonl` and
+  `<sleeve>/<SYMBOL>-<ns>.jsonl`.
+- `hft/trading/multiday_guard.py`: the rolling 60-session drawdown guard of each traded
+  multi-day sleeve, persisted in the run state.
+- `hft/trading/sleeve_return.py`: the chain-linked sleeve return shared by the guard, the
+  paper report and the dashboard Sleeves table.
+- `hft/trading/broker.py`: `PortfolioBroker` keys books by `(sleeve, symbol)`; several sleeves
+  may hold one stock, and reconciliation compares each symbol with the sum over its books.
+
+## C++ engine and the ITCH order book
+
+`hftcore` (`cpp/`) is one static library with two independent groups of units.
+
+- Trading engine: `bar_aggregator`, `features`, `market_engine`, `replay` and
+  `frame_router` reproduce the Python reference (`feed.py`, `market_engine.py`,
+  `execution.py`) bit for bit and are used automatically by backtests and the paper
+  runner when the module is installed.
+- ITCH order book: `itch` (Nasdaq ITCH 5.0 BinaryFILE parsing), `order_book`
+  (full-depth book: order pool, open-addressing order map, sorted price levels with
+  FIFO queues) and `itch_book` (feed handler: stock directory, one book per stock
+  locate, symbol filter, print and counter accounting). `hft/itch.py` is the plain
+  Python reference and `hftcore.ItchBook` the binding; tests and
+  `scripts/itch_parity.py` require identical snapshots, queues and counters.
+  Standalone tools, `hftcore_bench_itch` and `hftcore_itch_replay`, run on a
+  decompressed or piped sample day.
+
+The two groups share only the `id_set.hpp` hash mixer, the build and the Python module.
+No trading code imports `hft/itch.py` or `ItchBook`, and the engine's contracts (causal
+bars, feature schema v3) are unaffected. Data flow for ITCH is one way: sample file,
+framing, decoded messages, builder, per-stock books, aggregates. The books are rebuilt
+from messages and are not a source of quotes for the simulator or the paper bots. See
+the [design](specs/2026-11-13-itch-order-book-design.md) and [measured
+results](performance-results.md#nasdaq-itch-50-order-book-november-13-2026).
+
 ## Current measured stopping point
 
 All 52 inspected MCD development sessions failed the five-second continuity

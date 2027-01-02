@@ -46,6 +46,30 @@ class BrokerHTTPError(RuntimeError):
         self.status = status
 
 
+class BrokerUnavailableError(RuntimeError):
+    """A request that failed before a response arrived (DNS, connect, TLS, timeout, reset).
+
+    The broker may or may not have acted on it, so callers reconcile before retrying.
+    `cause` keeps the underlying exception's class and message (for a `URLError`, also
+    the wrapped reason), e.g. `URLError: gaierror: [Errno -3] Temporary failure in name
+    resolution`; without it an eight-hour outage on 2026-12-31 left no clue in the
+    journals. The message never contains the request headers (credentials).
+    """
+
+    def __init__(self, method, error):
+        self.method, self.cause = method, describe_error(error)
+        super().__init__(f"broker {method} outcome unknown; reconcile before retry ({self.cause})")
+
+
+def describe_error(error):
+    """`Class: message` of `error`, unwrapping a `URLError`'s reason one level."""
+    text = f"{type(error).__name__}: {error}"
+    reason = getattr(error, "reason", None)
+    if isinstance(error, URLError) and isinstance(reason, BaseException):
+        text = f"{type(error).__name__}: {type(reason).__name__}: {reason}"
+    return text
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         raise RuntimeError("broker redirect refused")
@@ -90,8 +114,8 @@ class AlpacaClient:
                 return json.loads(content) if content else None
         except HTTPError as error:
             raise BrokerHTTPError(error.code, method) from None
-        except (URLError, TimeoutError, ConnectionError):
-            raise RuntimeError(f"broker {method} outcome unknown; reconcile before retry") from None
+        except (URLError, TimeoutError, ConnectionError) as error:
+            raise BrokerUnavailableError(method, error) from None
 
 
 @dataclass

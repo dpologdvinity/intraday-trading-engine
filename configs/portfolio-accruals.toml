@@ -1,0 +1,48 @@
+# Accruals shadow run (docs/specs/2026-12-28-accruals-sleeve-design.md): the low-accruals
+# sleeve on the S&P 500 list beside the trend-filtered fallback basket, sized by the
+# evidence-based allocator. Shadow only until the owner promotes it under a new run name.
+#
+#   python -m hft trade --paper --strategy portfolio:configs/portfolio-accruals.toml \
+#       --name portfolio-accruals --shadow-only
+#
+# Field reference: hft/trading/portfolio_config.py. Changing this file or the symbols file
+# changes the run identity, so a changed portfolio needs a new run name.
+
+total_budget = 5000                 # dollars the portfolio sizes against
+k = 2.0                             # edge gate: claimed edge >= k x round-trip cost
+symbols_file = "configs/sp500-2026-12-26.txt"   # 493 S&P 500 names (survivorship-biased)
+data_root = "data/ml-broad"         # broad daily bars, refreshed in place
+half_spread_default_bps = 5.0       # edge-gate half-spread of names outside the ML universe
+refresh_time = "08:55"              # New York time of the daily bar refresh
+trade_window = ["09:31", "10:30"]   # rebalance orders only inside this window
+allocate_weekday = 0                # weekly allocator step on Monday (or the first
+                                    # session after it), before the open
+
+[allocator]                         # the merged allocator policy (plan 1)
+probation = 0.05
+cap = 0.40
+dsr_min = 0.9
+pbo_max = 0.5
+paper_sessions_min = 20
+defund_window = 40
+
+[multiday_drawdown]                 # rolling 60-session limits (guard pre-registration)
+accruals = 0.10
+fallback = 0.10
+
+[[sleeves]]
+name = "fallback"
+kind = "fallback"                   # trades ML-universe names only (its default)
+fraction = 1.0                      # receives the remainder of the allocation
+names = 5
+trend_window = 200
+
+[[sleeves]]
+name = "accruals"
+kind = "accruals"
+fraction = 0.40                     # never more than the allocator's cap
+top = 25
+shadow_when_unfunded = true
+# Development-split daily returns of the accruals sleeve (git-ignored artifacts); its
+# config.json carries the claimed edge_bps.
+validation_series = "artifacts/portfolio/accruals-oos"

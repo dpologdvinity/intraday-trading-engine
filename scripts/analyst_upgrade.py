@@ -2,7 +2,9 @@
 
 Implements docs/specs/2026-10-09-analyst-upgrade-preregistration.md: buy at 09:31 the
 symbols with net analyst-up events in their pre-open news, sell five minutes before
-the close, with the ML day trader's fill simulator and costs. Minute data is loaded
+the close, with the ML day trader's fill simulator and costs (the tick floor at the
+traded price, `hft.ml.prices.minute_session_factors`, taken against each symbol's
+minute series because `1Min` is not on `1Day`'s adjustment basis). Minute data is loaded
 one symbol at a time to keep memory small. The test split runs only with --final,
 once, after the validation report is committed.
 
@@ -27,6 +29,7 @@ from hft.ml.features import daily_frame, minute_store
 from hft.ml.fills import SLIPPAGE_BPS, half_spread_bps, simulate_day
 from hft.ml.news import read_news
 from hft.ml.news_features import NEWS_FEATURES, news_features
+from hft.ml.prices import minute_session_factors
 from hft.ml.train import _costs, _holding
 from hft.ml.universe import UNIVERSE
 
@@ -80,13 +83,16 @@ def evaluate(root, split):
         if not len(wanted):
             continue
         data = minute_store(root, [symbol], calendar)[symbol]
+        factors = minute_session_factors(root, symbol, data)  # minute row -> traded price
         rows = {d: r for r, d in enumerate(data.dates)}
         for d in wanted:
             row = rows.get(frame.dates[d])
             if row is None:
                 continue
             prices = data.open[row][data.valid[row]]
-            spread = half_spread_bps(costs[s], float(prices[0])) if len(prices) else costs[s]
+            # The tick floor at the day's first traded (unadjusted) price.
+            first = float(prices[0]) * factors[row] if len(prices) else None
+            spread = half_spread_bps(costs[s], first) if first is not None else costs[s]
             hold = np.full(390, np.inf)
             last = int(data.last_minute[row])
             if up[d, s]:

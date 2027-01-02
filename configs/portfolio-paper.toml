@@ -1,0 +1,47 @@
+# Portfolio paper run (plan 5): the trend-filtered fallback basket plus the momentum
+# sleeve on one Alpaca paper account, sized by the evidence-based allocator.
+#
+#   python -m hft trade --paper --strategy portfolio:configs/portfolio-paper.toml \
+#       --name portfolio                         # real paper orders
+#   python -m hft trade --paper --strategy portfolio:configs/portfolio-paper.toml \
+#       --name portfolio-shadow --shadow-only    # shadow only; never reuse a real run name
+#
+# Field reference: hft/trading/portfolio_config.py. Changing this file changes the run
+# identity, so a changed portfolio needs a new run name.
+
+total_budget = 5000                 # dollars the portfolio sizes against
+k = 2.0                             # edge gate: claimed edge >= k x round-trip cost
+universe = "ml"                     # 68 symbols (the 69-symbol universe minus trade-only SPCX)
+refresh_time = "08:55"              # New York time of the daily bar refresh
+trade_window = ["09:31", "10:30"]   # rebalance orders only inside this window
+allocate_weekday = 0                # weekly allocator step on Monday (or the first
+                                    # session after it), before the open
+
+[allocator]                         # the merged allocator policy (plan 1)
+probation = 0.05
+cap = 0.40
+dsr_min = 0.9
+pbo_max = 0.5
+paper_sessions_min = 20
+defund_window = 40
+
+[multiday_drawdown]                 # rolling 60-session limits (recovery study);
+momentum = 0.08
+fallback = 0.10
+
+[[sleeves]]
+name = "fallback"
+kind = "fallback"
+fraction = 1.0                      # receives the remainder of the allocation
+names = 5
+trend_window = 200
+
+[[sleeves]]
+name = "momentum"
+kind = "momentum"
+fraction = 0.40                     # never more than the allocator's cap
+top = 10
+# Development-split daily returns of the momentum sleeve from the plan-1 backtester,
+# written by scripts/momentum_validation_series.py (git-ignored artifacts). No PBO
+# estimate exists, so the deflated Sharpe cannot fund it: probation or paper route only.
+validation_series = "artifacts/portfolio/momentum-oos"

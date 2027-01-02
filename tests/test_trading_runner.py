@@ -45,6 +45,8 @@ class Exchange:
             return {"id": "paper-1", "status": "ACTIVE", "cash": str(self.cash)}
         if path == "/v2/clock":
             return {"is_open": True}
+        if path.startswith("/v2/assets?"):
+            return []  # empty bulk list: every symbol is looked up by itself
         if path.startswith("/v2/assets/"):
             return {"tradable": True, "fractionable": True, "class": "us_equity"}
         if path == "/v2/positions":

@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import numpy as np
@@ -63,7 +64,9 @@ class Exchange:
         self.positions[order["symbol"]] = self.positions.get(order["symbol"], 0) + sign * qty
         self.cash -= sign * qty * price
         order.update(status="filled", filled_qty=order["qty"], filled_avg_price=str(price))
-        order["filled_at"] = "2025-01-06T21:00:00Z"
+        order["filled_at"] = (
+            datetime.fromtimestamp(due / NS, UTC).isoformat().replace("+00:00", "Z")
+        )
 
     def _due(self, body):
         now = self.clock()
@@ -86,6 +89,8 @@ class Exchange:
         if path == "/v2/clock":
             now = self.clock()
             return {"is_open": any(w.open_ns <= now < w.close_ns for w in (DAY1, DAY2))}
+        if path.startswith("/v2/assets?"):
+            return []  # empty bulk list: every symbol is looked up by itself
         if path.startswith("/v2/assets/"):
             return {"tradable": True, "fractionable": True, "class": "us_equity"}
         if path == "/v2/positions":
@@ -567,3 +572,313 @@ def test_momentum_buys_this_months_choice_after_the_open(tmp_path):
     assert Decimal(summary["SMALL"]["position"]) > 0  # held into the next session
     assert broker.extra["momentum"] == {"month": "2025-01", "symbols": ["SMALL"]}
     assert any(r["event"] == "picks" and r["picked"] for r in _rows(tmp_path, "SMALL"))
+
+
+def _news_picks(tmp_path, clock, exchange, quotes=prices):
+    from hft.trading.news_picks import NewsPicksRunner
+
+    budgets = {"BIG": 1000, "SMALL": 100}
+    broker = PortfolioBroker(
+        exchange,
+        budgets,
+        Costs(0, 0),
+        lambda s: budget_gateway(budgets[s]),
+        run_dir=tmp_path / "state",
+        identity="run",
+        clock=clock,
+        book_class=OvernightBook,
+    )
+    config = OvernightConfig(
+        "test",
+        tuple(budgets),
+        budgets,
+        parse_strategy("news-picks:/frozen"),
+        log_dir=tmp_path / "logs",
+        run_dir=tmp_path / "state",
+    )
+    runner = NewsPicksRunner(
+        config,
+        broker,
+        [DAY1, DAY2],
+        picker=FakePicker(),
+        clock=clock,
+        sleep=clock.sleep,
+        prices=lambda symbols: {s: (quotes(s, clock()), clock()) for s in symbols},
+    )
+    return broker, runner
+
+
+def test_news_picks_cancel_an_entry_the_market_ran_away_from(tmp_path):
+    """2026-11-09: STX and WDC day limits 1% above the last trade never filled after a
+    gap up; the 3-hour stuck-order rule then stopped the whole run at 12:31."""
+    clock = Clock(START)
+
+    def gapped(symbol, at):
+        return prices(symbol, at) * (Decimal("1.05") if at >= DAY2.open_ns else 1)
+
+    exchange = Exchange(clock, gapped)
+    broker, runner = _news_picks(tmp_path, clock, exchange)
+    try:
+        summary = asyncio.run(runner.run(until_ns=DAY2.close_ns + 600 * NS))
+    finally:
+        broker.close()
+    assert [(s, side) for s, side, _, _ in exchange.posts] == [("SMALL", "buy")]
+    order = next(iter(exchange.orders.values()))
+    assert order["status"] == "canceled"
+    assert Decimal(summary["SMALL"]["position"]) == 0
+
+
+def test_news_picks_keep_todays_pick_after_a_restart(tmp_path):
+    """2026-11-09: a restart at 12:40 sold SNDK, bought at the open, as if it were left
+    over from an earlier day."""
+    clock = Clock(START)
+    exchange = Exchange(clock, prices)
+    broker, runner = _news_picks(tmp_path, clock, exchange)
+    try:
+        asyncio.run(runner.run(until_ns=DAY2.open_ns + 1800 * NS))
+    finally:
+        broker.close()
+    broker, runner = _news_picks(tmp_path, clock, exchange)
+    try:
+        asyncio.run(runner.run(until_ns=DAY2.close_ns + 600 * NS))
+    finally:
+        broker.close()
+    sides = [(s, side, at) for s, side, _, at in exchange.posts]
+    assert [(s, side) for s, side, _ in sides] == [("SMALL", "buy"), ("SMALL", "sell")]
+    assert sides[1][2] >= DAY2.close_ns - 300 * NS
+
+
+def test_momentum_cancels_a_buy_the_price_ran_away_from(tmp_path):
+    from hft.trading.momentum import MomentumRunner
+
+    clock = Clock(START)
+
+    def gapped(symbol, at):
+        return prices(symbol, at) * (Decimal("1.05") if at >= DAY2.open_ns else 1)
+
+    exchange = Exchange(clock, gapped)
+    budgets = {"BIG": 1000, "SMALL": 100}
+    broker = PortfolioBroker(
+        exchange,
+        budgets,
+        Costs(0, 0),
+        lambda s: budget_gateway(budgets[s]),
+        run_dir=tmp_path / "state",
+        identity="run",
+        clock=clock,
+        book_class=OvernightBook,
+    )
+    config = OvernightConfig(
+        "test",
+        tuple(budgets),
+        budgets,
+        parse_strategy("momentum"),
+        log_dir=tmp_path / "logs",
+        run_dir=tmp_path / "state",
+    )
+    runner = MomentumRunner(
+        config,
+        broker,
+        [DAY1, DAY2],
+        data_root=tmp_path,
+        closes=lambda root, symbols: _momentum_history([(100, 101), (100, 140)]),
+        top=1,
+        clock=clock,
+        sleep=clock.sleep,
+        prices=lambda symbols: {s: (prices(s, clock()), clock()) for s in symbols},
+    )
+    try:
+        asyncio.run(runner.run(until_ns=DAY2.close_ns + 600 * NS))
+    finally:
+        broker.close()
+    assert [o["status"] for o in exchange.orders.values()] == ["canceled"]
+
+
+# Broker outages (2026-12-31 incident) ----------------------------------------------
+# A host DNS outage made every broker GET fail from 07:01 to 14:52 ET: the run wrote a
+# quality row on every one of its 550 books every 50 s (312,400 rows in a day), never
+# halted, hid the exception, and a SIGTERM sent during synchronous work went unhandled.
+
+
+class OutageExchange(Exchange):
+    """`Exchange` whose GETs fail like a DNS outage while `failing` is > 0 (-1: forever)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.failing, self.on_get = 0, None
+
+    def request(self, method, path, body=None):
+        if method == "GET" and self.failing:
+            from urllib.error import URLError
+
+            from hft.broker import BrokerUnavailableError
+
+            if self.on_get:
+                self.on_get()
+            self.failing -= 1 if self.failing > 0 else 0
+            cause = URLError(OSError(-3, "Temporary failure in name resolution"))
+            raise BrokerUnavailableError("GET", cause)
+        return super().request(method, path, body)
+
+
+def _outage_run(tmp_path, clock, exchange, until, *, start=None, **runner_kwargs):
+    """A one-stock overnight runner on `exchange`; returns (runner, broker, sleeps)."""
+    budgets = {"BIG": 1000}
+    broker = PortfolioBroker(
+        exchange,
+        budgets,
+        Costs(0, 0),
+        lambda s: budget_gateway(budgets[s]),
+        run_dir=tmp_path / "state",
+        identity="run",
+        clock=clock,
+        book_class=OvernightBook,
+    )
+    config = OvernightConfig(
+        "test",
+        tuple(budgets),
+        budgets,
+        parse_strategy("overnight-drift"),
+        log_dir=tmp_path / "logs",
+        run_dir=tmp_path / "state",
+    )
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        await clock.sleep(seconds)
+
+    runner = OvernightRunner(
+        config,
+        broker,
+        [DAY1, DAY2],
+        prices=lambda symbols: {s: (prices(s, clock()), clock()) for s in symbols},
+        clock=clock,
+        sleep=sleep,
+        **runner_kwargs,
+    )
+    return runner, broker, sleeps
+
+
+def _run_level(tmp_path):
+    path = tmp_path / "logs" / "errors.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def _outage_rows(tmp_path):
+    return [r for r in _rows(tmp_path, "BIG") if r["event"] == "quality"]
+
+
+def test_a_short_outage_backs_off_and_recovers_with_one_run_level_row_per_step(tmp_path):
+    clock = Clock(START)
+    exchange = OutageExchange(clock, prices)
+    runner, broker, _sleeps = _outage_run(tmp_path, clock, exchange, None)
+    exchange.failing = 3
+    try:
+        asyncio.run(runner.run(until_ns=DAY1.close_ns + 600 * NS))
+    finally:
+        broker.close()
+    rows = _run_level(tmp_path)
+    assert [r["event"] for r in rows] == ["retry", "retry", "retry", "recovered"]
+    assert [r["delay_seconds"] for r in rows[:3]] == [5.0, 10.0, 20.0]  # doubling backoff
+    assert all("URLError: OSError: [Errno -3] Temporary failure" in r["reason"] for r in rows[:3])
+    assert rows[3]["failures"] == 3
+    assert _outage_rows(tmp_path) == []  # a 35 s blip stays out of the per-stock journals
+    assert rows[3]["event_ns"] - START == 35 * NS  # waited 5 + 10 + 20 s
+    sides = [(s, side, tif) for s, side, tif, _ in exchange.posts]
+    assert sides == [("BIG", "buy", "cls")]  # trading resumed: the closing-auction entry
+
+
+def test_an_outage_past_the_budget_halts_the_run_with_bounded_rows(tmp_path):
+    from hft.trading.overnight import RunHaltedError
+
+    clock = Clock(START)
+    exchange = OutageExchange(clock, prices)
+    runner, broker, _sleeps = _outage_run(tmp_path, clock, exchange, None)
+    exchange.failing = -1  # never comes back
+    try:
+        with pytest.raises(RunHaltedError, match="halted after 30 min of errors"):
+            asyncio.run(runner.run(until_ns=DAY2.close_ns))
+    finally:
+        broker.close()
+    rows = _run_level(tmp_path)
+    assert rows[-1]["event"] == "halted"
+    assert len(rows) <= 14  # one row per backoff step, never one per book per cycle
+    delays = [r["delay_seconds"] for r in rows if r["event"] == "retry"]
+    assert delays[:7] == [5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0]
+    assert max(delays) == 300.0
+    assert 1800 * NS <= clock() - START < 2200 * NS
+    quality = [r["reason"] for r in _outage_rows(tmp_path)]
+    assert len(quality) == 2  # once when the outage passes 5 minutes, once at the halt
+    assert "retrying with backoff" in quality[0] and "Temporary failure" in quality[0]
+    assert quality[1].startswith("halted:")
+    assert _rows(tmp_path, "BIG")[-1]["event"] == "finish"
+    assert exchange.posts == []  # no orders after the outage began
+
+
+def test_the_error_budget_is_configurable(tmp_path):
+    from hft.trading.overnight import RunHaltedError
+
+    clock = Clock(START)
+    exchange = OutageExchange(clock, prices)
+    runner, broker, _sleeps = _outage_run(tmp_path, clock, exchange, None, error_budget=60.0)
+    exchange.failing = -1
+    try:
+        with pytest.raises(RunHaltedError, match="after 1 min"):
+            asyncio.run(runner.run(until_ns=DAY2.close_ns))
+    finally:
+        broker.close()
+    assert clock() - START < 200 * NS
+
+
+def test_a_stop_request_ends_the_backoff_wait_within_a_second(tmp_path):
+    clock = Clock(START)
+    exchange = OutageExchange(clock, prices)
+    runner, broker, sleeps = _outage_run(tmp_path, clock, exchange, None)
+    exchange.failing = -1
+    stop_at = START + 17 * NS  # inside the third (20 s) backoff wait
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        await clock.sleep(seconds)
+        if clock() >= stop_at:
+            runner.request_stop()
+
+    runner.sleep = sleep
+    try:
+        summary = asyncio.run(runner.run(until_ns=DAY2.close_ns))
+    finally:
+        broker.close()
+    assert "BIG" in summary
+    assert clock() - stop_at <= 1 * NS  # not the rest of the 20 s step
+    assert _rows(tmp_path, "BIG")[-1]["event"] == "finish"
+
+
+def test_sigterm_during_synchronous_broker_work_stops_the_run(tmp_path):
+    """A SIGTERM must register while a tick blocks (refresh, DNS), not only at an await."""
+    import os
+    import signal
+
+    from hft.trading import command
+
+    clock = Clock(START)
+    exchange = OutageExchange(clock, prices)
+    runner, broker, _sleeps = _outage_run(tmp_path, clock, exchange, None)
+    seen = []
+
+    def kill():
+        if not seen:
+            os.kill(os.getpid(), signal.SIGTERM)
+            seen.append(runner.stop_requested.is_set())  # set before the tick returns
+
+    exchange.on_get, exchange.failing = kill, -1
+    before = signal.getsignal(signal.SIGTERM)
+    try:
+        result = asyncio.run(command._run_until_signal(runner))
+    finally:
+        broker.close()
+    assert seen == [True]
+    assert result["stopped"] is True
+    assert clock() - START < 10 * NS  # stopped at the first wait, no backoff cycles
+    assert _rows(tmp_path, "BIG")[-1]["event"] == "finish"
+    assert signal.getsignal(signal.SIGTERM) == before  # handlers restored

@@ -105,7 +105,7 @@ class TradeRunner:
 
         engine = PaperEngine(
             None,
-            log_path=self.config.log_dir / f"{symbol}-{self.started_ns}.jsonl",
+            log_path=self.broker.journal_path(self.config.log_dir, book, self.started_ns),
             initial_cash=book.account.initial_cash,
             costs=book.account.costs,
             risk=book.risk,
@@ -124,6 +124,7 @@ class TradeRunner:
                 "engine": market.implementation,
                 "frames": self.config.frames,
                 "account_id": self.broker.account_id,
+                **self.broker.journal_metadata(book),
             },
             submit_callback=submit,
             outstanding=lambda: bool(queued) or book.pending is not None,
