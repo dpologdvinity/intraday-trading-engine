@@ -171,3 +171,287 @@ def test_the_live_calendar_refresh_keeps_earlier_sessions(tmp_path):
         ("2016-01-05", 50),
         ("2026-10-19", 7),
     ]
+
+
+# --- unadjusted (raw) daily bars for the cost floor -------------------------------------
+
+
+class RecordingClient(FakeClient):
+    """FakeClient that also keeps every query's parameters."""
+
+    def __init__(self, pages, fail_years=()):
+        super().__init__(pages, fail_years)
+        self.params = []
+
+    def get(self, url, params):
+        self.params.append(dict(params))
+        return super().get(url, params)
+
+
+RAW_PAGES = {
+    2016: [[_bar("2016-11-25T00:00:00-05:00", 400.0), _bar("2016-11-28T00:00:00-05:00", 404.0)]],
+    2017: [[_bar("2017-01-03T00:00:00-05:00", 410.0)]],
+}
+
+
+def _raw(root, client, symbols=("ZZZZ",), **kwargs):
+    from hft.ml.download import download_raw_daily
+
+    return download_raw_daily(
+        root, symbols, client=client, log=lambda *_: None, end=date(2017, 1, 3), **kwargs
+    )
+
+
+def test_raw_daily_writes_same_schema_under_1DayRaw(tmp_path):
+    from hft.ml.download import RAW_TIMEFRAME_DIR, SCHEMA
+
+    assert RAW_TIMEFRAME_DIR == "1DayRaw"
+    rows = _raw(tmp_path, RecordingClient(RAW_PAGES))
+    assert rows == {"ZZZZ": 3}
+    folder = tmp_path / "1DayRaw" / "ZZZZ"
+    assert sorted(p.name for p in folder.iterdir()) == [
+        "2016.json",
+        "2016.parquet",
+        "2017.json",
+        "2017.parquet",
+    ]
+    table = read_bars(tmp_path, "1DayRaw", "ZZZZ")
+    assert table.schema == SCHEMA
+    assert table.column("c").to_pylist() == [400.0, 404.0, 410.0]
+    assert not (tmp_path / "1Day").exists()
+
+
+def test_raw_daily_requests_adjustment_raw(tmp_path):
+    client = RecordingClient(RAW_PAGES)
+    _raw(tmp_path, client)
+    assert client.params and {p["adjustment"] for p in client.params} == {"raw"}
+    assert {p["timeframe"] for p in client.params} == {"1Day"}
+
+
+def test_adjusted_downloads_still_request_adjustment_all(tmp_path):
+    client = RecordingClient(RAW_PAGES)
+    download_bars(
+        "SPY", "1Day", date(2016, 1, 4), date(2017, 1, 3), tmp_path, client=client, windows=WINDOWS
+    )
+    assert {p["adjustment"] for p in client.params} == {"all"}
+
+
+def test_raw_daily_refreshes_only_last_year(tmp_path):
+    _raw(tmp_path, RecordingClient(RAW_PAGES))
+    second = RecordingClient(RAW_PAGES)
+    assert _raw(tmp_path, second) == {"ZZZZ": 3}
+    assert {int(p["start"][:4]) for p in second.params} == {2017}  # 2016 was complete
+    assert len(read_bars(tmp_path, "1DayRaw", "ZZZZ")) == 3
+
+
+def test_raw_daily_regenerates_manifest_when_present(tmp_path, monkeypatch):
+    from hft.ml import download as module
+    from hft.ml.datasets import data_fingerprint, write_data_manifest
+
+    module.save_calendar(tmp_path, WINDOWS)
+    write_data_manifest(tmp_path)
+    client = RecordingClient(RAW_PAGES)
+    monkeypatch.setattr(module, "ReadOnlyClient", lambda: client)
+    monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
+    argv = ["--raw-daily", "--root", str(tmp_path), "--symbols", "AAPL", "--end", "2017-01-03"]
+    assert module.main(argv) == 0
+    assert (tmp_path / "1DayRaw" / "AAPL" / "2017.parquet").exists()
+    assert len(data_fingerprint(tmp_path)) == 64  # raises if the manifest were stale
+
+
+def test_raw_daily_reports_symbols_outside_the_universe(tmp_path, monkeypatch, capsys):
+    from hft.ml import download as module
+
+    client = RecordingClient(RAW_PAGES)
+    monkeypatch.setattr(module, "ReadOnlyClient", lambda: client)
+    monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
+    argv = ["--raw-daily", "--root", str(tmp_path), "--symbols", "AAPL", "NOPE", "ZZ"]
+    assert module.main([*argv, "--end", "2017-01-03"]) == 0
+    out = capsys.readouterr().out
+    assert "skipped 2 tickers outside the universe: NOPE, ZZ" in out
+    assert (tmp_path / "1DayRaw" / "AAPL" / "2017.parquet").exists()  # the rest still runs
+    assert not (tmp_path / "1DayRaw" / "NOPE").exists()
+
+
+def test_temporary_files_are_unique_to_the_process(tmp_path):
+    import os
+
+    from hft.ml.download import temporary_path
+
+    path = tmp_path / "1Day" / "AAPL" / "2024.parquet"
+    assert temporary_path(path) == path.with_name(f"2024.parquet.{os.getpid()}.tmp")
+    assert temporary_path(path).parent == path.parent  # same filesystem: os.replace is atomic
+
+
+def test_a_second_refresher_waits_for_the_refresh_lock(tmp_path):
+    import threading
+    import time
+
+    from hft.ml.download import refresh_lock
+
+    order, first_in = [], threading.Event()
+
+    def first():
+        with refresh_lock(tmp_path):
+            first_in.set()
+            time.sleep(0.3)
+            order.append("first done")
+
+    def second():
+        first_in.wait()
+        with refresh_lock(tmp_path):
+            order.append("second in")
+
+    threads = [threading.Thread(target=first), threading.Thread(target=second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert order == ["first done", "second in"]
+
+
+def test_a_refresher_gives_up_on_a_busy_lock_after_its_bound(tmp_path):
+    from hft.ml.download import refresh_lock
+
+    now = [0.0]
+    with refresh_lock(tmp_path) as first:
+        assert first
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            now[0] += seconds
+
+        with refresh_lock(tmp_path, 5.0, clock=lambda: now[0], sleep=sleep) as second:
+            assert second is False
+        assert sum(waits) == 5.0  # waited the whole bound, then gave up
+    with refresh_lock(tmp_path, 0.0) as again:
+        assert again  # released: the next refresher gets it at once
+
+
+class BroadClient(RecordingClient):
+    """Serves daily bars for some tickers, 404 for GONE and an empty answer for EMPTY."""
+
+    def get(self, url, params):
+        from hft.history import HistoryError
+
+        if "/stocks/GONE/" in url:
+            raise HistoryError("history HTTP 404; access unavailable")
+        if "/stocks/DENIED/" in url:
+            raise HistoryError("history HTTP 403; access unavailable")
+        if "/stocks/EMPTY/" in url:
+            return {"bars": [], "next_page_token": None}
+        return super().get(url, params)
+
+
+def _broad_argv(tmp_path, *extra, raw=False):
+    names = tmp_path / "names.txt"
+    names.write_text("# broad\nNEWCO\nGONE\nEMPTY\nAAPL\n" + "".join(f"NEW{c}\n" for c in "ABCDEF"))
+    head = ["--raw-daily"] if raw else ["--timeframe", "1Day"]
+    return [
+        *head,
+        "--root",
+        str(tmp_path / "root"),
+        "--symbols-file",
+        str(names),
+        "--end",
+        "2017-01-03",
+        *extra,
+    ]
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_outside_universe_tickers_download_and_dead_ones_are_skipped(
+    tmp_path, monkeypatch, capsys, raw
+):
+    from hft.ml import download as module
+
+    client = BroadClient(RAW_PAGES)
+    monkeypatch.setattr(module, "ReadOnlyClient", lambda: client)
+    monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
+    monkeypatch.setattr(module, "_calendar", lambda *_: (WINDOWS, None))
+    calls = []
+    monkeypatch.setattr(module, "_refresh_manifest", lambda root: calls.append(root))
+    folder = "1DayRaw" if raw else "1Day"
+    argv = _broad_argv(tmp_path, "--allow-outside-universe", raw=raw)
+    assert module.main(argv) == 0  # 2 of 8 outside tickers skipped is tolerated
+    out = capsys.readouterr().out
+    root = tmp_path / "root" / folder
+    assert (root / "NEWCO" / "2017.parquet").exists()
+    assert (root / "AAPL" / "2017.parquet").exists()
+    assert out.count("GONE   skipped") == 1 and out.count("EMPTY  skipped: no data") == 1
+    assert len(calls) == 1  # manifest refreshed once, at the end
+    assert not (root / "GONE").exists() and not (root / "EMPTY").exists()  # no trace
+
+
+def test_without_the_flag_outside_tickers_are_still_skipped(tmp_path, monkeypatch, capsys):
+    from hft.ml import download as module
+
+    monkeypatch.setattr(module, "ReadOnlyClient", lambda: BroadClient(RAW_PAGES))
+    monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
+    monkeypatch.setattr(module, "_calendar", lambda *_: (WINDOWS, None))
+    assert module.main(_broad_argv(tmp_path)) == 0
+    assert "skipped 9 tickers outside the universe" in capsys.readouterr().out
+    assert not (tmp_path / "root" / "1Day" / "NEWCO").exists()
+
+
+def test_symbol_options_are_exclusive_and_the_flag_needs_a_list(tmp_path, monkeypatch):
+    from hft.ml import download as module
+
+    monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
+    with pytest.raises(SystemExit):
+        module.main(["--timeframe", "1Day", "--symbols", "AAPL", "--symbols-file", "x.txt"])
+    with pytest.raises(SystemExit):
+        module.main(["--timeframe", "1Day", "--allow-outside-universe"])
+
+
+def _setup(module, monkeypatch, client):
+    monkeypatch.setattr(module, "ReadOnlyClient", lambda: client)
+    monkeypatch.setattr("hft.cli._read_credentials", lambda: None)
+    monkeypatch.setattr(module, "_calendar", lambda *_: (WINDOWS, None))
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_an_auth_error_aborts_instead_of_skipping(tmp_path, monkeypatch, raw):
+    from hft.history import HistoryError
+    from hft.ml import download as module
+
+    _setup(module, monkeypatch, BroadClient(RAW_PAGES))
+    names = tmp_path / "n.txt"
+    names.write_text("DENIED\n")
+    head = ["--raw-daily"] if raw else ["--timeframe", "1Day"]
+    argv = [
+        *head,
+        "--root",
+        str(tmp_path / "r"),
+        "--symbols-file",
+        str(names),
+        "--end",
+        "2017-01-03",
+    ]
+    with pytest.raises(HistoryError, match="403"):
+        module.main([*argv, "--allow-outside-universe"])
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_a_run_that_skips_most_outside_tickers_exits_nonzero(tmp_path, monkeypatch, capsys, raw):
+    from hft.ml import download as module
+
+    _setup(module, monkeypatch, BroadClient(RAW_PAGES))
+    refreshed = []
+    monkeypatch.setattr(module, "_refresh_manifest", lambda root: refreshed.append(root))
+    names = tmp_path / "n.txt"
+    names.write_text("GONE\nEMPTY\n")
+    head = ["--raw-daily"] if raw else ["--timeframe", "1Day"]
+    argv = [
+        *head,
+        "--root",
+        str(tmp_path / "r"),
+        "--symbols-file",
+        str(names),
+        "--end",
+        "2017-01-03",
+    ]
+    assert module.main([*argv, "--allow-outside-universe"]) == 1
+    assert "2 of 2 tickers outside the universe had no data" in capsys.readouterr().out
+    assert len(refreshed) == 1

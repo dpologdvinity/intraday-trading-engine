@@ -1,0 +1,65 @@
+# Real paper run from 2027-01-05 (docs/operations.md, "Restructure to portfolio-v2"): the
+# low-accruals sleeve beside the trend-filtered fallback basket on paper account 1. Momentum
+# is retired from the live run: it fails under point-in-time index membership and on 22 years
+# of history (docs/idea-sprint-2-results.md).
+#
+# The accruals sleeve sits at the allocator cap as an explicit FORWARD-EVIDENCE tier
+# (weight_override below). Its research evidence passes the ledger rule but stays below the
+# 0.9 gate (+293 bp per trade, Sharpe 1.25, DSR 0.60 on point-in-time membership, 2016-2022),
+# and it has no PBO estimate, so the allocator's own tiers would leave it at the probation
+# weight or below. The pinned weight buys a forward paper record at a size that can be
+# measured. It is not research funding and not graduation evidence.
+#
+#   SHADOW=0 PORTFOLIO_ACCOUNT=1 CONFIG=configs/portfolio-v2.toml RUN=portfolio-v2 \
+#       tmp/start-portfolio.sh
+#   python -m hft trade --paper --strategy portfolio:configs/portfolio-v2.toml \
+#       --name portfolio-v2                      # real paper orders
+#
+# Field reference: hft/trading/portfolio_config.py. Changing this file or the symbols file
+# changes the run identity, so a changed portfolio needs a new run name. A real run starts
+# only on a flat account with no open orders.
+
+total_budget = 5000                 # dollars the portfolio sizes against
+k = 2.0                             # edge gate: claimed edge >= k x round-trip cost
+symbols_file = "configs/sp500-2026-12-26.txt"   # 493 S&P 500 names (survivorship-biased)
+data_root = "data/ml-broad"         # broad daily bars, refreshed in place
+half_spread_default_bps = 5.0       # edge-gate half-spread of names outside the ML universe
+refresh_time = "08:55"              # New York time of the daily bar refresh
+trade_window = ["09:31", "10:30"]   # rebalance orders only inside this window
+allocate_weekday = 0                # weekly allocator step on Monday (or the first
+                                    # session after it), before the open
+
+[allocator]                         # the merged allocator policy (plan 1)
+probation = 0.05
+cap = 0.40
+dsr_min = 0.9
+pbo_max = 0.5
+paper_sessions_min = 20
+defund_window = 40
+
+[multiday_drawdown]                 # rolling 60-session limits (guard pre-registration)
+accruals = 0.10
+fallback = 0.10
+
+[[sleeves]]
+name = "fallback"
+kind = "fallback"                   # trades ML-universe names only (its default)
+fraction = 1.0                      # receives the remainder of the allocation
+names = 5
+trend_window = 200
+
+[[sleeves]]
+name = "accruals"
+kind = "accruals"
+fraction = 0.40                     # never more than the allocator's cap
+top = 25
+shadow_when_unfunded = true
+# Development-split daily returns of the accruals sleeve (git-ignored artifacts); its
+# config.json carries the claimed edge_bps.
+validation_series = "artifacts/portfolio/accruals-oos"
+# Forward-evidence tier: the allocator gives the sleeve exactly this weight instead of the
+# weight its evidence tier would give, and writes both lines below into every allocator.jsonl
+# row. A defunded sleeve (negative 40-session record) still gets 0. Removing them returns the
+# sleeve to evidence-only sizing, which needs a new run name.
+weight_override = 0.40
+override_reason = "forward paper evidence for the ledger-passing low-accruals rule (2026-12-31 decision); not research-funded"

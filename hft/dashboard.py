@@ -46,14 +46,14 @@ class Dashboard:
         self._paper_cache = {}
 
     def trading(self):
-        """Paper trading runs per stock, from saved state and journal tails only."""
-        from .trading.status import stock_rows
+        """Paper trading runs per stock and sleeve, from saved state and journal tails only."""
+        from .trading.status import run_summary
 
         base = self.root / ".state" / "trade"
         runs = sorted(p.name for p in base.glob("*") if p.is_dir()) if base.is_dir() else []
         return {
             "read_only": True,
-            "runs": [{"name": name, "stocks": stock_rows(self.root, name)} for name in runs],
+            "runs": [run_summary(self.root, name) for name in runs],
         }
 
     def _read(self, path):

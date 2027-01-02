@@ -50,6 +50,15 @@ not strategy returns; the $500 allocation is simulated.
   backtests use the C++ engine automatically; CI runs every test on it and the C++
   unit tests under AddressSanitizer/UBSan
   ([design](docs/specs/2026-10-07-paper-trading-runner-design.md), [engine](cpp/README.md)).
+- **Nasdaq ITCH 5.0 order book.** A C++20 parser and full-depth limit order book
+  rebuild a real trading day (2019-01-30, 368,366,634 messages) with zero unknown
+  references, overfills or malformed messages, 37 full-book validations and a Python
+  reference that matches the C++ book exactly on the first 50M messages. Measured on
+  one pinned core of a shared WSL2 laptop: parsing alone takes **18.0-21.5 ns per
+  message** (goal met), parse plus book **320.7-444.4 ns** (medians of three runs in
+  each of two bench runs; goal of 120 ns **not met**;
+  not yet profiled), peak RSS 0.17 GiB. The numbers vary a lot between runs.
+  [Method, goals and caveats](docs/performance-results.md#nasdaq-itch-50-order-book-november-13-2026).
 - **Measured performance work.** Profiling showed a memory-budget scan dominated
   session loading. Fixing it and loading an execution-only metadata view made a
   5.1M-quote session load **10× faster** with **63% less retained memory** and a
@@ -140,6 +149,14 @@ python -m hft trade --replay 2026-10-07 --symbols NVDA=100 AAPL=100   # rerun a 
 the same engine, strategy, sizing and risk limits with simulated quote-level fills; it
 shows what the bot would have done, not broker results.
 
+`--strategy portfolio:<config>` (for example `configs/portfolio-paper.toml`) runs the
+momentum, fallback and (shadow pre-check) accruals sleeves of the portfolio core on one paper account, each sleeve with
+its own books and its own drawdown guard, sized every Monday by the evidence-based
+allocator. `--shadow-only` runs everything except orders. Honest state: no sleeve has
+passed the funding evidence, so the allocation starts fallback-heavy (95% fallback basket,
+5% momentum probation) and the first weeks are a forward record, not a profit claim; only
+a shadow dry start has been run so far ([operations](docs/operations.md#portfolio-paper-run)).
+
 Bar strategies, `ema-crossover`, `hold-day` or `model:<bundle>` (a trained model,
 for the stock it was trained on), decide on 5-second bars. The run waits for the
 open, trades, goes flat before the close and repeats daily; Ctrl-C cancels orders,
@@ -210,21 +227,94 @@ Downloading uses free IEX data through your own Alpaca market-data credentials
 acquisition and recording, experiment freezing, training budgets, diagnostics,
 replay, dry runs, broker paper trading, graduation and live activation.
 
+**Idea harness.** Daily-bar long-only ideas are tried on development years with the
+shared cost model (each name's estimated half-spread, a half-cent floor and 1 bp
+slippage per side, with every per-share cost measured on the traded, unadjusted price
+rather than the split-adjusted one) and logged in [docs/research/idea-ledger.md](docs/research/idea-ledger.md),
+so the deflated Sharpe ratio counts every attempt. The test years are refused.
+
+```bash
+.venv/bin/python scripts/try_idea.py --signal momentum --param lookback=252 --param skip=21 --param top=10 --hold 21 --record
+```
+
+**Idea loop.** `scripts/idea_loop.py` proposes untried daily-bar specs from
+pre-registered parameter spaces (momentum, reversal, dual momentum, breakout, low
+volatility, turn of month and a trend-filter wrapper), runs them on the development years
+under the idea harness's costs, appends every result to the ledger and writes a report. The
+first run tried 36 ideas and 19 passed the absolute rule, 2 only as market beta; the best
+earned +326.6 bp per trade with a deflated Sharpe of 0.67 at about 214 trials, below the
+0.9 funding bar, and the top rows are near-duplicates ([results](docs/idea-loop-results.md)).
+Plain holding with a 21-session hold also passes the absolute rule, so reports carry a
+holding reference. The universe is today's 68 names, so results on it are likely inflated
+by survivorship. A pass is a research result, not funding. See the [playbook](docs/research/loop-playbook.md),
+which also covers the GPU hand-off: `scripts/collect_kaggle.sh` collects the output of the
+bounded Kaggle reinforcement-learning re-run under traded-price costs.
+
+```bash
+taskset -c 0-3,6-9 .venv/bin/python scripts/idea_loop.py --root data/ml --cycles 3 --proposals-per-cycle 12 --budget-seconds 1200 --seed 1
+```
+
+**Portfolio core.** `hft/portfolio/` blends scheduled daily-horizon sleeves (a momentum
+sleeve and a trend-filtered, lowest-spread fallback basket) with an evidence-based
+allocator: a sleeve with a positive validation mean but weak evidence gets a 5% probation
+weight, funded sleeves get a fractional Kelly weight capped at 40%, and whatever is not
+allocated goes to the fallback basket. A config may pin one sleeve's weight (at most the
+cap) with a written reason as forward paper evidence; that is not research funding. A nested
+walk-forward backtester replays the sleeves and the allocator on daily bars with the idea
+harness's cost model.
+The development dry run (2016-2022 bars, criteria over 2021-2022) fails: +1.3% total at
+1x costs against +12.8% for holding, 10 of 24 months positive, 2022 at -21.7%
+([results](docs/portfolio-backtest-results.md)). The holdout run is deferred. A live paper
+runner for the same sleeves exists (`hft/trading/portfolio_runner.py`); no sleeve is funded
+yet, so it starts fallback-heavy and begins with a shadow-only session.
+
+```bash
+.venv/bin/python scripts/portfolio_backtest.py --root data/ml --split development --out docs/portfolio-backtest-results.md
+```
+
+**Sleeve search.** Cost-aware LightGBM sleeves trade the universe intraday or overnight,
+refit yearly and validated on 2019-2022 against holding the same names before costs. The
+pre-registered 36-variant development search finds no passing variant: all trail holding
+(best -0.54 bp/day intraday, -2.22 bp/day overnight), none is positive at 3x costs in
+every year, and the grid's PBO is 0.71. Nothing is frozen, so the holdout is not run
+([results](docs/sleeve-search-results.md)). The first run priced per-share costs on
+split-adjusted prices (best -2.28 bp/day intraday, -1.41 bp/day overnight, PBO 0.34); the
+re-run on traded prices reaches the same conclusion. `--series` adds a variant's
+out-of-sample returns to the portfolio dry run as a sleeve; that diagnostic is written to
+its own [results document](docs/portfolio-backtest-series-results.md) and also fails
+(+1.4% total at 1x costs over 2021-2022).
+
+A pre-registered grid of GRU and CNN nets on 120-minute bar windows (8 variants, Kaggle T4)
+was run on 2026-12-25 and fails the pre-registered rule: six variants barely trade, the best CNN
+(60-minute horizon) has a deflated Sharpe of 0.42 and a negative 3x fold, and nothing is frozen
+([results page](docs/minute-sequence-results.md)).
+
+```bash
+.venv/bin/python scripts/sleeve_search.py --root data/ml --out artifacts/sleeves --threads 4
+.venv/bin/python scripts/portfolio_backtest.py --series artifacts/sleeves/<variant>
+```
+
 ## Documentation
 
 - [Operations guide](docs/operations.md): commands and operating contracts.
 - [Trading specification](docs/trading-spec.md): execution, risk, research and graduation contracts.
 - [Architecture](docs/architecture.md) and [demo walkthrough](docs/demo.md).
 - [Project history](docs/project-history.md): every experiment and how the goals changed.
-- [Performance results](docs/performance-results.md), [replay results](docs/replay-results.md), [paper acceptance results](docs/paper-acceptance-results.md), [intraday momentum results](docs/intraday-momentum-results.md), [overnight and multi-day results](docs/multiday-results.md), [overnight auction results](docs/overnight-auction-results.md), [ML day-trader results](docs/ml-daytrader-results.md), [longer-horizon results](docs/longer-horizons-results.md), [analyst-upgrade results](docs/analyst-upgrade-results.md), [development readiness results](docs/research-readiness-results.md)
+- [How this project was built with Claude Code](docs/agent-workflow.md): division of labour, guardrails and verification.
+- [Performance results](docs/performance-results.md), [replay results](docs/replay-results.md), [paper acceptance results](docs/paper-acceptance-results.md), [intraday momentum results](docs/intraday-momentum-results.md), [overnight and multi-day results](docs/multiday-results.md), [overnight auction results](docs/overnight-auction-results.md), [ML day-trader results](docs/ml-daytrader-results.md), [longer-horizon results](docs/longer-horizons-results.md), [post-earnings drift results](docs/earnings-drift-results.md), [broad-universe earnings drift results](docs/earnings-drift-broad-results.md), [fundamentals factors results](docs/fundamentals-factors-results.md), [insider purchases results](docs/insider-purchases-results.md), [two-sleeve combination results](docs/two-sleeve-combination-results.md), [tranche sleeves results](docs/tranche-sleeves-results.md), [idea sprint results](docs/idea-sprint-results.md), [extended-panel accruals results](docs/accruals-extended-panel-results.md), [idea sprint 2 results](docs/idea-sprint-2-results.md), [point-in-time ML ranker results](docs/ml-ranker-pit-results.md), [extended-history results](docs/extended-history-results.md), [index timing results](docs/index-timing-results.md), [idea-loop results](docs/idea-loop-results.md), [broad-universe momentum results](docs/broad-universe-momentum-results.md), [research wave 2 results](docs/research-wave-2-results.md), [analyst-upgrade results](docs/analyst-upgrade-results.md), [development readiness results](docs/research-readiness-results.md)
   and [free-data suitability results](docs/free-data-suitability-results.md).
 - [Research roadmap](docs/research-improvement-roadmap.md) and [dashboard design system](DESIGN.md).
+- [Contributing](CONTRIBUTING.md) and [agent instructions](AGENTS.md): setup, checks, conventions,
+  and the spec → plan → review workflow used with coding agents ([specs](docs/specs/), [plans](docs/plans/), [skills](.agents/skills/)).
 
 ## Limitations
 
 - No strategy has qualified: none beat holding the same stocks after costs on unseen
   data. Passing engineering tests does not establish a trading edge.
 - Free IEX data is one exchange's feed, not consolidated NBBO or a full order book.
+  The ITCH order book is a separate engineering exercise on Nasdaq's free sample
+  days: there is no live ITCH feed, no strategy uses it, and the samples are used
+  locally only (Nasdaq publishes no license terms), never committed or published.
 - Historical replay cannot prove live network latency. Paper fills are simulated by
   the broker and look more generous than the project's own fill simulator.
 - The paper bot runs on a local computer: it pauses while the computer sleeps and
@@ -233,4 +323,5 @@ replay, dry runs, broker paper trading, graduation and live activation.
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE). The vendored agent skills in `.agents/skills/` are Apache-2.0
+([notice](.agents/skills/README.md#attribution)).

@@ -361,6 +361,47 @@ refuses graduation; the implementer must not loosen gates to produce a win.
   data cancel queued entries and halt. Reconnect data collection freely;
   resume trading only after reconciliation and fresh session warmup.
 
+### Multi-day sleeves
+
+Portfolio paper runs (`--strategy portfolio:<config>`) hold momentum and fallback
+sleeves for days or weeks, so the intraday limits above are adapted
+([pre-registration](specs/2026-12-22-multiday-guard-preregistration.md)):
+
+- Each traded multi-day sleeve named in `[multiday_drawdown]` has a rolling guard over
+  its last 60 session-mark equities (a return index, so weekly resizing is not a loss).
+  It blocks that sleeve's new entries when equity is at or below its 60-session peak
+  times `1 - limit`. The halt is released only by a strict new high above the peak in
+  force when it began; ageing never releases it, so a sleeve that stays flat stays halted.
+  Every traded multi-day sleeve must have a limit in the config. Limits come from the
+  recovery study: momentum 8%, fallback 10%.
+- Exits, trims and every other sleeve are never blocked by this guard.
+- Manual reset: after reviewing the halt, stop the run, remove the sleeve's entry from
+  `extra["portfolio"]["multiday"]` in the run's saved state, and restart; the guard then
+  starts a fresh window. There is no CLI. Never edit the state file by hand: it carries a
+  sha256 checksum, so a hand edit fails closed with "corrupt account state". Load, edit and
+  save it through `AccountStateStore` instead, from the repository root with the run
+  stopped (here run `portfolio`, sleeve `momentum`):
+
+  ```bash
+  .venv/bin/python -c 'import sys; from pathlib import Path; from hft.state import AccountStateStore; run, sleeve = sys.argv[1:]; (path,) = Path(".state/trade", run).glob("*.json"); store = AccountStateStore("manual-reset", root=path.parent); store.path = path; state = store.load(); del state["extra"]["portfolio"]["multiday"][sleeve]; store.save(state); print("reset", sleeve, "in", path)' portfolio momentum
+  ```
+- The 5% peak-drawdown latch is not applied to multi-day sleeves, since it would turn an
+  ordinary dip into a permanent halt of the account. The account-wide daily loss halt
+  still applies. Intraday fraction-based limits are unchanged.
+- The guards and their equity index are persisted with the run state, so a restart keeps
+  a halt and never counts a session twice.
+
+Sleeve weights come from the weekly allocator's evidence tiers: defunded 0, funded a fractional
+Kelly weight up to the 0.40 cap, probation 5%, unfunded 0, with the fallback basket taking the
+remainder. A config may instead pin one sleeve's weight with `weight_override` and a written
+`override_reason`, at most the cap in total. This is the forward-evidence tier: it replaces the
+weight the sleeve's evidence tier would give, except that a defunded sleeve still gets 0. It is
+paper evidence, not research funding. It is never a holdout pass or graduation evidence. Every
+`allocator.jsonl` row records the allocator reason `override` and, per configured override, the
+weight, the reason text, whether it was applied and the tier and weight the sleeve's evidence
+alone would have given; the forward report prints them. `configs/portfolio-v2.toml` uses it for
+the accruals sleeve (0.40, fallback 0.60) from 2027-01-05.
+
 One local owner per broker account, with file locking independent of log
 directory. Store account-keyed state under a fixed project state root;
 use a hash of mode/account ID, not the secret API key. Persist loss baselines,
