@@ -2,6 +2,9 @@
 
 All inputs are daily return series (decimal, open-to-open) aligned on one date axis.
 Intervals are two-sided moving-block bootstrap intervals in return units per day.
+`score_series(..., dsr="full")` adds the full deflated Sharpe (skewness and kurtosis
+terms, `hft.ml.evaluate.deflated_sharpe_full`) for families pre-registered from
+2027-01-03 (evaluation conventions v2); the default output is unchanged.
 """
 
 import hashlib
@@ -9,7 +12,7 @@ import json
 
 import numpy as np
 
-from hft.ml.evaluate import deflated_sharpe
+from hft.ml.evaluate import deflated_sharpe, deflated_sharpe_full, return_moments
 from hft.ml.rule_tests import block_interval
 
 WINDOW = 126  # inverse-volatility look-back, rows
@@ -90,13 +93,21 @@ def score_series(
     holding,
     holding_3x,
     trials: int,
+    *,
+    dsr: str = "normal",
 ) -> dict:
     """Per-variant summary dict (ledger-writer keys) for a daily series against holding.
 
     `daily`/`daily_3x` are the variant at 1x and 3x costs, `holding`/`holding_3x` the
     equal-weight holding series. Excess is variant minus holding; `passed` needs the interval
     low above zero and a positive 3x excess. `hold` is 1 because the series is daily.
+
+    `dsr="full"` also reports `skew`, `kurtosis` (Pearson) of the excess series and
+    `deflated_sharpe_full`, with `dsr_basis: "full"`; the default "normal" writes only
+    `deflated_sharpe`, as every recorded family did.
     """
+    if dsr not in ("normal", "full"):
+        raise ValueError(f"dsr must be 'normal' or 'full', not {dsr!r}")
     dates = np.asarray(dates).astype(str)
     daily = np.asarray(daily, float)
     e = daily - np.asarray(holding, float)
@@ -105,7 +116,7 @@ def score_series(
     low, high = block_bootstrap_ci(e)
     net3 = float(e3.mean() * 1e4)
     vid = variant_id(config)
-    return {
+    out = {
         "variant": vid,
         "name": name,
         "config": config,
@@ -126,3 +137,11 @@ def score_series(
         "first_date": str(dates[0]),
         "last_date": str(dates[-1]),
     }
+    if dsr == "full":
+        skew, kurt = return_moments(e)
+        out["skew"], out["kurtosis"] = skew, kurt
+        out["deflated_sharpe_full"] = (
+            deflated_sharpe_full(s, len(e), skew, kurt, trials) if len(e) >= 2 else 0.0
+        )
+        out["dsr_basis"] = "full"
+    return out

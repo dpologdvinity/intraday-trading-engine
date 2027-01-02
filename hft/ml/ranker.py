@@ -45,6 +45,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 from scipy.stats import rankdata, spearmanr
 
 from hft.ideas.signals import Bars, _daily_returns, _lookback_return, _rolling_ending
+from hft.ml.folds import EMBARGO_SESSIONS, check_embargo
 
 PRICE_FEATURES = (
     "mom_126_21",
@@ -234,17 +235,27 @@ def walk_forward_splits(
     *,
     years: Sequence[int] = TEST_YEARS,
     horizon: int = HORIZON,
+    embargo_sessions: int | None = None,
 ) -> list[tuple[int, np.ndarray, np.ndarray]]:
     """`(year, train index, test index)` per test year.
 
     `first_rows[Y]` is the bar row of the first session of Y. Training rows have a finite
-    target and an exit row `d + horizon` strictly before it; test rows are dated in Y.
+    target, an exit row `d + horizon` strictly before it and an entry row `d` more than
+    the embargo before it; test rows are dated in Y. `horizon` is the label horizon.
+    `embargo_sessions=None` (default) uses `EMBARGO_SESSIONS` (21) without a check, which
+    reproduces family G's splits; an explicit embargo shorter than `horizon` raises
+    ValueError (`hft.ml.folds.check_embargo`).
     """
+    if embargo_sessions is None:
+        embargo_sessions = EMBARGO_SESSIONS
+    else:
+        check_embargo(embargo_sessions, horizon)
     year_of = panel.years
     out = []
     for year in years:
         first = first_rows[year]
-        train = np.flatnonzero(np.isfinite(panel.target) & (panel.rows + horizon < first))
+        keep = (panel.rows + horizon < first) & (panel.rows + embargo_sessions < first)
+        train = np.flatnonzero(np.isfinite(panel.target) & keep)
         test = np.flatnonzero(year_of == year)
         out.append((year, train, test))
     return out

@@ -37,7 +37,14 @@ ACTIVE days (at least one entry), exactly like the harness's `_daily_means` seri
   written but excluded from the trial count, the PBO matrix and the ledger rows, and is
   listed separately under the summary's `controls`;
 - candidate: pass, DSR >= 0.9 (trials = ledger trials + the method's variants) and CSCV
-  PBO < 0.5 over the complete variant set.
+  PBO < 0.5 over the complete variant set;
+- `wave2_summarize(dsr="full")` (evaluation conventions v2, families pre-registered from
+  2027-01-03): each variant also gets `skew`, `kurtosis` (Pearson) of its pooled active-day
+  series and `deflated_sharpe_full` (`full_dsr`: per-cohort Sharpe and moments, periods per year
+  252 / hold, effective observations days / hold for overlapping cohorts; the meta
+  control's gain uses the same basis); the candidate gate and the ledger
+  row's DSR cell use the full value, and the cell also prints the normal one. The default
+  `dsr="normal"` writes exactly what earlier families wrote.
 """
 
 import hashlib
@@ -51,7 +58,7 @@ import numpy as np
 
 from ..ideas.harness import append_ledger_row, ledger_trials
 from ..ideas.signals import REGISTRY
-from .evaluate import TRADING_DAYS, deflated_sharpe
+from .evaluate import TRADING_DAYS, deflated_sharpe, deflated_sharpe_full, return_moments
 from .rl_train import pbo
 from .rule_tests import block_interval
 from .sleeve_search import LEDGER
@@ -306,10 +313,52 @@ def ledger_row(method: str, summary: dict, config: dict, trials: int, day: date)
         net3,
         excess,
         f"{summary['mean_sharpe']:.2f}",
-        f"{summary['deflated_sharpe']:.2f} ({trials} trials)",
+        _dsr_cell(summary, trials),
         "pass (wave-2 rule)" if summary["passed"] else "fail (wave-2 rule)",
     ]
     return "| " + " | ".join(str(c).replace("|", "\\|") for c in cells) + " |"
+
+
+def _dsr_cell(summary: dict, trials: int) -> str:
+    """The ledger DSR cell: the gating value first (`parse_ledger` reads the first number).
+
+    Under `dsr_basis == "full"` the cell is "<full> full, <normal> normal (N trials)".
+    """
+    if summary.get("dsr_basis") == "full":
+        return (
+            f"{summary['deflated_sharpe_full']:.2f} full, "
+            f"{summary['deflated_sharpe']:.2f} normal ({trials} trials)"
+        )
+    return f"{summary['deflated_sharpe']:.2f} ({trials} trials)"
+
+
+def full_dsr(sharpe: float, days: int, hold: int, skew: float, kurt: float, trials: int) -> float:
+    """Full deflated Sharpe of a pooled cohort series, on the cohort's own period basis.
+
+    `sharpe` is `cohort_sharpe` (annualised by `sqrt(252 / hold)`) and `skew`/`kurt` are
+    moments of the same per-cohort values, so the per-period Sharpe is the per-cohort one
+    (`periods_per_year = 252 / hold`). Cohorts entered on consecutive days overlap by
+    `hold - 1` sessions, so the observation count is the effective `days / hold`
+    (non-overlapping cohorts), not `days`. For `hold = 1` this is exactly
+    `deflated_sharpe_full(sharpe, days, skew, kurt, trials)`; with normal moments and
+    `hold > 1` it stays within about 0.01 of `deflated_sharpe` (which deflates the
+    per-day Sharpe `sharpe / sqrt(252)` over `days`). 0.0 below two effective observations.
+    """
+    n_eff = days / max(hold, 1)
+    if n_eff < 2:
+        return 0.0
+    return deflated_sharpe_full(sharpe, n_eff, skew, kurt, trials, TRADING_DAYS / max(hold, 1))
+
+
+def _pooled_active(folder: Path) -> np.ndarray:
+    """The variant's pooled out-of-sample values on active days (the DSR's series).
+
+    Older artifacts without `oos-active.npy` fall back to every finite value: their idle
+    days (value 0) then count as observations, which shrinks the moments' tails a little.
+    """
+    daily = np.load(folder / "oos-daily.npy")
+    path = folder / "oos-active.npy"
+    return daily[np.load(path)] if path.exists() else daily[np.isfinite(daily)]
 
 
 def _recorded_hold(folder: Path) -> int:
@@ -356,8 +405,13 @@ def wave2_summarize(
     blocks: int = PBO_BLOCKS,
     day: date | None = None,
     pbo_per_session: bool = False,
+    dsr: str = "normal",
 ) -> dict:
     """Score every variant under `out`, write `out/summary.json` and return it.
+
+    `dsr` is "normal" (default, every recorded family) or "full": with "full" each variant
+    also reports `skew`, `kurtosis` and `deflated_sharpe_full`, the candidate gate uses
+    the full value, the summary records `dsr: "full"` and ledger rows print both values.
 
     Control variants (config `control` true) are scored but kept out of the trials, PBO and
     ledger rows; they are listed under `controls`. `pbo_per_session` selects the per-session
@@ -368,6 +422,8 @@ def wave2_summarize(
     None, and no variant is a candidate). With `record`, appends one ledger row per
     variant whose `<method> <variant>` idea prefix is not in the ledger yet.
     """
+    if dsr not in ("normal", "full"):
+        raise ValueError(f"dsr must be 'normal' or 'full', not {dsr!r}")
     out = Path(out)
     ledger = LEDGER if ledger is None else Path(ledger)
     count = max(trials or 0, ledger_trials(ledger) + expected)
@@ -387,17 +443,32 @@ def wave2_summarize(
         )
     for v, s in summaries.items():
         s["deflated_sharpe"] = deflated_sharpe(s["mean_sharpe"], count, s["days"])
-        if "control_sharpe" in s:  # meta: the control gain at the final trial count
-            s["control_dsr_gain"] = s["deflated_sharpe"] - deflated_sharpe(
-                s["control_sharpe"], count, s["control_days"]
+        gate_value = s["deflated_sharpe"]
+        if dsr == "full":
+            hold = int(s.get("hold", HOLD))
+            skew, kurt = return_moments(_pooled_active(out / v))
+            s["skew"], s["kurtosis"] = skew, kurt
+            s["deflated_sharpe_full"] = full_dsr(
+                s["mean_sharpe"], s["days"], hold, skew, kurt, count
             )
+            s["dsr_basis"] = "full"
+            gate_value = s["deflated_sharpe_full"]
+        if "control_sharpe" in s:  # meta: the control gain at the final trial count
+            if dsr == "full":
+                # The control series is not stored; its moments default to the variant's.
+                c_skew = s.get("control_skew", s["skew"])
+                c_kurt = s.get("control_kurtosis", s["kurtosis"])
+                s["control_moments"] = "control" if "control_skew" in s else "variant"
+                control = full_dsr(
+                    s["control_sharpe"], s["control_days"], hold, c_skew, c_kurt, count
+                )
+            else:
+                control = deflated_sharpe(s["control_sharpe"], count, s["control_days"])
+            s["control_dsr_gain"] = gate_value - control
             s["control_passed_gate"] = bool(s["control_dsr_gain"] > 0)
             s["passed"] = bool(s.get("base_passed", s["passed"]) and s["control_passed_gate"])
         s["candidate"] = bool(
-            s["passed"]
-            and s["deflated_sharpe"] >= DSR_GATE
-            and value is not None
-            and value < PBO_LIMIT
+            s["passed"] and gate_value >= DSR_GATE and value is not None and value < PBO_LIMIT
         )
     result = {
         "method": method,
@@ -409,6 +480,8 @@ def wave2_summarize(
         "variants": summaries,
         "controls": controls,
     }
+    if dsr == "full":
+        result["dsr"] = "full"
     write_json_atomic(out / "summary.json", result, indent=2)
     if record:
         text = ledger.read_text() if ledger.exists() else ""

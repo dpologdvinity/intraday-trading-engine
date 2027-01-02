@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from ..ideas.harness import Bars, per_row_costs
+from .folds import check_embargo
 
 HOLD = 21
 EMBARGO = 21
@@ -104,6 +105,7 @@ def fold_rows(
     *,
     embargo: int = EMBARGO,
     stop_fraction: float = STOP_FRACTION,
+    label_horizon: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Row indices `(train, stop, valid)` of one walk-forward fold, by session.
 
@@ -116,7 +118,10 @@ def fold_rows(
     Validation exits may read opens in `year + 1`, which is still development data for
     validation years before 2022; development bars end in 2022, so the last 21 sessions of
     2022 have no label (NaN) and are never traded.
+    `label_horizon`, when given, must not exceed `embargo` (ValueError otherwise).
     """
+    if label_horizon is not None:
+        check_embargo(embargo, label_horizon)
     dates = np.asarray(dates).astype(str)
     years = np.array([int(d[:4]) for d in dates], int)
     valid = np.flatnonzero(years == year)

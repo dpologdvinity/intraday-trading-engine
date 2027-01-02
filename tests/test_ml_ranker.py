@@ -192,3 +192,31 @@ def test_plan_has_five_trials_and_flags_controls():
     assert len({name for name, _ in plan}) == len(plan)
     args = sprint_ranker.build_parser().parse_args(["summarize"])
     assert args.record is None and args.expected == 5
+
+
+def _split_panel():
+    bars = _bars(days=760)
+    eligible = np.ones(bars.opens.shape, bool)
+    rows = ranker.month_start_rows(bars.dates)
+    matrices = {**ranker.price_features(bars), **_fundamentals(bars)}
+    return ranker.build_panel(bars, eligible, matrices, rows), sprint_ranker.first_rows(bars.dates)
+
+
+def test_walk_forward_default_embargo_keeps_the_old_splits():
+    panel, first = _split_panel()
+    old = ranker.walk_forward_splits(panel, first, years=(2017, 2018))
+    new = ranker.walk_forward_splits(panel, first, years=(2017, 2018), embargo_sessions=21)
+    for (y1, tr1, te1), (y2, tr2, te2) in zip(old, new, strict=True):
+        assert y1 == y2 and np.array_equal(tr1, tr2) and np.array_equal(te1, te2)
+
+
+def test_walk_forward_longer_embargo_drops_more_rows_and_checks_the_horizon():
+    panel, first = _split_panel()
+    ((year, train, _),) = ranker.walk_forward_splits(
+        panel, first, years=(2018,), embargo_sessions=63
+    )
+    assert (panel.rows[train] + 63 < first[year]).all()
+    with pytest.raises(ValueError, match="label horizon"):
+        ranker.walk_forward_splits(panel, first, years=(2018,), horizon=63, embargo_sessions=21)
+    # The default embargo never checks, so existing calls with longer horizons still run.
+    assert ranker.walk_forward_splits(panel, first, years=(2018,), horizon=63)
